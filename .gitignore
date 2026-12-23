@@ -1,0 +1,19 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+src-tauri/target/
+
+# Local private notes, research, eval datasets, release archives & handoff
+*.local
+*.local/
+docs/iterations.local/
+shortcuts.local/
+
+# Secrets, logs & OS metadata
+.env
+.env.*
+*.csv
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

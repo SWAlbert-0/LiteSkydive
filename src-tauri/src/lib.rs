@@ -1,0 +1,948 @@
+mod agent;
+mod app_launch;
+mod completion;
+mod config;
+#[cfg(test)]
+mod desktop_domains_tests;
+#[cfg(test)]
+mod eval_harness;
+mod interaction;
+mod lifecycle;
+mod observation;
+mod selection;
+mod ocr_engine;
+mod playbook;
+mod realtime;
+mod stream_agent;
+mod tray;
+mod usage;
+mod vision;
+mod video_stream;
+mod win_native;
+
+use agent::TaskStepLog;
+use config::{load_config, parse_bailian_csv, save_config_to_disk, AppConfig};
+use realtime::{start_voice_session, stop_voice_session, VoiceSessionHandle};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
+};
+use tokio::sync::oneshot;
+use win_native::{
+    begin_native_drag, capture_primary_screen, configure_overlay_hwnd, configure_pill_hwnd,
+    get_primary_screen_size, is_current_process_elevated, relaunch_as_admin, send_mouse_click,
+    send_mouse_move, send_unicode_text, show_window_no_activate, start_global_hooks,
+    update_hook_flags, CaptureResult, HookSignal,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeState {
+    pub active: bool,
+    pub voice_active: bool,
+    pub command_bar_open: bool,
+    pub is_elevated: bool,
+    pub mode: String, // "agent" | "guide"
+    pub privacy_shield: bool,
+    pub current_task: Option<String>,
+    pub status_message: String,
+    pub last_steps: Vec<TaskStepLog>,
+    pub pending_confirmation: Option<ActionConfirmation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionConfirmation {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub risk_level: String, // "high" | "medium"
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayDirective {
+    pub active: bool,
+    pub mode: String,
+    pub cursor_x: Option<i32>,
+    pub cursor_y: Option<i32>,
+    pub click_ripple: bool,
+    pub highlight_box: Option<HighlightBox>,
+    pub subtitle: Option<String>,
+    pub cursor_color: String,
+    pub show_edge_glow: bool,
+    pub show_subtitles: bool,
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightBox {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub models_count: usize,
+    pub models: Vec<String>,
+    pub has_realtime_omni: bool,
+    pub has_fast_eye: bool,
+    pub has_deep_planner: bool,
+    pub message: String,
+}
+
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    pub runtime: Mutex<RuntimeState>,
+    pub runs: lifecycle::Runs,
+    pub user_typing_pause: Arc<AtomicBool>,
+    pub pill_positioned: AtomicBool,
+    pub confirm_tx: Mutex<Option<oneshot::Sender<bool>>>,
+    pub voice_session: Mutex<Option<VoiceSessionHandle>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let cfg = load_config();
+        update_hook_flags(false, cfg.double_esc_emergency_stop, false);
+        let elevated = is_current_process_elevated();
+        Self {
+            config: Mutex::new(cfg),
+            runtime: Mutex::new(RuntimeState {
+                active: false,
+                voice_active: false,
+                command_bar_open: true,
+                is_elevated: elevated,
+                mode: "agent".to_string(),
+                privacy_shield: false,
+                current_task: None,
+                status_message: "就绪 — 直接输入任务回车执行，或点麦克风语音控制".to_string(),
+                last_steps: Vec::new(),
+                pending_confirmation: None,
+            }),
+            runs: Default::default(),
+            user_typing_pause: Arc::new(AtomicBool::new(false)),
+            pill_positioned: AtomicBool::new(false),
+            confirm_tx: Mutex::new(None),
+            voice_session: Mutex::new(None),
+        }
+    }
+
+    pub fn push_steering(&self, app: &AppHandle, note: String) {
+        {
+            let mut rt=self.runtime.lock().unwrap();
+            let slot=self.runs.current.lock().unwrap();
+            let Some(job)=slot.as_ref() else{return};
+            job.steer(note.clone());
+            self.user_typing_pause.store(false,Ordering::SeqCst);
+            rt.status_message=format!("已收到中途纠偏：{note}");
+        }
+        self.sync_runtime_and_ui(app);
+    }
+
+    pub fn snapshot_summary(&self) -> (bool, bool, String, bool, String) {
+        let rt = self.runtime.lock().unwrap();
+        let cfg = self.config.lock().unwrap();
+        (
+            rt.active,
+            rt.voice_active,
+            rt.mode.clone(),
+            rt.privacy_shield,
+            cfg.realtime_model.clone(),
+        )
+    }
+
+    pub fn push_step_log(&self, job:&lifecycle::Job, app: &AppHandle, log: TaskStepLog) {
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            if job.cancel.load(Ordering::SeqCst){return;}
+            rt.last_steps.push(log);
+            if rt.last_steps.len() > 8 {
+                rt.last_steps.remove(0);
+            }
+        }
+        let rt = self.runtime.lock().unwrap().clone();
+        let _ = app.emit("runtime-state", &rt);
+    }
+
+    pub fn request_confirmation(
+        &self,
+        app: &AppHandle,
+        owner: Option<&lifecycle::Job>,
+        conf: ActionConfirmation,
+    ) -> oneshot::Receiver<bool> {
+        let (tx,rx)=oneshot::channel();
+        {
+            let mut rt=self.runtime.lock().unwrap();
+            if owner.is_some_and(|job|job.cancel.load(Ordering::SeqCst)) || (owner.is_none() && rt.active){return rx;}
+            let mut conf=conf;
+            conf.id=format!("{}-{}",conf.id,lifecycle::next_id());
+            *self.confirm_tx.lock().unwrap()=Some(tx);
+            rt.command_bar_open=true;
+            rt.pending_confirmation=Some(conf);
+            rt.status_message="等待你确认高危操作...".into();
+        }
+        self.sync_runtime_and_ui(app);
+        rx
+    }
+
+    pub fn sync_runtime_and_ui(&self, app: &AppHandle) {
+        let rt = self.runtime.lock().unwrap().clone();
+        let cfg = self.config.lock().unwrap().clone();
+
+        update_hook_flags(
+            rt.active && !rt.privacy_shield,
+            cfg.double_esc_emergency_stop,
+            false,
+        );
+
+        let _ = app.emit("runtime-state", &rt);
+        let _ = tray::build_tray(app);
+
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            if rt.active && !rt.privacy_shield {
+                let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
+                let _ = overlay.show();
+            } else {
+                let _ = overlay.hide();
+            }
+        }
+
+        if let Some(pill) = app.get_webview_window("pill") {
+            if rt.command_bar_open || rt.active || rt.voice_active || rt.pending_confirmation.is_some()
+            {
+                let has_confirm = rt.pending_confirmation.is_some();
+                let should_reset_pos = !self.pill_positioned.swap(true, Ordering::SeqCst);
+                let _ = configure_pill_layout(
+                    &pill,
+                    cfg.exclude_overlay_from_capture,
+                    has_confirm,
+                    should_reset_pos,
+                );
+                // Show without stealing focus when actively running desktop tasks
+                #[cfg(windows)]
+                if rt.active {
+                    if let Ok(hwnd) = pill.hwnd() {
+                        show_window_no_activate(hwnd.0 as isize);
+                    }
+                } else {
+                    let _ = pill.show();
+                }
+                #[cfg(not(windows))]
+                let _ = pill.show();
+            } else {
+                let _ = pill.hide();
+            }
+        }
+
+        if !rt.active || rt.privacy_shield {
+            let directive = OverlayDirective {
+                active: false,
+                mode: rt.mode.clone(),
+                cursor_x: None,
+                cursor_y: None,
+                click_ripple: false,
+                highlight_box: None,
+                subtitle: None,
+                cursor_color: cfg.cursor_color,
+                show_edge_glow: cfg.show_edge_glow,
+                show_subtitles: cfg.show_subtitles,
+                opacity: cfg.overlay_opacity,
+            };
+            let _ = app.emit("overlay-directive", &directive);
+        }
+    }
+
+    pub fn set_mode(&self, app: &AppHandle, mode: &str) {
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.mode!=mode && rt.active {
+                self.runs.stop();
+                self.confirm_tx.lock().unwrap().take();
+                rt.pending_confirmation=None;
+                rt.current_task=None;
+                rt.active=false;
+            }
+            rt.mode = mode.to_string();
+            rt.status_message = if mode == "guide" {
+                "屏幕引导模式（仅在透明层高亮框出目标，不接管键鼠）".to_string()
+            } else {
+                "代理执行模式（自动操控键鼠完成任务）".to_string()
+            };
+        }
+        self.sync_runtime_and_ui(app);
+    }
+
+    pub fn toggle_privacy(&self, app: &AppHandle) {
+
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.privacy_shield = !rt.privacy_shield;
+            if rt.privacy_shield {
+                self.runs.stop();
+                self.confirm_tx.lock().unwrap().take();
+                rt.pending_confirmation=None;
+                rt.current_task=None;
+                rt.active = false;
+                rt.status_message = "隐私遮蔽已开启 — 已暂停屏幕采集与操作".to_string();
+            } else {
+                rt.status_message = "隐私遮蔽已关闭 — 就绪".to_string();
+            }
+        }
+        self.sync_runtime_and_ui(app);
+    }
+}
+
+pub fn open_settings_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn open_command_bar(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.command_bar_open = true;
+    }
+    state.sync_runtime_and_ui(app);
+    if let Some(pill) = app.get_webview_window("pill") {
+        let _ = pill.set_focus();
+        let _ = app.emit("focus-command-input", true);
+    }
+}
+
+pub fn toggle_command_bar(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let should_open = {
+        let mut rt = state.runtime.lock().unwrap();
+        if rt.active || rt.voice_active {
+            // If busy, clicking Alt+Space opens/focuses bar instead of hiding
+            rt.command_bar_open = true;
+            true
+        } else {
+            rt.command_bar_open = !rt.command_bar_open;
+            rt.command_bar_open
+        }
+    };
+    state.sync_runtime_and_ui(app);
+    if should_open {
+        if let Some(pill) = app.get_webview_window("pill") {
+            let _ = pill.set_focus();
+            let _ = app.emit("focus-command-input", true);
+        }
+    }
+}
+
+pub fn trigger_emergency_stop(app: &AppHandle, reason: &str) {
+    let state = app.state::<AppState>();
+    stop_voice_session(app);
+    {
+        let mut rt=state.runtime.lock().unwrap();
+        state.runs.stop();
+        state.user_typing_pause.store(false,Ordering::SeqCst);
+        state.confirm_tx.lock().unwrap().take();
+        rt.active = false;
+        rt.current_task = None;
+        rt.pending_confirmation = None;
+        rt.status_message = format!("已紧急停止：{reason}");
+    }
+    state.sync_runtime_and_ui(app);
+}
+
+fn setup_overlay_geometry(
+    overlay: &tauri::WebviewWindow,
+    exclude_from_capture: bool,
+) -> Result<(), String> {
+    let (sw, sh) = get_primary_screen_size();
+    let _ = overlay.set_position(PhysicalPosition::new(0, 0));
+    let _ = overlay.set_size(PhysicalSize::new(sw.max(800) as u32, sh.max(600) as u32));
+    let _ = overlay.set_ignore_cursor_events(true);
+    #[cfg(windows)]
+    if let Ok(hwnd) = overlay.hwnd() {
+        configure_overlay_hwnd(hwnd.0 as isize, exclude_from_capture)?;
+    }
+    Ok(())
+}
+
+fn configure_pill_layout(
+    pill: &tauri::WebviewWindow,
+    exclude_from_capture: bool,
+    expanded_for_confirm: bool,
+    reset_to_top_center: bool,
+) -> Result<(), String> {
+    let w_logical: f64 = 500.0;
+    let h_logical: f64 = if expanded_for_confirm { 156.0 } else { 54.0 };
+    let _ = pill.set_size(LogicalSize::new(w_logical, h_logical));
+
+    if reset_to_top_center {
+        if let Ok(Some(mon)) = pill.primary_monitor() {
+            let scale = mon.scale_factor();
+            let wa = mon.work_area();
+            let pw = (w_logical * scale).round() as i32;
+            let margin_top = (14.0 * scale).round() as i32;
+            let x = wa.position.x + ((wa.size.width as i32) - pw) / 2;
+            let y = wa.position.y + margin_top;
+            let _ = pill.set_position(PhysicalPosition::new(x.max(wa.position.x), y));
+        } else {
+            let (sw, _sh) = get_primary_screen_size();
+            let x = ((sw - 500) / 2).max(20);
+            let _ = pill.set_position(PhysicalPosition::new(x, 14));
+        }
+    }
+
+    #[cfg(windows)]
+    if let Ok(hwnd) = pill.hwnd() {
+        configure_pill_hwnd(hwnd.0 as isize, exclude_from_capture)?;
+    }
+    Ok(())
+}
+
+pub async fn run_overlay_demo(app: AppHandle) -> Result<(), String> {
+    let (sw, sh) = get_primary_screen_size();
+    let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
+        let _ = overlay.show();
+    }
+
+    let steps = [
+        (
+            sw / 2 - 180,
+            sh / 2 - 90,
+            false,
+            None,
+            "正在实时观察桌面画面（Overlay 鼠标完全穿透）...",
+        ),
+        (
+            sw / 2 + 120,
+            sh / 2 - 20,
+            false,
+            Some(HighlightBox {
+                x: sw / 2 + 40,
+                y: sh / 2 - 60,
+                width: 180,
+                height: 76,
+                label: "目标按钮 · 引导高亮".to_string(),
+            }),
+            "定位到目标控件 — 引导模式高亮框选",
+        ),
+        (
+            sw / 2 + 120,
+            sh / 2 - 20,
+            true,
+            Some(HighlightBox {
+                x: sw / 2 + 40,
+                y: sh / 2 - 60,
+                width: 180,
+                height: 76,
+                label: "模拟点击涟漪".to_string(),
+            }),
+            "执行点击动效（WDA_EXCLUDEFROMCAPTURE 已防自激）",
+        ),
+    ];
+
+    for (cx, cy, ripple, hbox, sub) in steps {
+        let d = OverlayDirective {
+            active: true,
+            mode: "guide".to_string(),
+            cursor_x: Some(cx),
+            cursor_y: Some(cy),
+            click_ripple: ripple,
+            highlight_box: hbox,
+            subtitle: Some(sub.to_string()),
+            cursor_color: cfg.cursor_color.clone(),
+            show_edge_glow: cfg.show_edge_glow,
+            show_subtitles: cfg.show_subtitles,
+            opacity: cfg.overlay_opacity,
+        };
+        let _ = app.emit("overlay-directive", &d);
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+    }
+
+    let rt_active = app.state::<AppState>().runtime.lock().unwrap().active;
+    if !rt_active {
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.hide();
+        }
+    }
+    Ok(())
+}
+
+// ---------- Tauri Commands ----------
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state.config.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    new_config: AppConfig,
+) -> Result<(), String> {
+    save_config_to_disk(&new_config)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        *cfg = new_config.clone();
+    }
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = setup_overlay_geometry(&overlay, new_config.exclude_overlay_from_capture);
+    }
+    if let Some(pill) = app.get_webview_window("pill") {
+        let has_confirm = state.runtime.lock().unwrap().pending_confirmation.is_some();
+        let _ = configure_pill_layout(&pill, new_config.exclude_overlay_from_capture, has_confirm, false);
+    }
+    state.sync_runtime_and_ui(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn import_bailian_csv(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    csv_path: String,
+) -> Result<AppConfig, String> {
+    let cur = state.config.lock().unwrap().clone();
+    let updated = parse_bailian_csv(&csv_path, &cur)?;
+    save_config_to_disk(&updated)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        *cfg = updated.clone();
+    }
+    state.sync_runtime_and_ui(&app);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_runtime_state(state: State<'_, AppState>) -> RuntimeState {
+    state.runtime.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn set_active(app: AppHandle, active: bool) {
+    if active {
+        open_command_bar(&app);
+    } else {
+        trigger_emergency_stop(&app, "用户手动停止");
+    }
+}
+
+#[tauri::command]
+fn start_pill_drag(app: AppHandle) {
+    #[cfg(windows)]
+    if let Some(pill) = app.get_webview_window("pill") {
+        if let Ok(hwnd) = pill.hwnd() {
+            begin_native_drag(hwnd.0 as isize);
+        }
+    }
+}
+
+#[tauri::command]
+fn hide_command_bar(app: AppHandle, state: State<'_, AppState>) {
+    {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.command_bar_open = false;
+    }
+    state.sync_runtime_and_ui(&app);
+}
+
+#[tauri::command]
+fn set_mode(app: AppHandle, state: State<'_, AppState>, mode: String) {
+    state.set_mode(&app, &mode);
+}
+
+#[tauri::command]
+fn submit_task(app: AppHandle, state: State<'_, AppState>, task: String) -> Result<(), String> {
+    let trimmed = task.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请输入任务内容".to_string());
+    }
+    if state.runtime.lock().unwrap().privacy_shield {return Err("请先关闭隐私遮蔽".into());}
+    let run=lifecycle::submit(app,trimmed);
+    tauri::async_runtime::spawn(async move{
+        if let Err(e)=run.await{crate::agent::append_agent_log(&format!("=== END TASK (err): {e} ==="));}
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn steer_task(app: AppHandle, state: State<'_, AppState>, instruction: String) -> Result<(), String> {
+    let trimmed = instruction.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    state.push_steering(&app, trimmed);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_user_typing_pause(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+    let was = state.user_typing_pause.swap(paused, Ordering::SeqCst);
+    if was != paused {
+        if let Some(job)=state.runs.current.lock().unwrap().as_ref(){job.changed();}
+        let is_active = state.runtime.lock().unwrap().active;
+        if is_active {
+            {
+                let mut rt = state.runtime.lock().unwrap();
+                rt.status_message = if paused {
+                    "已暂停操作 — 等待你打完字按回车继续...".to_string()
+                } else {
+                    "已恢复执行...".to_string()
+                };
+            }
+            let rt = state.runtime.lock().unwrap().clone();
+            let _ = app.emit("runtime-state", &rt);
+        }
+    }
+}
+
+#[tauri::command]
+fn restart_as_admin(app: AppHandle) -> Result<(), String> {
+    win_native::release_single_instance_guard();
+    if let Err(e) = relaunch_as_admin() {
+        let _ = win_native::acquire_single_instance_with_retry(200);
+        return Err(e);
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_voice(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let currently = state.runtime.lock().unwrap().voice_active;
+    if currently {
+        stop_voice_session(&app);
+        Ok(false)
+    } else {
+        start_voice_session(app)?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn emergency_stop(app: AppHandle, reason: Option<String>) {
+    trigger_emergency_stop(&app, reason.as_deref().unwrap_or("用户点击停止"));
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    open_settings_window(&app);
+}
+
+#[tauri::command]
+async fn demo_overlay(app: AppHandle) -> Result<(), String> {
+    run_overlay_demo(app).await
+}
+
+#[tauri::command]
+fn test_capture_screen(state: State<'_, AppState>) -> Result<CaptureResult, String> {
+    let max_w = state.config.lock().unwrap().capture_max_width;
+    capture_primary_screen(max_w)
+}
+
+#[tauri::command]
+fn test_send_input(
+    action: String,
+    x: Option<i32>,
+    y: Option<i32>,
+    text: Option<String>,
+) -> Result<String, String> {
+    match action.as_str() {
+        "move" => {
+            let (sw, sh) = get_primary_screen_size();
+            let tx = x.unwrap_or(sw / 2);
+            let ty = y.unwrap_or(sh / 2);
+            send_mouse_move(tx, ty)?;
+            Ok(format!("已通过 Win32 SendInput 移动鼠标到 ({tx}, {ty})"))
+        }
+        "click" => {
+            let (sw, sh) = get_primary_screen_size();
+            let tx = x.unwrap_or(sw / 2);
+            let ty = y.unwrap_or(sh / 2);
+            send_mouse_click(tx, ty, false, false)?;
+            Ok(format!("已通过 Win32 SendInput 点击 ({tx}, {ty})"))
+        }
+        "type" => {
+            let content = text.unwrap_or_else(|| "LiteSkydive OK".to_string());
+            send_unicode_text(&content)?;
+            Ok(format!("已通过 Win32 SendInput 注入文本: {content}"))
+        }
+        _ => Err(format!("未知测试动作: {action}")),
+    }
+}
+
+#[tauri::command]
+fn trigger_demo_confirmation(app: AppHandle, state: State<'_, AppState>) {
+    let _rx = state.request_confirmation(
+        &app,None,
+        ActionConfirmation {
+            id: "demo-confirm-1".to_string(),
+            title: "高危操作确认：发送邮件".to_string(),
+            detail: "即将点击 Gmail「发送」按钮，将草稿发送给外部收件人，是否允许？".to_string(),
+            risk_level: "high".to_string(),
+        },
+    );
+}
+
+#[tauri::command]
+fn resolve_confirmation(app:AppHandle,state:State<'_,AppState>,approved:bool,id:String){
+    {
+        let mut rt=state.runtime.lock().unwrap();
+        if !rt.pending_confirmation.as_ref().is_some_and(|c|c.id==id){return;}
+        if let Some(tx)=state.confirm_tx.lock().unwrap().take(){let _=tx.send(approved);}
+        rt.pending_confirmation = None;
+        rt.status_message = if approved {
+            "用户已批准高危操作，继续执行".to_string()
+        } else {
+            "用户已拒绝高危操作，已安全拦截".to_string()
+        };
+    }
+    state.sync_runtime_and_ui(&app);
+}
+
+#[tauri::command]
+fn get_usage_stats() -> usage::UsageStatsSnapshot {
+    usage::get_usage_snapshot()
+}
+
+#[tauri::command]
+fn reset_usage_stats(app: AppHandle) -> usage::UsageStatsSnapshot {
+    usage::reset_usage_stats(Some(&app))
+}
+
+#[tauri::command]
+async fn test_bailian_connection(
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+) -> Result<ConnectionTestResult, String> {
+    let mut cfg = state.config.lock().unwrap().clone();
+    cfg.normalize();
+    let pid = provider_id.unwrap_or_else(|| "bailian".to_string());
+    let Some(prov) = cfg.get_provider(&pid).cloned() else {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            models_count: 0,
+            models: Vec::new(),
+            has_realtime_omni: false,
+            has_fast_eye: false,
+            has_deep_planner: false,
+            message: format!("未找到服务商配置：{pid}"),
+        });
+    };
+    let is_local = prov.id == "ollama"
+        || prov.api_base.contains("localhost")
+        || prov.api_base.contains("127.0.0.1");
+    if prov.api_key.trim().is_empty() && !is_local {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            models_count: 0,
+            models: Vec::new(),
+            has_realtime_omni: false,
+            has_fast_eye: false,
+            has_deep_planner: false,
+            message: format!("请先填写 {} 的 API Key", prov.name),
+        });
+    }
+
+    let url = format!("{}/models", prov.api_base.trim().trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    let t0 = Instant::now();
+    let mut req = client.get(&url);
+    if !prov.api_key.trim().is_empty() {
+        req = req.bearer_auth(prov.api_key.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接 {} 失败: {e}", prov.name))?;
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        let hint = if status.as_u16() == 404 || status.as_u16() == 405 {
+            format!(
+                "接口已可达（{latency_ms}ms），但 {} 未开放标准 /models 列表接口（HTTP {status}），可直接使用下方推荐预设或手填模型 ID",
+                prov.name
+            )
+        } else {
+            format!(
+                "HTTP {status}: {}",
+                body.chars().take(180).collect::<String>()
+            )
+        };
+        return Ok(ConnectionTestResult {
+            ok: status.as_u16() == 404 || status.as_u16() == 405,
+            latency_ms,
+            models_count: 0,
+            models: Vec::new(),
+            has_realtime_omni: false,
+            has_fast_eye: false,
+            has_deep_planner: false,
+            message: hint,
+        });
+    }
+
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
+        for m in arr {
+            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                if !id.trim().is_empty() {
+                    ids.push(id.trim().to_string());
+                }
+            }
+        }
+    } else if let Some(arr) = json.get("models").and_then(|d| d.as_array()) {
+        // Ollama native /api/tags or similar shape
+        for m in arr {
+            if let Some(id) = m
+                .get("id")
+                .or_else(|| m.get("name"))
+                .and_then(|v| v.as_str())
+            {
+                if !id.trim().is_empty() {
+                    ids.push(id.trim().to_string());
+                }
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+
+    // Persist fetched model list into config.providers[pid].cached_models
+    if !ids.is_empty() {
+        let mut guard = state.config.lock().unwrap();
+        guard.normalize();
+        if let Some(p) = guard.providers.iter_mut().find(|p| p.id == pid) {
+            p.cached_models = ids.clone();
+        }
+        let _ = save_config_to_disk(&guard);
+    }
+
+    let has_realtime = ids.iter().any(|id| id == &cfg.realtime_model);
+    let has_fast = ids.iter().any(|id| id == &cfg.fast_eye_model);
+    let has_deep = ids.iter().any(|id| id == &cfg.deep_planner_model);
+
+    Ok(ConnectionTestResult {
+        ok: true,
+        latency_ms,
+        models_count: ids.len(),
+        models: ids.clone(),
+        has_realtime_omni: has_realtime,
+        has_fast_eye: has_fast,
+        has_deep_planner: has_deep,
+        message: format!(
+            "连接成功！已实时拉取 {} 个可用模型并更新至下拉菜单（{}ms）",
+            ids.len(),
+            latency_ms
+        ),
+    })
+}
+
+pub fn run() {
+    if !win_native::acquire_single_instance_with_retry(1500) {
+        agent::append_agent_log(
+            "[startup] another LiteSkydive instance is already running; exiting cleanly",
+        );
+        return;
+    }
+    if let Some(wv2_dir) = win_native::configure_isolated_webview2_user_data_folder() {
+        agent::append_agent_log(&format!(
+            "[startup] elevated={} webview2_udf={}",
+            is_current_process_elevated(),
+            wv2_dir.display()
+        ));
+    }
+
+    tauri::Builder::default()
+        .manage(AppState::new())
+        .setup(|app| {
+            let handle = app.handle().clone();
+
+            tray::build_tray(&handle)?;
+
+            let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
+            }
+            if let Some(pill) = app.get_webview_window("pill") {
+                app.state::<AppState>().pill_positioned.store(true, Ordering::SeqCst);
+                let _ = configure_pill_layout(&pill, cfg.exclude_overlay_from_capture, false, true);
+                let _ = pill.show();
+            }
+
+            if let Some(settings) = app.get_webview_window("settings") {
+                let s_clone = settings.clone();
+                settings.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = s_clone.hide();
+                    }
+                });
+            }
+
+            #[cfg(windows)]
+            start_global_hooks(handle.clone(), |app_h, sig: HookSignal| match sig.kind.as_str() {
+                "double_esc" => trigger_emergency_stop(app_h, "检测到双击 Esc"),
+                "wake_shortcut" => toggle_command_bar(app_h),
+                _ => {}
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            vision::probe_vision,
+            save_config,
+            import_bailian_csv,
+            get_runtime_state,
+            set_active,
+            start_pill_drag,
+            hide_command_bar,
+            set_mode,
+            submit_task,
+            steer_task,
+            set_user_typing_pause,
+            restart_as_admin,
+            toggle_voice,
+            emergency_stop,
+            open_settings,
+            demo_overlay,
+            test_capture_screen,
+            test_send_input,
+            trigger_demo_confirmation,
+            resolve_confirmation,
+            test_bailian_connection,
+            playbook::list_playbooks,
+            playbook::update_playbook,
+            get_usage_stats,
+            reset_usage_stats,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LiteSkydive");
+}

@@ -1,0 +1,900 @@
+use crate::{agent::append_agent_log, AppState};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    Arc, Mutex,
+};
+use tauri::{AppHandle, Manager};
+use tokio::sync::{Notify, OwnedMutexGuard};
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn next_id() -> u64 {
+    NEXT.fetch_add(1, SeqCst)
+}
+
+pub fn now_ms() -> u64 {
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+pub struct Job {
+    pub id: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub revision: AtomicU64,
+    cancelled_at_ms: AtomicU64,
+    stopped: Notify,
+    revised: Notify,
+    notes: Mutex<Vec<String>>,
+    consumed: Mutex<Vec<String>>,
+}
+
+impl Job {
+    pub(crate) fn new() -> Self {
+        Self {
+            id: next_id(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            revision: AtomicU64::new(0),
+            cancelled_at_ms: AtomicU64::new(0),
+            stopped: Notify::new(),
+            revised: Notify::new(),
+            notes: Mutex::default(),
+            consumed: Mutex::default(),
+        }
+    }
+    pub fn stop(&self) {
+        self.stop_at(now_ms());
+    }
+    pub(crate) fn stop_at(&self, ts_ms: u64) {
+        let _ = self
+            .cancelled_at_ms
+            .compare_exchange(0, ts_ms.max(1), SeqCst, SeqCst);
+        self.cancel.store(true, SeqCst);
+        self.stopped.notify_one();
+        self.revised.notify_waiters();
+    }
+    #[cfg(test)]
+    pub(crate) fn cancelled_at_ms(&self) -> Option<u64> {
+        let v = self.cancelled_at_ms.load(SeqCst);
+        (v > 0).then_some(v)
+    }
+    pub fn changed(&self) {
+        self.revision.fetch_add(1, SeqCst);
+        self.revised.notify_waiters();
+    }
+    // Register before inspecting the revision so a correction cannot be lost between
+    // the initial check and the first poll. Stopping a job has its own outer select.
+    pub async fn until_change<F: std::future::Future>(
+        &self,
+        revision: u64,
+        work: F,
+    ) -> Option<F::Output> {
+        let signal = self.revised.notified();
+        if !self.valid(revision) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _=signal=>None,
+            result=work=>self.valid(revision).then_some(result),
+        }
+    }
+    pub fn steer(&self, note: String) {
+        let mut notes = self.notes.lock().unwrap();
+        self.changed();
+        notes.push(note);
+    }
+    pub fn take_notes(&self) -> Vec<String> {
+        let fresh = std::mem::take(&mut *self.notes.lock().unwrap());
+        self.consumed.lock().unwrap().extend(fresh.iter().cloned());
+        fresh
+    }
+    pub fn prior_notes(&self) -> Vec<String> {
+        self.consumed.lock().unwrap().clone()
+    }
+    pub fn pending(&self) -> bool {
+        !self.notes.lock().unwrap().is_empty()
+    }
+    pub fn valid(&self, revision: u64) -> bool {
+        !self.cancel.load(SeqCst) && self.revision.load(SeqCst) == revision && !self.pending()
+    }
+}
+
+#[derive(Default)]
+pub struct Runs {
+    pub current: Mutex<Option<Arc<Job>>>,
+    lane: Arc<tokio::sync::Mutex<()>>,
+}
+
+// A cancelled async future must not detach an in-flight native key hold into the next task.
+tokio::task_local! {static LEASE:Arc<OwnedMutexGuard<()>>;}
+pub fn input_worker<F: FnOnce() -> Result<(), String> + Send + 'static>(
+    f: F,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let lease = LEASE.with(Arc::clone);
+    tokio::task::spawn_blocking(move || {
+        let _guard = lease;
+        f()
+    })
+}
+
+impl Runs {
+    pub fn stop(&self) {
+        if let Some(job) = self.current.lock().unwrap().take() {
+            job.stop();
+        }
+    }
+}
+
+// Reserve synchronously, before spawning. Voice and keyboard use the very same gate.
+pub fn submit(
+    app: AppHandle,
+    task: String,
+) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static {
+    let reservation = {
+        let state = app.state::<AppState>();
+        let mut rt = state.runtime.lock().unwrap();
+        let mut slot = state.runs.current.lock().unwrap();
+        if rt.privacy_shield {
+            Err("请先关闭隐私遮蔽".to_string())
+        } else if let Some(job) = slot.as_ref() {
+            job.steer(task.clone());
+            state.user_typing_pause.store(false, SeqCst);
+            rt.status_message = format!("已收到中途纠偏：{task}");
+            Ok(None)
+        } else {
+            let job = Arc::new(Job::new());
+            *slot = Some(job.clone());
+            rt.active = true;
+            rt.current_task = Some(task.clone());
+            rt.last_steps.clear();
+            rt.status_message = format!("准备执行：{task}");
+            state.user_typing_pause.store(false, SeqCst);
+            Ok(Some(job))
+        }
+    };
+    async move {
+        let state = app.state::<AppState>();
+        state.sync_runtime_and_ui(&app);
+        let Some(job) = reservation? else {
+            return Ok("已将指令补充到当前任务".into());
+        };
+        let lease = Arc::new(state.runs.lane.clone().lock_owned().await);
+        append_agent_log(&format!("[job] id={} begin", job.id));
+        let result = crate::usage::task_scope(&app, job.id, &task, async {
+            tokio::select! {
+                biased;
+                _=job.stopped.notified()=>Err("任务已中断".to_string()),
+                result=LEASE.scope(lease,crate::agent::run_desktop_task(app.clone(),task.clone(),&job))=>result,
+            }
+        }).await;
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            let mut slot = state.runs.current.lock().unwrap();
+            if !slot.as_ref().is_some_and(|active| active.id == job.id) {
+                append_agent_log(&format!("[job] id={} discarded", job.id));
+                return Err("任务已中断".into());
+            }
+            *slot = None;
+            rt.active = false;
+            rt.current_task = None;
+            rt.pending_confirmation = None;
+            state.confirm_tx.lock().unwrap().take();
+            state.user_typing_pause.store(false, SeqCst);
+            rt.status_message = match &result {
+                Ok(summary) => summary.clone(),
+                Err(e) => format!("执行失败：{e}"),
+            };
+        }
+        append_agent_log(&format!("[job] id={} end ok={}", job.id, result.is_ok()));
+        state.sync_runtime_and_ui(&app);
+        result
+    }
+}
+
+pub struct Decision {
+    navigation: Vec<(i32, i32)>,
+    keep_navigation: AtomicBool,
+    id: u64,
+    task_id: u64,
+    source: &'static str,
+    revision: u64,
+    window: (isize, String),
+    bounds: Option<(i32, i32, i32, i32)>,
+    started: std::time::Instant,
+}
+
+impl Decision {
+    #[allow(dead_code)]
+    pub fn begin(job: &Job, window: &(isize, String)) -> Self {
+        Self::begin_with_source(
+            job,
+            window,
+            crate::win_native::get_window_rect(window.0),
+            "desktop",
+        )
+    }
+    pub fn begin_for_source(job: &Job, window: &(isize, String), source: &'static str) -> Self {
+        Self::begin_with_source(
+            job,
+            window,
+            crate::win_native::get_window_rect(window.0),
+            source,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn begin_with(
+        job: &Job,
+        window: &(isize, String),
+        bounds: Option<(i32, i32, i32, i32)>,
+    ) -> Self {
+        Self::begin_with_source(job, window, bounds, "eval")
+    }
+    pub(crate) fn begin_with_source(
+        job: &Job,
+        window: &(isize, String),
+        bounds: Option<(i32, i32, i32, i32)>,
+        source: &'static str,
+    ) -> Self {
+        Self {
+            id: next_id(),
+            task_id: job.id,
+            source,
+            navigation: Vec::new(),
+            keep_navigation: AtomicBool::new(false),
+            revision: job.revision.load(SeqCst),
+            window: window.clone(),
+            bounds,
+            started: std::time::Instant::now(),
+        }
+    }
+    pub fn request_id(&self) -> u64 {
+        self.id
+    }
+
+    pub async fn while_current<F: std::future::Future>(
+        &self,
+        job: &Job,
+        work: F,
+    ) -> Option<F::Output> {
+        if job.id != self.task_id {
+            return None;
+        }
+        job.until_change(self.revision, work).await
+    }
+
+    pub fn valid_revision(&self, job: &Job) -> bool {
+        self.task_id == job.id && job.valid(self.revision)
+    }
+
+    pub fn current(&self, job: &Job) -> bool {
+        let fg = crate::selection::foreground();
+        let rect = crate::win_native::get_window_rect(self.window.0);
+        if let Some(field) = self.context_difference(job, &fg, rect) {
+            self.trace(job, 0, &format!("context_difference={field}"));
+            return false;
+        }
+        true
+    }
+    fn context_difference(
+        &self,
+        job: &Job,
+        fg: &(isize, String),
+        rect: Option<(i32, i32, i32, i32)>,
+    ) -> Option<&'static str> {
+        if self.task_id != job.id {
+            Some("task")
+        } else if job.cancel.load(SeqCst) {
+            Some("cancelled")
+        } else if job.pending() {
+            Some("steering")
+        } else if job.revision.load(SeqCst) != self.revision {
+            Some("revision")
+        } else if fg.0 != self.window.0 {
+            Some("hwnd")
+        } else if fg.1 != self.window.1 {
+            Some("title")
+        } else if rect != self.bounds {
+            Some("bounds")
+        } else {
+            None
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn current_with(
+        &self,
+        job: &Job,
+        current_window: &(isize, String),
+        current_bounds: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
+        self.context_difference(job, current_window, current_bounds)
+            .is_none()
+    }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_with(
+        &self,
+        job: &Job,
+        current_window: &(isize, String),
+        current_bounds: Option<(i32, i32, i32, i32)>,
+        observed_frame_id: u64,
+        observed_size: (u32, u32),
+        observed_fp: &[u8],
+        latest_sig: Option<(u64, u32, u32, &[u8])>,
+        plan: &crate::agent::AgentActionPlan,
+    ) -> Result<(), &'static str> {
+        let latest_with_ts = latest_sig.map(|(id, w, h, fp)| (id, w, h, fp, 1000u64, 1000u64));
+        self.validate_with_clock(
+            job,
+            current_window,
+            current_bounds,
+            observed_frame_id,
+            1000,
+            observed_size,
+            observed_fp,
+            latest_with_ts,
+            1050,
+            plan,
+        )
+    }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_with_clock(
+        &self,
+        job: &Job,
+        current_window: &(isize, String),
+        current_bounds: Option<(i32, i32, i32, i32)>,
+        observed_frame_id: u64,
+        observed_captured_at_ms: u64,
+        observed_size: (u32, u32),
+        observed_fp: &[u8],
+        latest_sig: Option<(u64, u32, u32, &[u8], u64, u64)>,
+        now_ms: u64,
+        plan: &crate::agent::AgentActionPlan,
+    ) -> Result<(), &'static str> {
+        if !self.current_with(job, current_window, current_bounds) {
+            return Err("context_changed");
+        }
+        if matches!(
+            plan.action.as_str(),
+            "wait" | "open_app" | "open_launcher" | "inspect" | "done"
+        ) {
+            return Ok(());
+        }
+        let Some((id, w, h, fp, cap_ms, static_ms)) = latest_sig else {
+            return Err("unconfirmed_screen");
+        };
+        if (w, h) != observed_size {
+            return Err("resolution_changed");
+        }
+        if id < observed_frame_id
+            || !crate::video_stream::signature_is_fresh(
+                cap_ms,
+                static_ms,
+                observed_captured_at_ms,
+                now_ms,
+            )
+        {
+            return Err("stale_cache");
+        }
+        if id > observed_frame_id {
+            if let Some(reason) =
+                scene_change(observed_fp, fp, plan.x.zip(plan.y), &self.navigation)
+            {
+                return Err(reason);
+            }
+        }
+        if self.current_with(job, current_window, current_bounds) {
+            Ok(())
+        } else {
+            Err("context_changed")
+        }
+    }
+    pub fn trace(&self, job: &Job, frame: u64, event: &str) {
+        append_agent_log(&format!(
+            "[decision] task={} source={} request={} rev={} frame={} elapsed_ms={} {event}",
+            job.id,
+            self.source,
+            self.id,
+            self.revision,
+            frame,
+            self.started.elapsed().as_millis()
+        ));
+    }
+    pub fn watch_navigation(&mut self, points: &[(i32, i32)]) {
+        self.navigation = points.to_vec();
+    }
+
+    pub fn retain_navigation(&self, job: &Job) -> bool {
+        self.keep_navigation.load(SeqCst) && self.current(job)
+    }
+
+    fn compare_scene(
+        &self,
+        old: &[u8],
+        new: &[u8],
+        target: Option<(f64, f64)>,
+    ) -> Option<&'static str> {
+        let reason = scene_change(old, new, target, &self.navigation);
+        // The coarse classifier stops at the first hit. Check every rail independently
+        // even when a centre animation or a dialog masks a simultaneous sidebar change.
+        self.keep_navigation.store(
+            reason == Some("center_changed")
+                && !self.navigation.is_empty()
+                && classify_change(old, new, target, &self.navigation, false).is_none()
+                && navigation_stable(old, new, &self.navigation),
+            SeqCst,
+        );
+        reason
+    }
+
+    // A cached stream frame may predate cursor movement. Re-read the desktop
+    // immediately before dispatch when choosing from a detected navigation rail.
+    pub fn validate_input(
+        &self,
+        job: &Job,
+        cap: &crate::win_native::CaptureResult,
+        plan: &crate::agent::AgentActionPlan,
+    ) -> bool {
+        if self.navigation.is_empty() {
+            return self.validate(job, cap, plan);
+        }
+        self.current(job) && self.check_signature(job, cap, plan.x.zip(plan.y)) && self.current(job)
+    }
+
+    fn check_signature(
+        &self,
+        job: &Job,
+        cap: &crate::win_native::CaptureResult,
+        target: Option<(f64, f64)>,
+    ) -> bool {
+        let reason = match crate::win_native::capture_signature() {
+            Ok((w, h, _)) if (w, h) != (cap.screen_width, cap.screen_height) => {
+                "resolution_changed"
+            }
+            Ok((_, _, fp)) => match self.compare_scene(&cap.fingerprint, &fp, target) {
+                Some(reason) => reason,
+                None => return true,
+            },
+            Err(_) => "unconfirmed_screen",
+        };
+        self.trace(job, cap.frame_id, &format!("discard={reason}"));
+        false
+    }
+
+    pub fn validate(
+        &self,
+        job: &Job,
+        cap: &crate::win_native::CaptureResult,
+        plan: &crate::agent::AgentActionPlan,
+    ) -> bool {
+        let target = plan.x.zip(plan.y);
+        let reason = if !self.current(job) {
+            Some("context_changed")
+        } else if matches!(
+            plan.action.as_str(),
+            "wait" | "open_app" | "open_launcher" | "inspect" | "done"
+        ) {
+            None
+        } else if let Some((id, w, h, fp, cap_ms, static_ms)) =
+            crate::video_stream::global_video_hub().fresh_signature()
+        {
+            if w != cap.screen_width || h != cap.screen_height {
+                Some("resolution_changed")
+            } else if id < cap.frame_id
+                || !crate::video_stream::signature_is_fresh(
+                    cap_ms,
+                    static_ms,
+                    cap.captured_at_ms,
+                    now_ms(),
+                )
+            {
+                return self.check_signature(job, cap, target) && self.current(job);
+            } else if id > cap.frame_id {
+                self.compare_scene(&cap.fingerprint, &fp, target)
+            } else {
+                None
+            }
+        } else {
+            return self.check_signature(job, cap, target) && self.current(job);
+        };
+        if let Some(why) = reason {
+            self.trace(job, cap.frame_id, &format!("discard={why}"));
+            return false;
+        }
+        self.current(job)
+    }
+}
+
+// A new frame alone is not an invalidation. Prefer large coherent changes near
+// the target or centre over animation confined to other parts of the screen.
+#[cfg(test)]
+fn changed(old: &[u8], new: &[u8], target: Option<(f64, f64)>) -> bool {
+    scene_change(old, new, target, &[]).is_some()
+}
+
+pub(crate) fn navigation_stable(old: &[u8], new: &[u8], points: &[(i32, i32)]) -> bool {
+    old.len() == 2560
+        && new.len() == 2560
+        && points.iter().all(|&(x, y)| {
+            if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
+                return false;
+            }
+            let (cx, cy) = ((x * 64 / 1000).min(63), (y * 40 / 1000).min(39));
+            let mut changed = 0;
+            for yy in (cy - 1).max(0)..=cy {
+                for xx in (cx - 1).max(0)..=cx {
+                    let i = (yy * 64 + xx) as usize;
+                    if old[i].abs_diff(new[i]) > 46 {
+                        changed += 1;
+                    }
+                }
+            }
+            changed < 2
+        })
+}
+
+pub(crate) fn scene_change(
+    old: &[u8],
+    new: &[u8],
+    target: Option<(f64, f64)>,
+    navigation: &[(i32, i32)],
+) -> Option<&'static str> {
+    classify_change(old, new, target, navigation, true)
+}
+
+pub(crate) fn classify_change(
+    old: &[u8],
+    new: &[u8],
+    target: Option<(f64, f64)>,
+    navigation: &[(i32, i32)],
+    check_center: bool,
+) -> Option<&'static str> {
+    if old.len() != 2560 || new.len() != 2560 {
+        return Some("invalid_signature");
+    }
+    let region = |cx: i32, cy: i32, rx: i32, ry: i32| {
+        let (mut changed, mut total) = (0, 0);
+        for y in (cy - ry).max(0)..=(cy + ry).min(39) {
+            for x in (cx - rx).max(0)..=(cx + rx).min(63) {
+                let i = (64 * y + x) as usize;
+                total += 1;
+                if old[i].abs_diff(new[i]) > 46 {
+                    changed += 1
+                }
+            }
+        }
+        changed * 100 >= total * 60
+    };
+    if let Some((x, y)) = target {
+        if !(0.0..=1000.).contains(&x) || !(0.0..=1000.).contains(&y) {
+            return Some("invalid_target");
+        }
+        if region((x * 0.064) as i32, (y * 0.04) as i32, 2, 2) {
+            return Some("target_changed");
+        }
+    }
+    if check_center && (region(32, 20, 7, 4) || region(32, 20, 3, 2)) {
+        return Some("center_changed");
+    }
+    // One changing icon may just be a hover. Require two disjoint patches.
+    let mut previous = Vec::new();
+    for &(x, y) in navigation {
+        if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
+            continue;
+        }
+        let (cx, cy) = ((x * 64 / 1000).min(63), (y * 40 / 1000).min(39));
+        // Neighbouring icons may be only two fingerprint rows apart.
+        let mut n = 0;
+        let mut total = 0;
+        for yy in (cy - 1).max(0)..=cy {
+            for xx in (cx - 1).max(0)..=cx {
+                let i = (yy * 64 + xx) as usize;
+                total += 1;
+                if old[i].abs_diff(new[i]) > 46 {
+                    n += 1;
+                }
+            }
+        }
+        if n >= 2 && 5 * n >= 3 * total {
+            if previous
+                .iter()
+                .any(|&(a, b): &(i32, i32)| (a - cx).abs() >= 2 || (b - cy).abs() >= 2)
+            {
+                return Some("navigation_changed");
+            }
+            previous.push((cx, cy));
+        }
+    }
+    // Detect a compact rectangular UI overlay/toast/dialog near the target even when
+    // ambient background animation occurs simultaneously, without hardcoding any corner.
+    let compact_block = |x0: i32, y0: i32, x1: i32, y1: i32| -> bool {
+        let (mut count, mut min_x, mut min_y, mut max_x, mut max_y) = (0i32, 64, 40, -1, -1);
+        for y in y0.max(0)..=y1.min(39) {
+            for x in x0.max(0)..=x1.min(63) {
+                let i = (64 * y + x) as usize;
+                if old[i].abs_diff(new[i]) > 46 {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if count < 48 || count > 420 || max_x < min_x || max_y < min_y {
+            return false;
+        }
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let bbox_area = bw * bh;
+        // A target-local crop can turn a wide carousel into a seemingly compact
+        // rectangle. Check whether its edges continue outside the crop. This only
+        // affects the overlay classification; a changed input target still fails.
+        let dirty = |x: i32, y: i32| {
+            let index = (y * 64 + x) as usize;
+            old[index].abs_diff(new[index]) > 46
+        };
+        if !check_center
+            && ((min_x == x0
+                && min_x > 0
+                && (min_y..=max_y).filter(|&y| dirty(min_x - 1, y)).count() * 4 >= bh as usize * 3)
+                || (max_x == x1
+                    && max_x < 63
+                    && (min_y..=max_y).filter(|&y| dirty(max_x + 1, y)).count() * 4
+                        >= bh as usize * 3))
+        {
+            return false;
+        }
+        bw >= 6
+            && bw <= 28
+            && bh >= 5
+            && bh <= 20
+            && count * 100 >= bbox_area * 65
+            && bw * 10 <= bh * 32
+            && bh * 10 <= bw * 32
+    };
+
+    if let Some((x, y)) = target {
+        let (tx, ty) = ((x * 0.064) as i32, (y * 0.04) as i32);
+        if compact_block(tx - 10, ty - 12, tx + 10, ty + 12) {
+            return Some("overlay_near_target");
+        }
+    }
+    if compact_block(0, 0, 63, 39) {
+        return Some("overlay_detected");
+    }
+
+    // Full-scene replacement threshold raised above typical wide background banners/carousels
+    // (25%–38%) because target, center, navigation rail, and compact overlays are guarded above.
+    (crate::win_native::frame_diff_ratio(old, new) > 0.45).then_some("scene_changed")
+}
+
+/// Returns true only when Tier-1 64x40 `scene_change` returned `None` yet subtle
+/// sub-threshold deltas appeared near the target or navigation rail (e.g. a thin
+/// 2–3px selection border change), signaling escalation to Tier-2 high-res local sampling.
+#[cfg(test)]
+pub(crate) fn scene_change_ambiguous(
+    old: &[u8],
+    new: &[u8],
+    target: Option<(f64, f64)>,
+    navigation: &[(i32, i32)],
+) -> bool {
+    if old.len() != 2560 || new.len() != 2560 {
+        return false;
+    }
+    let has_subtle = |cx: i32, cy: i32, rx: i32, ry: i32| {
+        let mut subtle = 0;
+        for y in (cy - ry).max(0)..=(cy + ry).min(39) {
+            for x in (cx - rx).max(0)..=(cx + rx).min(63) {
+                let d = old[(64 * y + x) as usize].abs_diff(new[(64 * y + x) as usize]);
+                if d >= 10 {
+                    subtle += 1;
+                }
+            }
+        }
+        subtle >= 1
+    };
+    if let Some((x, y)) = target {
+        if has_subtle((x * 0.064) as i32, (y * 0.04) as i32, 2, 2) {
+            return true;
+        }
+    }
+    navigation
+        .iter()
+        .any(|&(x, y)| has_subtle((x * 64 / 1000).min(63), (y * 40 / 1000).min(39), 1, 1))
+}
+
+#[cfg(test)]
+#[path = "scene_replay.rs"]
+mod scene_replay;
+
+#[cfg(test)]
+#[path = "race_tests.rs"]
+mod race_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn center_change_cannot_mask_simultaneous_navigation_change() {
+        let job = Job::new();
+        let win = (7, "launcher".to_string());
+        let mut decision = Decision::begin_with(&job, &win, None);
+        decision.watch_navigation(&[(142, 625), (142, 677)]);
+        let old = vec![0; 2560];
+        let mut live = old.clone();
+        for y in 16..25 {
+            live[y * 64 + 25..y * 64 + 40].fill(200);
+        }
+        assert_eq!(
+            decision.compare_scene(&old, &live, Some((756., 706.))),
+            Some("center_changed")
+        );
+        assert!(
+            !decision.keep_navigation.load(SeqCst),
+            "compact modal may obscure the target"
+        );
+        for y in 16..25 {
+            live[y * 64 + 15..y * 64 + 52].fill(200);
+        }
+        assert_eq!(
+            decision.compare_scene(&old, &live, Some((756., 706.))),
+            Some("center_changed")
+        );
+        assert!(decision.keep_navigation.load(SeqCst));
+        live[25 * 64 + 8..25 * 64 + 10].fill(255);
+        assert_eq!(
+            decision.compare_scene(&old, &live, Some((756., 706.))),
+            Some("center_changed")
+        );
+        assert!(!decision.keep_navigation.load(SeqCst));
+    }
+
+    #[test]
+    fn slow_done_requires_valid_task_and_window_even_after_five_seconds() {
+        let job = Job::new();
+        let win = (7, "launcher".to_string());
+        let bounds = Some((0, 0, 1280, 800));
+        let decision = Decision::begin_with(&job, &win, bounds);
+        let done = crate::agent::parse_actions_from_raw(r#"{"action":"done"}"#)
+            .unwrap()
+            .remove(0);
+        let valid = || {
+            decision.validate_with_clock(
+                &job,
+                &win,
+                bounds,
+                1,
+                1000,
+                (1280, 800),
+                &[],
+                None,
+                6100,
+                &done,
+            )
+        };
+        assert!(valid().is_ok());
+        assert_eq!(
+            decision.context_difference(&job, &(7, "changed".into()), bounds),
+            Some("title")
+        );
+        assert_eq!(
+            decision.context_difference(&job, &(8, win.1.clone()), bounds),
+            Some("hwnd")
+        );
+        assert_eq!(
+            decision.context_difference(&job, &win, None),
+            Some("bounds")
+        );
+        job.steer("改目标".into());
+        assert_eq!(valid(), Err("context_changed"));
+        assert_eq!(
+            decision.context_difference(&job, &win, bounds),
+            Some("steering")
+        );
+        job.take_notes();
+        assert_eq!(
+            decision.context_difference(&job, &win, bounds),
+            Some("revision")
+        );
+        job.stop();
+        assert_eq!(
+            decision.context_difference(&job, &win, bounds),
+            Some("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_interrupts_inflight_work_before_completion() {
+        let job = Job::new();
+        let win = (7, "App".to_owned());
+        let decision = Decision::begin_with(&job, &win, None);
+        let pending = decision.while_current(&job, std::future::pending::<bool>());
+        let steer = async {
+            tokio::task::yield_now().await;
+            job.steer("通过其他入口".into());
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            tokio::join!(pending, steer)
+        })
+        .await
+        .expect("correction should wake the pending review");
+        assert!(result.is_none());
+        job.take_notes();
+        assert!(decision.while_current(&job, async { true }).await.is_none());
+        assert_eq!(job.until_change(1, async { true }).await, Some(true));
+    }
+
+    #[test]
+    fn restart_never_revives_cancelled_owner() {
+        let runs = Runs::default();
+        let a = Arc::new(Job::new());
+        *runs.current.lock().unwrap() = Some(a.clone());
+        runs.stop();
+        let b = Arc::new(Job::new());
+        *runs.current.lock().unwrap() = Some(b.clone());
+        assert!(!a.valid(0));
+        assert_ne!(a.id, b.id);
+        assert!(b.valid(0));
+    }
+    #[test]
+    fn consumed_correction_still_invalidates_response() {
+        let job = Job::new();
+        job.steer("改选另一个项目".into());
+        assert_eq!(job.take_notes().len(), 1);
+        assert_eq!(job.prior_notes(), vec!["改选另一个项目"]);
+        assert!(!job.valid(0));
+        assert!(job.valid(1));
+        job.changed();
+        assert!(!job.valid(1));
+    }
+    #[test]
+    fn replay_scene_changes() {
+        let base = vec![30; 2560];
+        let mut new = base.clone();
+        let target = Some((750., 750.));
+        assert!(!changed(&base, &new, target));
+        new[..320].fill(220);
+        assert!(!changed(&base, &new, target));
+        for y in 28..=32 {
+            new[y * 64 + 46..y * 64 + 51].fill(180);
+        }
+        assert!(changed(&base, &new, target));
+        new.fill(30);
+        for y in 16..=24 {
+            new[y * 64 + 25..y * 64 + 40].fill(190);
+        }
+        assert!(changed(&base, &new, target));
+        assert!(changed(&base, &[], target));
+    }
+    #[tokio::test]
+    async fn worker_holds_lane_after_parent_is_cancelled() {
+        let runs = Runs::default();
+        let lease = Arc::new(runs.lane.clone().lock_owned().await);
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = LEASE
+            .scope(lease, async {
+                input_worker(move || {
+                    wait.recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
+                    Ok(())
+                })
+            })
+            .await;
+        assert!(runs.lane.try_lock().is_err());
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(runs.lane.try_lock().is_ok());
+    }
+    #[tokio::test]
+    async fn cancel_before_poll_is_not_lost() {
+        let job = Job::new();
+        job.stop();
+        tokio::time::timeout(std::time::Duration::from_millis(50), job.stopped.notified())
+            .await
+            .unwrap();
+    }
+}

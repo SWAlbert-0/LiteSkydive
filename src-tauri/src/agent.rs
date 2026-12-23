@@ -1,0 +1,1931 @@
+use crate::config::AppConfig;
+use crate::usage::{
+    extract_http_usage, extract_http_usage_detail, record_llm_usage, record_task_summary, Stage,
+    TurnGuard,
+};
+use crate::video_stream::global_video_hub;
+use crate::win_native::{
+    capture_fingerprint_only, ensure_window_topmost, frame_diff_ratio, get_window_rect,
+    hide_window_fast, is_current_process_elevated, is_target_point_uipi_blocked, send_hotkey,
+    send_key_hold, send_mouse_click, send_mouse_move_rel, send_mouse_move_smooth,
+    send_mouse_scroll, send_unicode_text, show_window_no_activate, CaptureResult,
+};
+use crate::{ActionConfirmation, AppState, HighlightBox, OverlayDirective};
+use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub fn append_agent_log(line: &str) {
+    let path = crate::config::config_path()
+        .parent()
+        .map(|p| p.join("agent.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("agent.log"));
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AgentActionPlan {
+    pub(crate) action: String,
+    pub(crate) x: Option<f64>,
+    pub(crate) y: Option<f64>,
+    pub(crate) x2: Option<f64>,
+    pub(crate) y2: Option<f64>,
+    pub(crate) dx: Option<i32>,
+    pub(crate) dy: Option<i32>,
+    pub(crate) width: Option<f64>,
+    pub(crate) height: Option<f64>,
+    pub(crate) button: Option<String>,
+    pub(crate) double_click: Option<bool>,
+    pub(crate) alt_click: Option<bool>,
+    pub(crate) count: Option<u32>,
+    pub(crate) text: Option<String>,
+    pub(crate) press_enter: Option<bool>,
+    pub(crate) key: Option<String>,
+    pub(crate) keys: Option<Vec<String>>,
+    pub(crate) delta: Option<i32>,
+    pub(crate) ms: Option<u64>,
+    pub(crate) reason: Option<String>,
+    pub(crate) risk_tag: Option<String>,
+    pub(crate) remember_entry: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStepLog {
+    pub step: usize,
+    pub action: String,
+    pub reason: String,
+    pub latency_ms: u64,
+    pub status: String, // "running" | "done" | "blocked" | "error"
+}
+
+fn as_num(v: &serde_json::Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<f64>().ok();
+    }
+    None
+}
+
+fn extract_pair(v: &serde_json::Value) -> Option<(f64, f64)> {
+    let arr = v.as_array()?;
+    if arr.len() >= 2 {
+        return Some((as_num(&arr[0])?, as_num(&arr[1])?));
+    }
+    None
+}
+
+fn parse_single_object(obj: &serde_json::Map<String, serde_json::Value>) -> AgentActionPlan {
+    let action = obj
+        .get("action")
+        .or_else(|| obj.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("done")
+        .trim()
+        .to_lowercase();
+
+    let mut x = obj.get("x").and_then(as_num);
+    let mut y = obj.get("y").and_then(as_num);
+    let mut x2 = obj.get("x2").and_then(as_num);
+    let mut y2 = obj.get("y2").and_then(as_num);
+    let mut width = obj.get("width").or_else(|| obj.get("w")).and_then(as_num);
+    let mut height = obj.get("height").or_else(|| obj.get("h")).and_then(as_num);
+
+    if x.is_none() {
+        if let Some((px, py)) = obj.get("x").and_then(extract_pair) {
+            x = Some(px);
+            if y.is_none() {
+                y = Some(py);
+            }
+        }
+    }
+    for key in [
+        "coordinate",
+        "point",
+        "point_2d",
+        "pos",
+        "position",
+        "start",
+    ] {
+        if x.is_none() || y.is_none() {
+            if let Some((px, py)) = obj.get(key).and_then(extract_pair) {
+                x = Some(px);
+                y = Some(py);
+            }
+        }
+    }
+    for key in ["end", "target", "to"] {
+        if x2.is_none() || y2.is_none() {
+            if let Some((px, py)) = obj.get(key).and_then(extract_pair) {
+                x2 = Some(px);
+                y2 = Some(py);
+            }
+        }
+    }
+    for key in ["bbox", "box", "box_2d", "rect"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            if arr.len() == 4 {
+                if let (Some(bx1), Some(by1), Some(bx2), Some(by2)) = (
+                    as_num(&arr[0]),
+                    as_num(&arr[1]),
+                    as_num(&arr[2]),
+                    as_num(&arr[3]),
+                ) {
+                    if x.is_none() {
+                        x = Some((bx1 + bx2) / 2.0);
+                    }
+                    if y.is_none() {
+                        y = Some((by1 + by2) / 2.0);
+                    }
+                    if width.is_none() {
+                        width = Some((bx2 - bx1).abs());
+                    }
+                    if height.is_none() {
+                        height = Some((by2 - by1).abs());
+                    }
+                }
+            }
+        }
+    }
+
+    let keys = obj.get("keys").or_else(|| obj.get("key")).and_then(|v| {
+        if let Some(arr) = v.as_array() {
+            Some(
+                arr.iter()
+                    .filter_map(|k| k.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>(),
+            )
+        } else if let Some(s) = v.as_str() {
+            Some(
+                s.split('+')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        }
+    });
+
+    AgentActionPlan {
+        action,
+        x,
+        y,
+        x2,
+        y2,
+        dx: obj.get("dx").and_then(as_num).map(|n| n.round() as i32),
+        dy: obj.get("dy").and_then(as_num).map(|n| n.round() as i32),
+        width,
+        height,
+        button: obj
+            .get("button")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        double_click: obj
+            .get("doubleClick")
+            .or_else(|| obj.get("double_click"))
+            .and_then(|v| v.as_bool()),
+        alt_click: obj
+            .get("altClick")
+            .or_else(|| obj.get("alt_click"))
+            .and_then(|v| v.as_bool()),
+        count: obj
+            .get("count")
+            .or_else(|| obj.get("repeat"))
+            .and_then(as_num)
+            .map(|n| (n.round() as i64).clamp(1, 10) as u32),
+        text: obj
+            .get("text")
+            .or_else(|| obj.get("content"))
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        press_enter: obj
+            .get("pressEnter")
+            .or_else(|| obj.get("press_enter"))
+            .and_then(|v| v.as_bool()),
+        key: obj
+            .get("key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string()),
+        keys,
+        delta: obj.get("delta").and_then(as_num).map(|n| n.round() as i32),
+        ms: obj
+            .get("ms")
+            .or_else(|| obj.get("durationMs"))
+            .or_else(|| obj.get("duration_ms"))
+            .and_then(as_num)
+            .map(|n| n.max(0.0).round() as u64),
+        reason: obj
+            .get("reason")
+            .or_else(|| obj.get("thought"))
+            .or_else(|| obj.get("summary"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        remember_entry: obj
+            .get("rememberEntry")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        risk_tag: obj
+            .get("riskTag")
+            .or_else(|| obj.get("risk_tag"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+    }
+}
+
+fn extract_json_slice(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let first_obj = trimmed.find('{');
+    let first_arr = trimmed.find('[');
+    match (first_arr, first_obj) {
+        (Some(a), Some(o)) if a < o => {
+            let end = trimmed.rfind(']')?;
+            if end > a {
+                Some(trimmed[a..=end].to_string())
+            } else {
+                None
+            }
+        }
+        (Some(a), None) => {
+            let end = trimmed.rfind(']')?;
+            if end > a {
+                Some(trimmed[a..=end].to_string())
+            } else {
+                None
+            }
+        }
+        (_, Some(o)) => {
+            let end = trimmed.rfind('}')?;
+            if end > o {
+                Some(trimmed[o..=end].to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_actions_from_raw(raw: &str) -> Result<Vec<AgentActionPlan>, String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let val: serde_json::Value = if let Ok(v) = serde_json::from_str::<serde_json::Value>(cleaned) {
+        v
+    } else if let Some(slice) = extract_json_slice(cleaned) {
+        serde_json::from_str(&slice)
+            .map_err(|e| format!("JSON 格式异常: {e} | 原始输出: {slice}"))?
+    } else {
+        return Err(format!("模型未返回有效 JSON: {cleaned}"));
+    };
+
+    let mut plans = Vec::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr.iter().take(4) {
+            if let Some(obj) = item.as_object() {
+                plans.push(parse_single_object(obj));
+            }
+        }
+    } else if let Some(obj) = val.as_object() {
+        if let Some(arr) = obj.get("actions").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(4) {
+                if let Some(o) = item.as_object() {
+                    plans.push(parse_single_object(o));
+                }
+            }
+        } else {
+            plans.push(parse_single_object(obj));
+        }
+    }
+
+    if plans.is_empty() {
+        return Err(format!("未解析到任何有效动作: {cleaned}"));
+    }
+    Ok(plans)
+}
+
+pub(crate) fn needs_user_confirmation(
+    plan: &AgentActionPlan,
+    cfg: &AppConfig,
+) -> Option<(String, String)> {
+    let tag = plan.risk_tag.as_deref().unwrap_or("none");
+    let reason = plan.reason.as_deref().unwrap_or("");
+    let text_lower = format!("{} {}", reason, plan.text.as_deref().unwrap_or("")).to_lowercase();
+
+    if cfg.confirm_send_message
+        && (tag == "send_message"
+            || text_lower.contains("发送邮件")
+            || text_lower.contains("点击发送"))
+    {
+        return Some((
+            "高危操作确认：发送消息/邮件".to_string(),
+            format!(
+                "AI 准备执行：{}（动作：{}），是否放行？",
+                reason, plan.action
+            ),
+        ));
+    }
+    if cfg.confirm_delete_file
+        && (tag == "delete_file"
+            || text_lower.contains("永久删除")
+            || text_lower.contains("清空回收站"))
+    {
+        return Some((
+            "高危操作确认：删除文件".to_string(),
+            format!("AI 准备执行：{}，是否允许？", reason),
+        ));
+    }
+    if cfg.confirm_payment
+        && (tag == "payment" || text_lower.contains("确认支付") || text_lower.contains("转账"))
+    {
+        return Some((
+            "高危操作确认：支付/转账".to_string(),
+            format!("AI 准备执行：{}，是否允许？", reason),
+        ));
+    }
+    if cfg.confirm_terminal_cmd
+        && (tag == "terminal_cmd"
+            || text_lower.contains("rm -rf")
+            || text_lower.contains("remove-item")
+            || text_lower.contains("format "))
+    {
+        return Some((
+            "高危操作确认：高危命令".to_string(),
+            format!("AI 准备执行命令相关动作：{}，是否允许？", reason),
+        ));
+    }
+    None
+}
+
+pub(crate) fn emit_overlay(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    mode: &str,
+    cursor: Option<(i32, i32)>,
+    click_ripple: bool,
+    highlight_box: Option<HighlightBox>,
+    subtitle: String,
+) {
+    let d = OverlayDirective {
+        active: true,
+        mode: mode.to_string(),
+        cursor_x: cursor.map(|c| c.0),
+        cursor_y: cursor.map(|c| c.1),
+        click_ripple,
+        highlight_box,
+        subtitle: Some(subtitle),
+        cursor_color: cfg.cursor_color.clone(),
+        show_edge_glow: cfg.show_edge_glow,
+        show_subtitles: cfg.show_subtitles,
+        opacity: cfg.overlay_opacity,
+    };
+    let _ = app.emit("overlay-directive", &d);
+}
+
+fn point_hits_pill(app: &AppHandle, x: i32, y: i32) -> Option<isize> {
+    let pill = app.get_webview_window("pill")?;
+    let hwnd = pill.hwnd().ok()?.0 as isize;
+    let (left, top, right, bottom) = get_window_rect(hwnd)?;
+    let pad = 24;
+    if x >= left - pad && x <= right + pad && y >= top - pad && y <= bottom + pad {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn with_pill_dodge<F>(
+    app: &AppHandle,
+    points: &[(i32, i32)],
+    action: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let mut dodged_hwnd: Option<isize> = None;
+    for &(px, py) in points {
+        if let Some(h) = point_hits_pill(app, px, py) {
+            dodged_hwnd = Some(h);
+            break;
+        }
+    }
+    struct Restore(Option<isize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(h) = self.0 {
+                show_window_no_activate(h);
+            }
+        }
+    }
+    let _restore = Restore(dodged_hwnd);
+    if let Some(h) = dodged_hwnd {
+        append_agent_log("  -> pill collision detected, temporarily hiding pill before SendInput");
+        hide_window_fast(h);
+        tokio::time::sleep(Duration::from_millis(55)).await;
+    }
+    let res = action();
+    if dodged_hwnd.is_some() {
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+    res
+}
+
+pub(crate) fn reassert_windows_topmost(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            if let Ok(hwnd) = overlay.hwnd() {
+                ensure_window_topmost(hwnd.0 as isize);
+            }
+        }
+        if let Some(pill) = app.get_webview_window("pill") {
+            if pill.is_visible().unwrap_or(false) {
+                if let Ok(hwnd) = pill.hwnd() {
+                    ensure_window_topmost(hwnd.0 as isize);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn wait_while_user_typing(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    mode: &str,
+    state: &AppState,
+    job: &crate::lifecycle::Job,
+) -> bool {
+    if !state.user_typing_pause.load(Ordering::SeqCst) {
+        return false;
+    }
+    append_agent_log("  -> paused while user is typing in command bar...");
+    emit_overlay(
+        app,
+        cfg,
+        mode,
+        None,
+        false,
+        None,
+        "已暂停操作 — 等待你输入完纠偏指令按回车继续...".to_string(),
+    );
+    while state.user_typing_pause.load(Ordering::SeqCst) && !job.cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !job.cancel.load(Ordering::SeqCst) {
+        append_agent_log("  -> user finished typing, resuming task (will re-observe fresh frame)");
+    }
+    true
+}
+
+/// High-precision single-shot coordinate refinement via qwen3.8-27b (2.5px avg error)
+/// used automatically when the fast realtime stream misses or repeats a stalled click.
+pub(crate) async fn refine_click_with_27b(
+    cfg: &AppConfig,
+    frame_data_url: &str,
+    target_desc: &str,
+) -> Option<(f64, f64)> {
+    let ep = cfg.resolve_role("fast_eye");
+    if !ep.has_credentials() || ep.api_base.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .ok()?;
+    let url = format!("{}/chat/completions", ep.api_base);
+    let model = if ep.model.is_empty() {
+        "qwen3.8-27b".to_string()
+    } else {
+        ep.model.clone()
+    };
+    let mut payload = serde_json::json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 120,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是高精度桌面坐标定位专家。所有坐标严格使用 0..1000 归一化整数坐标。仅输出严格 JSON：{\"action\":\"click\",\"x\":int,\"y\":int}"
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": frame_data_url } },
+                    { "type": "text", "text": format!("请精确定位以下目标中心点的 0..1000 坐标：{target_desc}") }
+                ]
+            }
+        ]
+    });
+    if ep.provider_id == "bailian" {
+        payload["enable_thinking"] = serde_json::json!(false);
+    }
+    let mut req = client.post(&url).json(&payload);
+    if !ep.api_key.is_empty() {
+        req = req.bearer_auth(&ep.api_key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let (in_tok, out_tok) = extract_http_usage(&body);
+    record_llm_usage(None, &ep.provider_id, &model, in_tok, out_tok);
+    let content = body.pointer("/choices/0/message/content")?.as_str()?;
+    let plans = parse_actions_from_raw(content).ok()?;
+    let first = plans.first()?;
+    Some((first.x?, first.y?))
+}
+
+pub(crate) async fn capture_screen_resilient(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    mode: &str,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<CaptureResult, String> {
+    capture_screen_resilient_capped(app, cfg, mode, cancel_flag, usize::MAX).await
+}
+
+pub(crate) async fn capture_screen_resilient_capped(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    mode: &str,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    max_jpeg_bytes: usize,
+) -> Result<CaptureResult, String> {
+    let max_width = cfg.capture_max_width;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut logged_transient = false;
+    let hub = global_video_hub();
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("任务已被用户中断".to_string());
+        }
+        let hub_clone = hub.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            hub_clone.grab_latest_jpeg_capped(max_width, 78, max_jpeg_bytes)
+        })
+        .await
+        .map_err(|e| format!("截屏线程异常: {e}"))?;
+        match res {
+            Ok(cap) => return Ok(cap),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    append_agent_log(&format!("  -> capture failed permanently after 25s: {e}"));
+                    return Err(format!(
+                        "{e}（可能是系统权限弹窗 UAC 或独占全屏阻断了截屏）"
+                    ));
+                }
+                if !logged_transient {
+                    logged_transient = true;
+                    append_agent_log(&format!(
+                        "  -> transient capture failure ({e}), waiting up to 25s for UAC/fullscreen switch..."
+                    ));
+                    emit_overlay(
+                        app,
+                        cfg,
+                        mode,
+                        None,
+                        false,
+                        None,
+                        "检测到系统弹窗(UAC)或全屏切换，等待画面恢复...".to_string(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
+    }
+}
+
+/// Smart wait reading directly from DXGI GPU frame stream (0 capture overhead).
+/// When `allow_early_wake == false` (continuous animations such as auto-battle, cutscenes, or video/render progress),
+/// sleeps the full requested `max_ms` (still interruptible immediately by cancel/typing pause) so we don't burn
+/// tokens waking up every 1.5s on normal animation frames.
+pub(crate) async fn wait_for_frame_change(
+    base_fp: &[u8],
+    max_ms: u64,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    allow_early_wake: bool,
+) -> (bool, u64, f32) {
+    let t0 = Instant::now();
+    let limit = max_ms.clamp(600, 10_000);
+    let min_settle = (limit / 2).clamp(1200, 2200).min(limit);
+    let mut peak_diff: f32 = 0.0;
+    let hub = global_video_hub();
+
+    while (t0.elapsed().as_millis() as u64) < limit {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return (
+                peak_diff > 0.015,
+                t0.elapsed().as_millis() as u64,
+                peak_diff,
+            );
+        }
+        let elapsed = t0.elapsed().as_millis() as u64;
+        let step_ms = if !allow_early_wake {
+            200
+        } else if elapsed < min_settle {
+            250
+        } else {
+            320
+        };
+        tokio::time::sleep(Duration::from_millis(step_ms)).await;
+
+        if !allow_early_wake {
+            continue;
+        }
+        let elapsed_now = t0.elapsed().as_millis() as u64;
+        if elapsed_now < min_settle {
+            continue;
+        }
+        let fp_opt = if let Some((_, fp)) = hub.latest_fingerprint() {
+            Some(fp)
+        } else {
+            tokio::task::spawn_blocking(capture_fingerprint_only)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        };
+        if let Some(curr) = fp_opt {
+            let diff = frame_diff_ratio(base_fp, &curr);
+            if diff > peak_diff {
+                peak_diff = diff;
+            }
+            if diff > 0.045 {
+                return (true, t0.elapsed().as_millis() as u64, peak_diff);
+            }
+        }
+    }
+    let final_fp = if let Some((_, fp)) = hub.latest_fingerprint() {
+        Some(fp)
+    } else {
+        tokio::task::spawn_blocking(capture_fingerprint_only)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+    };
+    if let Some(curr) = final_fp {
+        let diff = frame_diff_ratio(base_fp, &curr);
+        if diff > peak_diff {
+            peak_diff = diff;
+        }
+    }
+    (
+        peak_diff > 0.015,
+        t0.elapsed().as_millis() as u64,
+        peak_diff,
+    )
+}
+
+pub async fn run_desktop_task(
+    app: AppHandle,
+    task: String,
+    job: &crate::lifecycle::Job,
+) -> Result<String, String> {
+    append_agent_log(&format!("=== INCOMING TASK: '{task}' ==="));
+    let state = app.state::<AppState>();
+    let mut cfg = state.config.lock().unwrap().clone();
+    cfg.normalize();
+
+    let rt_ep = cfg.resolve_role("realtime");
+    let vlm_ep = cfg.resolve_role("fast_eye");
+
+    if !rt_ep.has_credentials() && !vlm_ep.has_credentials() {
+        append_agent_log("ABORT: no provider api_key configured");
+        return Err(
+            "尚未配置任何服务商 API Key，请先右键托盘 → 设置 → 模型与接口 配置".to_string(),
+        );
+    }
+
+    // Auto-hide our own Settings window so it never sits in the middle of the desktop blocking the AI
+    if let Some(settings_win) = app.get_webview_window("settings") {
+        if settings_win.is_visible().unwrap_or(false) {
+            let _ = settings_win.hide();
+            append_agent_log("  -> auto-hid LiteSkydive settings window before starting task");
+            tokio::time::sleep(Duration::from_millis(90)).await;
+        }
+    }
+
+    // Wake DXGI GPU real-time video capture stream for the entire duration of the task
+    let _video_lease = global_video_hub().acquire_lease();
+
+    // Route to Skydive-native Real-Time Video Stream engine when configured & supported
+    if cfg.execution_engine != "http_vlm" && rt_ep.has_credentials() && !rt_ep.ws_host.is_empty() {
+        if job.cancel.load(Ordering::SeqCst) {
+            return Err("任务已被用户中断".to_string());
+        }
+        match crate::stream_agent::run_realtime_stream_task(
+            app.clone(),
+            task.clone(),
+            cfg.clone(),
+            job,
+        )
+        .await
+        {
+            Ok(summary) => return Ok(summary),
+            Err(ws_err) if ws_err.starts_with("WS_CONNECT_FALLBACK:") => {
+                if job.cancel.load(Ordering::SeqCst) {
+                    return Err("任务已被用户中断".to_string());
+                }
+                append_agent_log(&format!(
+                    "  -> Realtime stream unavailable ({ws_err}), auto-falling back to HTTP VLM ({}/{})",
+                    vlm_ep.provider_id, vlm_ep.model
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if job.cancel.load(Ordering::SeqCst) {
+        return Err("任务已被用户中断".to_string());
+    }
+    run_http_vlm_task(app, task, cfg, job).await
+}
+
+pub async fn run_http_vlm_task(
+    app: AppHandle,
+    task: String,
+    cfg: AppConfig,
+    job: &crate::lifecycle::Job,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+
+    let mode = state.runtime.lock().unwrap().mode.clone();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    let ep = cfg.resolve_role("fast_eye");
+    if !ep.has_credentials() || ep.api_base.is_empty() {
+        return Err(format!(
+            "视觉定位服务商 ({}) 未配置 API Key 或接口地址，请在设置中填写",
+            ep.provider_id
+        ));
+    }
+    let url = format!("{}/chat/completions", ep.api_base);
+    let model = ep.model.clone();
+    append_agent_log(&format!(
+        "=== START HTTP TASK: '{task}' | mode={mode} | provider={} | model={model} | admin={} ===",
+        ep.provider_id,
+        is_current_process_elevated()
+    ));
+
+    let max_effective_steps: usize = if mode == "guide" { 1 } else { 60 };
+    let mut effective_step: usize = 0;
+    let mut task_in_tokens: u64 = 0;
+    let mut task_out_tokens: u64 = 0;
+    let mut task_cost_cny: f64 = 0.0;
+    let mut consecutive_stuck_waits: usize = 0;
+    let mut total_wait_ms: u64 = 0;
+    let mut consecutive_no_change: usize = 0;
+    let mut launches = crate::app_launch::LaunchState::for_task(&task, mode == "agent");
+    let mut history_summary: Vec<String> = Vec::new();
+    let mut steering_notes = job.prior_notes();
+    for note in &steering_notes {
+        launches.steer(note);
+    }
+    let mut prev_data_url: Option<String> = None;
+    let mut prev_fingerprint: Option<Vec<u8>> = None;
+    let mut final_summary =
+        format!("已达最大操作步数（{max_effective_steps}步），请检查画面或继续补充指令");
+
+    let mut guard = crate::interaction::ClickGuard::default();
+    let mut last_click: Option<(f64, f64, bool)> = None;
+    let mut repeats = 0;
+    let mut blocked_hint = String::new();
+    let mut selection = crate::selection::Selection::default();
+    let mut scroll_epochs = crate::interaction::ScrollEpochTracker::default();
+    let mut turns = 0usize;
+    let mut discarded = 0u32;
+    'observe: while effective_step < max_effective_steps {
+        if discarded >= 8 {
+            final_summary = "连续多次画面或指令变化，已停止执行旧操作。".into();
+            break;
+        }
+        if selection.exhausted() {
+            final_summary = format!("无法确认当前选中对象，已停止。{}", selection.hint);
+            break;
+        }
+        turns += 1;
+        if turns > 90 || guard.exhausted() {
+            final_summary = "重复点击未能推进，已停止。请补充操作入口。".into();
+            break;
+        }
+        let _ = wait_while_user_typing(&app, &cfg, &mode, &state, job).await;
+        if job.cancel.load(Ordering::SeqCst) {
+            final_summary = "任务已被用户中断".to_string();
+            break;
+        }
+
+        // Re-assert topmost Z-order (without stealing focus) so borderless fullscreen apps don't bury the pill/overlay
+        reassert_windows_topmost(&app);
+
+        // Collect any live mid-task user steering instructions
+        let fresh_steers = job.take_notes();
+        for note in &fresh_steers {
+            selection.steer(note);
+            launches.steer(note);
+        }
+        if !fresh_steers.is_empty() {
+            guard = Default::default();
+            last_click = None;
+            blocked_hint.clear();
+            for s in fresh_steers {
+                append_agent_log(&format!("  [STEERING] {s}"));
+                steering_notes.push(s);
+            }
+            consecutive_stuck_waits = 0;
+            total_wait_ms = 0;
+        }
+
+        let display_step = effective_step + 1;
+        emit_overlay(
+            &app,
+            &cfg,
+            &mode,
+            None,
+            false,
+            None,
+            format!("第 {display_step} 步：观察屏幕并规划动作 ({model})..."),
+        );
+
+        let observed_window = crate::selection::foreground();
+        let mut decision =
+            crate::lifecycle::Decision::begin_for_source(job, &observed_window, "http_vlm");
+        let mut turn = TurnGuard::new(job, decision.request_id(), "fast_eye");
+        let cap = capture_screen_resilient(&app, &cfg, &mode, &job.cancel).await?;
+
+        // Check if previous non-wait step actually changed the screen
+        let mut diff_warning = String::new();
+        if let Some(ref pfp) = prev_fingerprint {
+            let diff = frame_diff_ratio(pfp, &cap.fingerprint);
+            if diff < 0.004 && total_wait_ms == 0 && !history_summary.is_empty() {
+                consecutive_no_change += 1;
+                diff_warning = format!(
+                    "\n⚠ 画面检测提示：上一步操作后屏幕像素几乎未变化（diff={:.4}，连续第{}次）。请检查是否点偏、需要双击、或改用快捷键。",
+                    diff, consecutive_no_change
+                );
+            } else {
+                consecutive_no_change = 0;
+            }
+        }
+
+        let restricted = crate::interaction::cursor_restricted();
+        if restricted {
+            diff_warning
+                .push_str("\n光标隐藏或受限，请优先已知快捷键或在支持时使用 altClick=true。");
+        }
+        diff_warning.push_str(&blocked_hint);
+        let sys_prompt = format!(
+            "你是运行在 Windows 桌面上的极速电脑操作助手 LiteSkydive。\n\
+当前模式：{}。\n\
+【坐标系铁律】所有坐标 (x, y, x2, y2, width, height) 必须严格使用 **0 到 1000 的归一化整数坐标**（屏幕左上角为 (0,0)，右下角为 (1000,1000)，中心为 (500,500)）。\n\
+【输出格式】仅输出严格 JSON（不要 Markdown 代码块或多余文字）：\n\
+- 单步动作：输出单个 JSON 对象 {{\"action\": ...}}\n\
+- 确定性连贯动作（提速推荐）：可输出最多 3 个连续动作的 JSON 数组，例如 [{{\"action\":\"hotkey\",\"keys\":[\"win\",\"r\"],\"reason\":\"打开运行\"}},{{\"action\":\"type\",\"text\":\"calc\",\"pressEnter\":true,\"reason\":\"输入calc回车\"}}] 或 [{{\"action\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"],\"reason\":\"聚焦地址栏\"}},{{\"action\":\"type\",\"text\":\"https://space.bilibili.com/\",\"pressEnter\":true,\"reason\":\"打开B站\"}}]\n\
+可用 action：\n\
+- query_application: {{\"action\":\"query_application\",\"name\":\"在本次打开任务中只读核验的应用全名\"}}\n\
+- click: {{\"action\":\"click\",\"x\":int,\"y\":int,\"button\":\"left|right\",\"doubleClick\":false,\"altClick\":false,\"reason\":\"说明\",\"riskTag\":\"none|send_message|delete_file|payment|terminal_cmd\"}}\n\
+- double_click: {{\"action\":\"double_click\",\"x\":int,\"y\":int,\"reason\":\"双击桌面图标或文件\"}}\n\
+- type: {{\"action\":\"type\",\"text\":\"文字\",\"pressEnter\":true,\"reason\":\"输入文字\"}}\n\
+- hotkey: {{\"action\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"],\"reason\":\"快捷键\"}}\n\
+- key_hold: {{\"action\":\"key_hold\",\"key\":\"w\",\"ms\":1200,\"reason\":\"长按按键\"}}\n\
+- drag: {{\"action\":\"drag\",\"x\":int,\"y\":int,\"x2\":int,\"y2\":int,\"reason\":\"拖拽\"}}\n\
+- inspect: {{\"action\":\"inspect\",\"x\":int,\"y\":int,\"reason\":\"局部放大读字，不移动鼠标\"}}\n\
+- hover: {{\"action\":\"hover\",\"x\":int,\"y\":int,\"reason\":\"悬停查看图标名称，等待新帧\"}}\n\
+- move_rel: {{\"action\":\"move_rel\",\"dx\":int,\"dy\":int,\"reason\":\"相对鼠标位移\"}}\n\
+- scroll: {{\"action\":\"scroll\",\"x\":int,\"y\":int,\"delta\":-3,\"reason\":\"滚动\"}}\n\
+- highlight: {{\"action\":\"highlight\",\"x\":int,\"y\":int,\"width\":int,\"height\":int,\"reason\":\"目标说明\"}}\n\
+- wait: {{\"action\":\"wait\",\"ms\":3000,\"reason\":\"等待加载（程序会自动检测画面变化提前唤醒）\"}}\n\
+- done: {{\"action\":\"done\",\"reason\":\"已完成任务的简短总结\"}}\n\
+规则：\n\
+1. 必须用 0..1000 归一化坐标！任务栏垂直中心约 y=975。\n\
+2. guide 模式只返回单个 highlight，不要点击。\n\
+3. 打开应用使用 open_app，text 填准确名称，可在本地复用入口。模型推断需通过中间启动器时用 open_launcher。窗口加载时不重复启动。done 时如成功路径值得保留，附加 rememberEntry 布尔值。\n\
+4. 浏览器访问网站优先直接点击可见书签，或连续返回 [ctrl+l, type+enter]。\n\
+5. 若提供两张截图，图1是操作前、图2是操作后最新画面，请对比确认上一步是否生效。\n\
+6. 画面已达成目标时立即返回 done。",
+            mode
+        );
+
+        let history_text = if history_summary.is_empty() {
+            "无".to_string()
+        } else {
+            history_summary
+                .iter()
+                .rev()
+                .take(12)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let steering_block = if steering_notes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n【用户中途实时补充/纠偏（最高优先级，请立即按此调整）】：\n- {}",
+                steering_notes.join("\n- ")
+            )
+        };
+
+        let extra = consecutive_no_change > 0 || !blocked_hint.is_empty();
+        launches.observe(&observed_window, &mut selection);
+        let (win_ctx, ocr_ctx, terminal_ocr, hint) = selection
+            .observe_turn(
+                &observed_window,
+                &cap,
+                job,
+                &mut turn,
+                &task,
+                &steering_notes,
+                restricted,
+                extra,
+            )
+            .await;
+        let Some(context) = launches.prepare(&decision, job, &selection).await else {
+            turn.outcome = "discarded";
+            decision.trace(job, cap.frame_id, "discard=steering_during_lookup");
+            continue 'observe;
+        };
+        if launches.exhausted() && decision.current(job) {
+            turn.outcome = "no_progress";
+            decision.trace(job, cap.frame_id, "replan=exhausted");
+            final_summary = "没有足够的新证据确认目标，已停止重复探索。请补充入口信息。".into();
+            break;
+        }
+        diff_warning.push_str(&hint);
+        diff_warning.push_str(&context);
+        decision.watch_navigation(selection.navigation_points(observed_window.0));
+        if launches.active() {
+            diff_warning.push_str(&crate::app_launch::GUIDANCE.replace("gui_", ""));
+        }
+        if selection.exhausted() {
+            final_summary = selection.hint.clone();
+            break;
+        }
+        let compact_history = crate::stream_agent::compress_completed_history(&history_summary, "");
+        let hist_part = if compact_history.is_empty() {
+            format!("\n最近已执行步骤：{history_text}")
+        } else {
+            compact_history
+        };
+        // Keep stable task + compressed history ahead of volatile observation and steering
+        // to maximize HTTP prefix caching on compatible providers.
+        let user_text = format!(
+            "主任务：{task}{hist_part}\n请输出下一步严格 JSON（单个对象或最多3步确定性数组）：{win_ctx}{ocr_ctx}{diff_warning}{steering_block}"
+        );
+
+        // Dual-frame visual memory: pass [prev_frame, current_frame] when available
+        let mut user_content = Vec::new();
+        if let Some(ref prev_url) = prev_data_url {
+            user_content.push(serde_json::json!({
+                "type": "text",
+                "text": "图1（上一步操作前画面）："
+            }));
+            user_content.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": prev_url }
+            }));
+            user_content.push(serde_json::json!({
+                "type": "text",
+                "text": "图2（当前最新画面）："
+            }));
+        }
+        user_content.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": cap.data_url }
+        }));
+        user_content.push(serde_json::json!({
+            "type": "text",
+            "text": user_text
+        }));
+
+        let http_max_tokens = if ep.provider_id == "bailian" {
+            360
+        } else {
+            1536
+        };
+        let mut payload = serde_json::json!({
+            "model": model,
+            "temperature": 0,
+            "max_tokens": http_max_tokens,
+            "messages": [
+                { "role": "system", "content": sys_prompt },
+                { "role": "user", "content": user_content }
+            ]
+        });
+        if ep.provider_id == "bailian" {
+            payload["enable_thinking"] = serde_json::json!(false);
+        }
+
+        if !decision.current(job) {
+            turn.outcome = "discarded";
+            decision.trace(job, cap.frame_id, "discard=observation_changed");
+            discarded += 1;
+            selection.invalidate();
+            continue 'observe;
+        }
+        decision.trace(job, cap.frame_id, "request");
+        launches.requested(&selection);
+        turn.request_started();
+        let t0 = Instant::now();
+        let mut req = client.post(&url).json(&payload);
+        if !ep.api_key.is_empty() {
+            req = req.bearer_auth(&ep.api_key);
+        }
+        let Some(response) = decision.while_current(job, req.send()).await else {
+            turn.outcome = "discarded";
+            decision.trace(job, cap.frame_id, "discard=steering_during_response");
+            continue 'observe;
+        };
+        let resp = response.map_err(|e| format!("模型请求失败: {e}"))?;
+        turn.headers_ms = Some(t0.elapsed().as_millis() as u64);
+
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "模型返回 HTTP {st}: {}",
+                err_txt.chars().take(200).collect::<String>()
+            ));
+        }
+
+        let Some(body) = decision
+            .while_current(job, resp.json::<serde_json::Value>())
+            .await
+        else {
+            decision.trace(job, cap.frame_id, "discard=steering_during_response");
+            turn.outcome = "discarded";
+            continue 'observe;
+        };
+        let body_json = body.map_err(|e| format!("解析模型 JSON 失败: {e}"))?;
+        let usage_detail = extract_http_usage_detail(&body_json);
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        turn.response_ms = Some(latency_ms);
+        let turn_cost = turn.record_usage(Some(&app), &ep.provider_id, &model, usage_detail, false);
+        task_in_tokens += usage_detail.input_tokens;
+        task_out_tokens += usage_detail.output_tokens;
+        task_cost_cny += turn_cost;
+        macro_rules! reobserve {
+            () => {{
+                turn.outcome = "discarded";
+                discarded += 1;
+                selection.reobserve(decision.retain_navigation(job), &cap.fingerprint);
+                prev_data_url = None;
+                continue 'observe;
+            }};
+        }
+        let raw_content = body_json
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        append_agent_log(&format!(
+            "Turn (step={}, {}ms, dual_frame={}): {}",
+            display_step,
+            latency_ms,
+            prev_data_url.is_some(),
+            raw_content.replace('\n', " ")
+        ));
+
+        if job.cancel.load(Ordering::SeqCst) {
+            final_summary = "任务已被用户中断".to_string();
+            break;
+        }
+
+        if !decision.current(job) {
+            decision.trace(job, cap.frame_id, "discard=late_response");
+            reobserve!();
+        }
+        let plans = parse_actions_from_raw(&raw_content)?;
+        turn.first_action_ms = Some(t0.elapsed().as_millis() as u64);
+        let norm_to_px_x = |v: f64| -> i32 {
+            ((v.clamp(0.0, 1000.0) / 1000.0) * (cap.screen_width as f64)).round() as i32
+        };
+        let norm_to_px_y = |v: f64| -> i32 {
+            ((v.clamp(0.0, 1000.0) / 1000.0) * (cap.screen_height as f64)).round() as i32
+        };
+
+        let mut should_terminate_task = false;
+        let mut did_non_wait_action = false;
+        let observed_scroll_epoch = scroll_epochs.current_epoch(observed_window.0);
+
+        for (batch_idx, mut plan) in plans.into_iter().enumerate() {
+            if plan.action == "query_application" {
+                let Some(status) = launches
+                    .query(plan.text.as_deref().unwrap_or_default(), &decision, job)
+                    .await
+                else {
+                    reobserve!()
+                };
+                turn.outcome = "queried";
+                blocked_hint = format!("\n只读查询结果：{status}。未发送任何输入。");
+                break;
+            }
+            if mode == "agent" && selection.probe_first(&mut plan, observed_window.0) {
+                decision.trace(job, cap.frame_id, "probe_before_click");
+            }
+            let review_timer = turn.stage(Stage::Review);
+            turn.outcome = "blocked";
+            if let Some(msg) = launches
+                .guard(
+                    &plan,
+                    &observed_window,
+                    (cap.screen_width, cap.screen_height),
+                )
+                .await
+            {
+                decision.trace(job, cap.frame_id, "entry_rejected");
+                blocked_hint = msg.into();
+                if msg.contains("已停止") {
+                    final_summary = msg.into();
+                    should_terminate_task = true;
+                }
+                break;
+            }
+            if job.cancel.load(Ordering::SeqCst) {
+                final_summary = "任务已被用户中断".to_string();
+                should_terminate_task = true;
+                break;
+            }
+            if effective_step >= max_effective_steps {
+                break;
+            }
+            if plan.action == "done" && did_non_wait_action {
+                break;
+            }
+            // If user sent a live steering correction mid-batch, stop stale batch actions and re-plan immediately
+            if job.pending() || state.user_typing_pause.load(Ordering::SeqCst) {
+                append_agent_log("  -> mid-batch steering detected, re-planning immediately");
+                break;
+            }
+
+            let reason = plan.reason.clone().unwrap_or_else(|| plan.action.clone());
+
+            if mode == "agent" {
+                if matches!(
+                    plan.action.as_str(),
+                    "click"
+                        | "left_click"
+                        | "leftclick"
+                        | "double_click"
+                        | "doubleclick"
+                        | "right_click"
+                        | "rightclick"
+                ) {
+                    let x = plan.x.ok_or("click 缺少 x")?;
+                    let y = plan.y.ok_or("click 缺少 y")?;
+                    let alt = plan.alt_click.unwrap_or(false);
+                    repeats = if last_click
+                        .is_some_and(|(a, b, m)| m == alt && (x - a).hypot(y - b) < 32.)
+                    {
+                        repeats + 1
+                    } else {
+                        0
+                    };
+                    let stepper = ["增加", "减少", "翻页", "加号", "减号"]
+                        .iter()
+                        .any(|word| reason.contains(word));
+                    if guard.reject(x, y, alt, repeats >= if stepper { 6 } else { 2 }) {
+                        append_agent_log(&format!("HTTP HARD-BLOCKED click ({x},{y}) alt={alt}"));
+                        blocked_hint = format!(
+                            "\n点击 ({x},{y}) 已被拦截，改用已确认的快捷键或其他交互方式。"
+                        );
+                        break;
+                    }
+                    last_click = Some((x, y, alt));
+                } else if matches!(
+                    plan.action.as_str(),
+                    "hotkey" | "open_app" | "open_launcher"
+                ) {
+                    guard = Default::default();
+                    last_click = None;
+                    blocked_hint.clear();
+                }
+            }
+            if !decision.validate(job, &cap, &plan) {
+                reobserve!();
+            }
+            if mode == "agent"
+                && !selection
+                    .check(
+                        &plan,
+                        &cfg,
+                        &cap.data_url,
+                        job,
+                        &decision,
+                        &task,
+                        &steering_notes,
+                        &history_summary,
+                        &ocr_ctx,
+                        &observed_window,
+                        did_non_wait_action,
+                    )
+                    .await
+            {
+                if !decision.current(job) {
+                    reobserve!();
+                }
+                break;
+            }
+            if mode == "agent" && plan.action == "done" {
+                let _verify = turn.stage(Stage::Verify);
+                match crate::completion::verify(
+                    &cfg,
+                    job,
+                    &decision,
+                    &cap,
+                    &observed_window.1,
+                    &task,
+                    &steering_notes,
+                    &history_summary,
+                    &terminal_ocr,
+                )
+                .await
+                {
+                    crate::completion::Verdict::Verified => (),
+                    crate::completion::Verdict::Reobserve => reobserve!(),
+                    crate::completion::Verdict::Unverified(why) => {
+                        final_summary = format!("完成情况未核实，已停止：{why}");
+                        turn.outcome = "unverified";
+                        should_terminate_task = true;
+                        break;
+                    }
+                }
+            }
+            let critical_selection_action = selection.is_critical_pending();
+            if job.cancel.load(Ordering::SeqCst)
+                || job.pending()
+                || state.user_typing_pause.load(Ordering::SeqCst)
+            {
+                selection.rollback_input();
+                break;
+            }
+            // Safety guardrail check
+            if mode == "agent" {
+                if let Some((title, detail)) = needs_user_confirmation(&plan, &cfg) {
+                    let rx = state.request_confirmation(
+                        &app,
+                        Some(job),
+                        ActionConfirmation {
+                            id: format!("step-{display_step}-{batch_idx}"),
+                            title,
+                            detail,
+                            risk_level: "high".to_string(),
+                        },
+                    );
+                    let approved = rx.await.unwrap_or(false);
+                    if !approved || job.cancel.load(Ordering::SeqCst) {
+                        selection.rollback_input();
+                        state.push_step_log(
+                            job,
+                            &app,
+                            TaskStepLog {
+                                step: display_step,
+                                action: plan.action.clone(),
+                                reason: format!("已拦截：{reason}"),
+                                latency_ms,
+                                status: "blocked".to_string(),
+                            },
+                        );
+                        final_summary = format!("已在高危步骤安全停止：{reason}");
+                        should_terminate_task = true;
+                        break;
+                    }
+                }
+            }
+
+            if !decision.validate(job, &cap, &plan) {
+                reobserve!();
+            }
+            drop(review_timer);
+            let px = plan.x.map(norm_to_px_x);
+            decision.trace(
+                job,
+                cap.frame_id,
+                &format!(
+                    "action={} kind={}",
+                    crate::lifecycle::next_id(),
+                    plan.action
+                ),
+            );
+            let py = plan.y.map(norm_to_px_y);
+
+            if plan.action != "wait" {
+                effective_step += 1;
+                consecutive_stuck_waits = 0;
+                total_wait_ms = 0;
+                did_non_wait_action = true;
+            }
+
+            let _exec = (plan.action != "wait").then(|| turn.stage(Stage::Exec));
+            let mut failed = false;
+            match plan.action.as_str() {
+                "open_app" | "open_launcher" => {
+                    let app_name = plan
+                        .text
+                        .clone()
+                        .or_else(|| plan.reason.clone())
+                        .unwrap_or_default();
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("直达打开/切换：{app_name}"),
+                    );
+                    if mode == "agent" {
+                        match launches
+                            .open(
+                                &app_name,
+                                plan.action == "open_launcher",
+                                &decision,
+                                job,
+                                &mut turn,
+                            )
+                            .await
+                        {
+                            Ok(msg) => {
+                                append_agent_log(&format!("  -> open_app OK: {msg}"));
+                            }
+                            Err(e) if e.starts_with("UIPI_ELEVATION_REQUIRED:") => {
+                                selection.rollback_input();
+                                let clean =
+                                    e.trim_start_matches("UIPI_ELEVATION_REQUIRED:").to_string();
+                                append_agent_log(&format!("  -> PRE-FLIGHT UIPI BLOCKED: {clean}"));
+                                emit_overlay(&app, &cfg, &mode, None, false, None, clean.clone());
+                                final_summary = clean;
+                                tokio::time::sleep(Duration::from_millis(1400)).await;
+                                should_terminate_task = true;
+                                break;
+                            }
+                            Err(e) => {
+                                failed = true;
+                                append_agent_log(&format!("  -> open_app miss: {e}"));
+                            }
+                        }
+                    }
+                }
+                "done" => {
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("已完成：{reason}"),
+                    );
+                    final_summary = reason;
+                    turn.outcome = "verified";
+                    if mode == "agent" && plan.remember_entry && decision.valid_revision(job) {
+                        launches.remember(selection.launch_confirmed());
+                    }
+                    should_terminate_task = true;
+                    break;
+                }
+                "wait" => {
+                    let _wait = turn.stage(Stage::Wait);
+                    let wait_ms = plan.ms.unwrap_or(3000).clamp(800, 10_000);
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("等待画面更新（{reason}）..."),
+                    );
+                    let (changed, waited, peak_diff) =
+                        wait_for_frame_change(&cap.fingerprint, wait_ms, &job.cancel, true).await;
+                    total_wait_ms += waited;
+                    if changed {
+                        // Screen is actively loading/animating — do NOT treat as stuck!
+                        consecutive_stuck_waits = 0;
+                    } else {
+                        consecutive_stuck_waits += 1;
+                    }
+                    append_agent_log(&format!(
+                        "  -> smart wait finished in {waited}ms (frame_changed={changed}, peak_diff={peak_diff:.4}, stuck_waits={consecutive_stuck_waits}, total_wait_ms={total_wait_ms})"
+                    ));
+                    if consecutive_stuck_waits >= 8 {
+                        final_summary =
+                            "画面连续静止无变化（已等待多次），请检查目标程序是否卡住或需要管理员权限"
+                                .to_string();
+                        should_terminate_task = true;
+                    } else if total_wait_ms >= 120_000 {
+                        final_summary =
+                            "已连续等待加载超过 2 分钟仍未进入下一步，已自动暂停".to_string();
+                        should_terminate_task = true;
+                    }
+                    break;
+                }
+                "highlight" => {
+                    let hx = px.unwrap_or(cap.screen_width as i32 / 2);
+                    let hy = py.unwrap_or(cap.screen_height as i32 / 2);
+                    let hw = plan.width.map(norm_to_px_x).unwrap_or(140).max(40);
+                    let hh = plan.height.map(norm_to_px_y).unwrap_or(56).max(30);
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        "guide",
+                        Some((hx + hw / 2, hy + hh / 2)),
+                        false,
+                        Some(HighlightBox {
+                            x: hx,
+                            y: hy,
+                            width: hw,
+                            height: hh,
+                            label: reason.clone(),
+                        }),
+                        format!("引导定位（{latency_ms}ms）：{reason}"),
+                    );
+                    final_summary = format!("已在屏幕高亮目标：{reason}");
+                    tokio::time::sleep(Duration::from_millis(2600)).await;
+                    should_terminate_task = true;
+                    break;
+                }
+                "click" | "left_click" | "leftclick" | "double_click" | "doubleclick"
+                | "right_click" | "rightclick" => {
+                    if !scroll_epochs.is_coord_valid(observed_window.0, observed_scroll_epoch) {
+                        selection.rollback_input();
+                        decision.trace(job, cap.frame_id, "discard=post_scroll_coords");
+                        break;
+                    }
+                    let cx = px.ok_or("click 缺少 x 坐标")?;
+                    let cy = py.ok_or("click 缺少 y 坐标")?;
+                    let right = plan.button.as_deref() == Some("right")
+                        || plan.action == "right_click"
+                        || plan.action == "rightclick";
+                    let dbl = plan.double_click.unwrap_or(false)
+                        || plan.action == "double_click"
+                        || plan.action == "doubleclick";
+
+                    // UIPI check: warn cleanly if clicking an elevated admin window from non-elevated process
+                    if mode == "agent" && is_target_point_uipi_blocked(cx, cy) {
+                        selection.rollback_input();
+                        let msg =
+                            "目标窗口为管理员权限（UIPI 拦截），请右键托盘点击「以管理员身份重启」后再试"
+                                .to_string();
+                        append_agent_log(&format!("  -> UIPI BLOCKED at ({cx}, {cy})"));
+                        emit_overlay(&app, &cfg, &mode, Some((cx, cy)), false, None, msg.clone());
+                        final_summary = msg;
+                        tokio::time::sleep(Duration::from_millis(1600)).await;
+                        should_terminate_task = true;
+                        break;
+                    }
+
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        Some((cx, cy)),
+                        false,
+                        Some(HighlightBox {
+                            x: cx - 36,
+                            y: cy - 22,
+                            width: 72,
+                            height: 44,
+                            label: reason.clone(),
+                        }),
+                        format!("第 {effective_step} 步（{latency_ms}ms）：{reason}"),
+                    );
+
+                    if mode == "guide" {
+                        final_summary = format!("引导模式已标记目标 ({cx}, {cy})：{reason}");
+                        tokio::time::sleep(Duration::from_millis(2400)).await;
+                        should_terminate_task = true;
+                        break;
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    if job.cancel.load(Ordering::SeqCst) {
+                        selection.rollback_input();
+                        should_terminate_task = true;
+                        break;
+                    }
+                    if !decision.validate(job, &cap, &plan) {
+                        reobserve!();
+                    }
+                    let clicked = with_pill_dodge(&app, &[(cx, cy)], || {
+                        crate::win_native::guarded_click(
+                            cx,
+                            cy,
+                            right,
+                            dbl,
+                            plan.alt_click.unwrap_or(false),
+                            || {
+                                decision.validate_input(job, &cap, &plan)
+                                    && launches.search_click_current(observed_window.0, cx, cy)
+                                    && decision.current(job)
+                            },
+                        )
+                    })
+                    .await;
+                    if let Err(e) = clicked {
+                        selection.rollback_input();
+                        if e != "stale_input" && !e.contains("SendInput") {
+                            return Err(e);
+                        }
+                        decision.trace(job, cap.frame_id, "discard=input_blocked");
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        reobserve!();
+                    }
+                    turn.input_succeeded();
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        Some((cx, cy)),
+                        true,
+                        None,
+                        format!("已点击：{reason}"),
+                    );
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                }
+                "drag" => {
+                    let x1 = px.ok_or("drag 缺少 x")?;
+                    let y1 = py.ok_or("drag 缺少 y")?;
+                    let x2 = plan.x2.map(norm_to_px_x).ok_or("drag 缺少 x2")?;
+                    let y2 = plan.y2.map(norm_to_px_y).ok_or("drag 缺少 y2")?;
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        Some((x2, y2)),
+                        false,
+                        None,
+                        format!("拖拽：{reason}"),
+                    );
+                    if mode == "agent" {
+                        let dragged = with_pill_dodge(&app, &[(x1, y1), (x2, y2)], || {
+                            crate::win_native::guarded_drag(x1, y1, x2, y2, &job.cancel, || {
+                                decision.validate_input(job, &cap, &plan)
+                            })
+                        })
+                        .await;
+                        if let Err(e) = dragged {
+                            selection.rollback_input();
+                            if e == "cancelled" || job.cancel.load(Ordering::SeqCst) {
+                                final_summary = "任务已被用户中断".to_string();
+                                should_terminate_task = true;
+                                break;
+                            }
+                            if e == "stale_input" {
+                                decision.trace(job, cap.frame_id, "discard=drag_input_blocked");
+                                reobserve!();
+                            }
+                            return Err(e);
+                        }
+                        turn.input_succeeded();
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                    }
+                }
+                "inspect" => {
+                    append_agent_log("[inspect] local zoom without input");
+                }
+                "hover" => {
+                    if mode == "agent" {
+                        match selection
+                            .hover(
+                                job,
+                                &decision,
+                                &cap,
+                                &plan,
+                                &observed_window,
+                                &task,
+                                &steering_notes,
+                                &mut launches,
+                                &mut turn,
+                            )
+                            .await
+                        {
+                            Ok(n) => {
+                                effective_step += n.saturating_sub(1);
+                                append_agent_log(&format!("[hover] count={n}"));
+                            }
+                            Err(e) if e == "stale_input" => reobserve!(),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                "move_rel" => {
+                    let dx = plan.dx.unwrap_or(0);
+                    let dy = plan.dy.unwrap_or(0);
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("相对移动：{reason}"),
+                    );
+                    if mode == "agent" {
+                        send_mouse_move_rel(dx, dy)?;
+                        turn.input_succeeded();
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                    }
+                }
+                "scroll" => {
+                    let cx = px.unwrap_or(cap.screen_width as i32 / 2);
+                    let cy = py.unwrap_or(cap.screen_height as i32 / 2);
+                    let delta = plan.delta.unwrap_or(-3);
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        Some((cx, cy)),
+                        false,
+                        None,
+                        format!("滚动：{reason}"),
+                    );
+                    if mode == "agent" {
+                        with_pill_dodge(&app, &[(cx, cy)], || send_mouse_scroll(cx, cy, delta))
+                            .await?;
+                        turn.input_succeeded();
+                        scroll_epochs.on_scroll(observed_window.0);
+                        selection.invalidate();
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+                "type" => {
+                    let txt = plan.text.unwrap_or_default();
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("输入：{reason}"),
+                    );
+                    if mode == "agent" {
+                        if let (Some(cx), Some(cy)) = (px, py) {
+                            with_pill_dodge(&app, &[(cx, cy)], || {
+                                send_mouse_click(cx, cy, false, false)
+                            })
+                            .await?;
+                            turn.input_succeeded();
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        if !decision.current(job) {
+                            reobserve!();
+                        }
+                        send_unicode_text(&txt)?;
+                        turn.input_succeeded();
+                        if plan.press_enter.unwrap_or(false) {
+                            tokio::time::sleep(Duration::from_millis(70)).await;
+                            if !decision.current(job) {
+                                reobserve!();
+                            }
+                            send_hotkey(&["enter".to_string()])?;
+                        }
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                    }
+                }
+                "hotkey" => {
+                    let keys = plan.keys.unwrap_or_default();
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("快捷键 {}：{reason}", keys.join("+")),
+                    );
+                    if mode == "agent" {
+                        match crate::win_native::send_hotkey_guarded(&keys, &job.cancel) {
+                            Ok(()) => turn.input_succeeded(),
+                            Err(e) if e == "cancelled" => {
+                                selection.rollback_input();
+                                final_summary = "任务已被用户中断".to_string();
+                                should_terminate_task = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        tokio::time::sleep(Duration::from_millis(380)).await;
+                    }
+                }
+                "key_hold" => {
+                    let k = plan
+                        .key
+                        .or_else(|| plan.keys.and_then(|v| v.into_iter().next()))
+                        .ok_or("key_hold 缺少 key")?;
+                    let ms = plan.ms.unwrap_or(600);
+                    emit_overlay(
+                        &app,
+                        &cfg,
+                        &mode,
+                        None,
+                        false,
+                        None,
+                        format!("长按 {k} ({ms}ms)：{reason}"),
+                    );
+                    if mode == "agent" {
+                        let cancel_arc = job.cancel.clone();
+                        let k_owned = k.clone();
+                        let held = crate::lifecycle::input_worker(move || {
+                            send_key_hold(&k_owned, ms, &cancel_arc)
+                        })
+                        .await
+                        .map_err(|e| format!("key_hold 线程异常: {e}"))?;
+                        match held {
+                            Ok(()) => turn.input_succeeded(),
+                            Err(e) if e == "cancelled" => {
+                                selection.rollback_input();
+                                final_summary = "任务已被用户中断".to_string();
+                                should_terminate_task = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                    }
+                }
+                "move" => {
+                    if let (Some(cx), Some(cy)) = (px, py) {
+                        emit_overlay(
+                            &app,
+                            &cfg,
+                            &mode,
+                            Some((cx, cy)),
+                            false,
+                            None,
+                            reason.clone(),
+                        );
+                        if mode == "agent" {
+                            let cancel_arc = job.cancel.clone();
+                            crate::lifecycle::input_worker(move || {
+                                send_mouse_move_smooth(cx, cy, Some(&cancel_arc))
+                            })
+                            .await
+                            .map_err(|e| format!("鼠标移动线程异常: {e}"))??;
+                            turn.input_succeeded();
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                }
+                other => {
+                    return Err(format!("未知动作类型: {other}"));
+                }
+            }
+            if job.cancel.load(Ordering::SeqCst) {
+                selection.rollback_input();
+                should_terminate_task = true;
+                break;
+            }
+            turn.outcome = if failed {
+                "failed"
+            } else if plan.action == "done" {
+                "verified"
+            } else {
+                "executed"
+            };
+            if failed {
+                selection.rollback_input();
+            } else {
+                selection.commit_input();
+                selection.record_effect(&plan.action, observed_window.0, &terminal_ocr);
+                launches.record(&plan.action);
+            }
+            state.push_step_log(
+                job,
+                &app,
+                TaskStepLog {
+                    step: effective_step.max(1),
+                    action: plan.action.clone(),
+                    reason: reason.clone(),
+                    latency_ms,
+                    status: if failed { "error" } else { "done" }.to_string(),
+                },
+            );
+
+            if failed {
+                break;
+            }
+            discarded = 0;
+            let coord_note = match (plan.x, plan.y, px, py) {
+                (Some(nx), Some(ny), Some(rx), Some(ry)) => {
+                    append_agent_log(&format!(
+                        "  -> action={} norm({}, {}) => screen({}, {})",
+                        plan.action,
+                        nx.round() as i32,
+                        ny.round() as i32,
+                        rx,
+                        ry
+                    ));
+                    format!("norm({},{})", nx.round() as i32, ny.round() as i32)
+                }
+                _ => String::new(),
+            };
+            history_summary.push(format!(
+                "Step {}: {}{} -> {}",
+                effective_step.max(1),
+                plan.action,
+                coord_note,
+                reason
+            ));
+            if launches.active()
+                || critical_selection_action
+                || matches!(plan.action.as_str(), "hover" | "inspect" | "scroll")
+            {
+                break;
+            }
+        }
+
+        if did_non_wait_action {
+            prev_data_url = Some(cap.data_url);
+            prev_fingerprint = Some(cap.fingerprint);
+        }
+
+        if should_terminate_task {
+            break;
+        }
+    }
+
+    let (final_summary, _) =
+        crate::interaction::finish(job.cancel.load(Ordering::SeqCst), final_summary, false);
+    record_task_summary(
+        Some(&app),
+        &task,
+        &format!("http/{}/{}", ep.provider_id, model),
+        effective_step,
+        task_in_tokens,
+        task_out_tokens,
+        task_cost_cny,
+    );
+    append_agent_log(&format!(
+        "=== END TASK: {final_summary} | tokens={}+{} (~¥{:.4}) ===",
+        task_in_tokens, task_out_tokens, task_cost_cny
+    ));
+    Ok(final_summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_actions_from_raw;
+
+    #[test]
+    fn parses_gui_plus_sequence_coords() {
+        let raw = r#"{"action":"click","x":[506,247],"y":[513,247],"reason":"click btn"}"#;
+        let list = parse_actions_from_raw(raw).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].action, "click");
+        assert_eq!(list[0].x, Some(506.0));
+        assert_eq!(list[0].y, Some(247.0));
+    }
+
+    #[test]
+    fn parses_action_batch_array() {
+        let raw = r#"```json
+[
+  {"action":"hotkey","keys":["win","r"],"reason":"open run"},
+  {"action":"type","text":"calc","pressEnter":true,"reason":"launch calc"}
+]
+```"#;
+        let list = parse_actions_from_raw(raw).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].action, "hotkey");
+        assert_eq!(list[1].action, "type");
+        assert_eq!(list[1].text.as_deref(), Some("calc"));
+    }
+
+    #[test]
+    fn parses_bbox_and_key_hold() {
+        let raw = r#"{"actions":[{"action":"click","bbox":[100,200,300,400]},{"action":"key_hold","key":"w","ms":1200}]}"#;
+        let list = parse_actions_from_raw(raw).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].x, Some(200.0));
+        assert_eq!(list[0].y, Some(300.0));
+        assert_eq!(list[1].action, "key_hold");
+        assert_eq!(list[1].key.as_deref(), Some("w"));
+        assert_eq!(list[1].ms, Some(1200));
+    }
+}
