@@ -22,9 +22,9 @@
 ---
 
 <div align="center">
-  <img src="assets/ls-demo-zh.gif" alt="LiteSkydive 实时看屏操作与打字纠偏演示" width="880" />
+  <img src="assets/ls-demo-real.gif" alt="LiteSkydive Windows 实机录屏：实时看屏操作与打字纠偏" width="880" />
   <br />
-  <sub>在顶部悬浮条输入任务 → 识别并平滑点击目标 → <b>执行中只要打字就会立即暂停并丢弃旧动作</b> → 按新指令转向完成</sub>
+  <sub>Windows 实机录屏：顶部悬浮条输入任务 → 自动点击打开 <code>docs/ARCHITECTURE.md</code> → <b>执行中打字即刻触发暂停锁</b> → 实时改道打开 <code>Issues</code></sub>
 </div>
 
 ---

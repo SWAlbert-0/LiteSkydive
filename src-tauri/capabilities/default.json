@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for SwiftDive windows",
+  "description": "Default capabilities for LiteSkydive windows",
   "windows": ["settings", "overlay", "pill"],
   "permissions": [
     "core:default",

@@ -22,9 +22,9 @@ Built with Rust, Tauri v2, and React 19 — bringing Skydive-style real-time scr
 ---
 
 <div align="center">
-  <img src="assets/ls-demo-en.gif" alt="LiteSkydive real-time desktop control and mid-task live steering demo" width="880" />
+  <img src="assets/ls-demo-real.gif" alt="LiteSkydive real Windows screen recording: live desktop control and mid-task steering" width="880" />
   <br />
-  <sub>Type a task in the top bar → locate &amp; click with smooth cursor → <b>type mid-task to auto-pause and discard stale actions</b> → redirect cleanly</sub>
+  <sub>Real Windows capture: type a task in the top bar → click into <code>docs/ARCHITECTURE.md</code> → <b>type mid-task to auto-pause</b> → redirect live to <code>Issues</code></sub>
 </div>
 
 ---
