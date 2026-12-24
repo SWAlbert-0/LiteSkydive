@@ -72,7 +72,7 @@ fn ranking_conflict(task: &str, reason: &str) -> bool {
 
 pub(crate) fn launcher(s: &str) -> bool {
     let lower = s.to_lowercase();
-    s.contains("启动器") || lower.contains("launcher") || lower.contains("hoyoplay")
+    s.contains("启动器") || lower.contains("launcher")
 }
 
 fn is_updater_or_popup(title: &str, ocr: &str) -> bool {
@@ -1586,7 +1586,7 @@ mod tests {
             }
         }
         assert_ne!(
-            classify_window("绝区零FES", "", "打开绝区零", &[]),
+            classify_window("星海纪元FES", "", "打开星海纪元", &[]),
             WindowRole::TargetApp
         );
     }
@@ -1645,17 +1645,17 @@ mod tests {
         let mut gate = Selection::default();
         gate.rail = vec![(142, 573), (142, 625), (142, 677)];
         assert_eq!(
-            gate.rail_named_point("「绝区零」(174,625)", "启动绝区零", &[], 7),
+            gate.rail_named_point("「星海纪元」(174,625)", "启动星海纪元", &[], 7),
             Some((7, 142., 625.))
         );
         assert_eq!(
-            gate.rail_named_point("「绝区零」(174,599)", "启动绝区零", &[], 7),
+            gate.rail_named_point("「星海纪元」(174,599)", "启动星海纪元", &[], 7),
             None
         );
         assert_eq!(
             gate.rail_named_point(
-                "「绝区零」(174,573) 「绝区零」(174,677)",
-                "启动绝区零",
+                "「星海纪元」(174,573) 「星海纪元」(174,677)",
+                "启动星海纪元",
                 &[],
                 7
             ),
@@ -1667,24 +1667,24 @@ mod tests {
     fn hovered_name_requires_selected_border_at_same_location() {
         let v = serde_json::json!({"kind":"execute","selectedName":"","evidenceSource":"selectedTab","evidence":"左侧第四个图标有选中框","x":145,"y":688});
         let point = Some((7, 145., 688.));
-        assert!(Selection::approved(&v, "打开绝区零", &[], point, 7));
-        assert!(!Selection::approved(&v, "打开绝区零", &[], point, 8));
+        assert!(Selection::approved(&v, "打开星海纪元", &[], point, 7));
+        assert!(!Selection::approved(&v, "打开星海纪元", &[], point, 8));
         assert!(!Selection::approved(
             &v,
-            "打开绝区零",
+            "打开星海纪元",
             &[],
             Some((7, 145., 630.)),
             7
         ));
-        assert!(!Selection::approved(&v, "打开绝区零", &[], None, 7));
+        assert!(!Selection::approved(&v, "打开星海纪元", &[], None, 7));
         assert_eq!(
             Selection::near(
-                "「绝 区 零」(174,688) 「开始游戏」(756,706)",
+                "「星 海 纪 元」(174,688) 「开始游戏」(756,706)",
                 145.,
                 688.,
                 95.
             ),
-            vec!["绝区零"]
+            vec!["星海纪元"]
         );
     }
 
@@ -1692,22 +1692,22 @@ mod tests {
     fn native_selection_conflicts_override_model() {
         let mut gate = Selection::default();
         let v = serde_json::json!({"x":145,"y":688});
-        gate.selected = vec![("崩坏：星穹铁道".into(), 145, 630)];
-        assert!(!gate.controls_agree(&v, "打开绝区零", &[]));
-        gate.selected = vec![("绝区零".into(), 145, 688)];
-        assert!(gate.controls_agree(&v, "打开绝区零", &[]));
-        assert!(!gate.controls_agree(&serde_json::json!({"x":145,"y":630}), "打开绝区零", &[]));
+        gate.selected = vec![("苍穹旅人".into(), 145, 630)];
+        assert!(!gate.controls_agree(&v, "打开星海纪元", &[]));
+        gate.selected = vec![("星海纪元".into(), 145, 688)];
+        assert!(gate.controls_agree(&v, "打开星海纪元", &[]));
+        assert!(!gate.controls_agree(&serde_json::json!({"x":145,"y":630}), "打开星海纪元", &[]));
     }
 
     #[test]
     fn rejects_unrelated_promo_and_mixed_names() {
-        assert!(!Selection::exact_name("打开绝区零", &[], "绝区零联动活动"));
+        assert!(!Selection::exact_name("打开星海纪元", &[], "星海纪元联动活动"));
         assert!(!Selection::exact_name(
-            "打开绝区零",
+            "打开星海纪元",
             &[],
-            "崩坏：星穹铁道 × 绝区零"
+            "苍穹旅人 × 星海纪元"
         ));
-        assert!(Selection::exact_name("打开绝区零", &[], "绝区零"));
+        assert!(Selection::exact_name("打开星海纪元", &[], "星海纪元"));
     }
 
     #[test]
@@ -1719,7 +1719,7 @@ mod tests {
             ..Default::default()
         };
         let mut plan = crate::agent::parse_actions_from_raw(
-            r#"{"action":"click","x":142,"y":467,"reason":"点击左侧栏第一个图标以选中原神游戏"}"#,
+            r#"{"action":"click","x":142,"y":467,"reason":"点击左侧栏第一个图标以选中风起之境游戏"}"#,
         )
         .unwrap()
         .remove(0);
@@ -1756,58 +1756,64 @@ mod tests {
             awaiting: Some(7),
             ..Default::default()
         };
-        assert!(gate.wrong_window(&(9, "崩坏：星穹铁道".into()), "打开绝区零", &[]));
-        assert!(!gate.wrong_window(&(9, "绝区零".into()), "打开绝区零", &[]));
-        assert!(!gate.wrong_window(&(8, "正在加载".into()), "打开绝区零", &[]));
+        assert!(gate.wrong_window(&(9, "苍穹旅人".into()), "打开星海纪元", &[]));
+        assert!(!gate.wrong_window(&(9, "星海纪元".into()), "打开星海纪元", &[]));
+        assert!(!gate.wrong_window(&(8, "正在加载".into()), "打开星海纪元", &[]));
     }
 
     #[test]
     fn launcher_reopened_after_correction() {
         let mut gate = Selection::default();
-        gate.observe("米哈游启动器", "");
+        gate.observe("通用游戏启动器", "");
         assert!(gate.pending);
-        gate.steer("你开错游戏了，我说的是绝区零");
+        gate.steer("你开错游戏了，我说的是星海纪元");
         gate.observe("", "");
         assert!(gate.pending);
-        assert!(launch_intent("点击开始游戏启动绝区零"));
+        assert!(launch_intent("点击开始游戏启动星海纪元"));
     }
 
     #[test]
     fn reject_logged_false_positives() {
         for evidence in [
-            "左上角Logo显示绝区零，且当前展示该游戏专属活动海报「深海勿扰」",
-            "页面显示绝区零专属活动「深海勿扰」和角色立绘，左侧图标高亮选中",
+            "左上角Logo显示星海纪元，且当前展示该游戏专属活动海报「星际远征」",
+            "页面显示星海纪元专属活动「星际远征」和角色立绘，左侧图标高亮选中",
         ] {
-            let mut v = serde_json::json!({"kind":"execute","selectedName":"绝区零","evidenceSource":"pageTitle","evidence":evidence,"x":145,"y":688});
-            assert!(!Selection::approved(&v, "打开绝区零", &[], None, 7));
+            let mut v = serde_json::json!({"kind":"execute","selectedName":"星海纪元","evidenceSource":"pageTitle","evidence":evidence,"x":145,"y":688});
+            assert!(!Selection::approved(&v, "打开星海纪元", &[], None, 7));
             v["evidenceSource"] = "selectedTab".into();
-            assert!(!Selection::approved(&v, "打开绝区零", &[], None, 7));
-            v["evidence"] = "左侧选中框内标签绝区零".into();
-            assert!(Selection::approved(&v, "打开绝区零", &[], None, 7));
+            assert!(!Selection::approved(&v, "打开星海纪元", &[], None, 7));
+            v["evidence"] = "左侧选中框内标签星海纪元".into();
+            assert!(Selection::approved(&v, "打开星海纪元", &[], None, 7));
         }
     }
 
     #[test]
     fn rejects_other_title_and_promotional_logos() {
-        let task = "打开绝区零，帮我做完日常";
-        let notes = vec!["你开错游戏了，我说的是绝区零".to_owned()];
+        let task = "打开星海纪元，帮我做完日常";
+        let notes = vec!["你开错游戏了，我说的是星海纪元".to_owned()];
         assert!(!Selection::matches_target(
             task,
             &notes,
-            "崩坏：星穹铁道",
+            "苍穹旅人",
             "selectedTab"
         ));
-        assert!(!Selection::matches_target(task, &notes, "绝区零", "banner"));
+        assert!(!Selection::matches_target(task, &notes, "星海纪元", "banner"));
         assert!(!Selection::matches_target(
             task,
             &notes,
-            "绝区零",
+            "星海纪元",
             "tooltip"
         ));
         assert!(Selection::matches_target(
             task,
             &notes,
-            "Zenless Zone Zero",
+            "星海纪元",
+            "selectedTab"
+        ));
+        assert!(Selection::matches_target(
+            "open GameAlpha",
+            &[],
+            "gamealpha",
             "selectedTab"
         ));
         assert!(Selection::matches_target(
@@ -1822,7 +1828,7 @@ mod tests {
     fn navigation_is_not_proof_of_selection() {
         assert!(!Selection::approved(
             &serde_json::json!({"kind":"navigate"}),
-            "打开绝区零",
+            "打开星海纪元",
             &[],
             None,
             7
@@ -1837,26 +1843,26 @@ mod tests {
     #[tokio::test]
     async fn launch_commit_and_rollback_prevent_premature_awaiting_and_double_launch() {
         let mut gate = Selection::default();
-        let win = (7isize, "米哈游启动器".to_string());
+        let win = (7isize, "通用游戏启动器".to_string());
         gate.eval_seed(
             true,
             Some((7, (160, 120, 1120, 680))),
             vec![(169, 282), (169, 405), (169, 528)],
-            vec![("绝区零".into(), 169, 528)],
+            vec![("星海纪元".into(), 169, 528)],
             None,
             None,
         );
         gate.bind_context(0, 1);
         let launch_plan = crate::agent::parse_actions_from_raw(
-            r#"{"action":"click","x":775,"y":768,"reason":"点击开始游戏启动绝区零"}"#,
+            r#"{"action":"click","x":775,"y":768,"reason":"点击开始游戏启动星海纪元"}"#,
         )
         .unwrap()
         .remove(0);
         let ok_vision = serde_json::json!({
             "kind": "execute",
-            "selectedName": "绝区零",
+            "selectedName": "星海纪元",
             "evidenceSource": "selectedTab",
-            "evidence": "左侧绝区零有白色选中框",
+            "evidence": "左侧星海纪元有白色选中框",
             "x": 169,
             "y": 528
         });
@@ -1865,7 +1871,7 @@ mod tests {
         let allowed = gate
             .check_with(
                 &launch_plan,
-                "打开绝区零",
+                "打开星海纪元",
                 &[],
                 &[],
                 "「开始游戏」(775,768)",
@@ -1901,7 +1907,7 @@ mod tests {
         let allowed2 = gate
             .check_with(
                 &launch_plan,
-                "打开绝区零",
+                "打开星海纪元",
                 &[],
                 &[],
                 "「开始游戏」(775,768)",
@@ -1929,7 +1935,7 @@ mod tests {
         let dup = gate
             .check_with(
                 &launch_plan,
-                "打开绝区零",
+                "打开星海纪元",
                 &[],
                 &[],
                 "「开始游戏」(775,768)",
@@ -1951,7 +1957,7 @@ mod tests {
             !gate
                 .check_with(
                     &duplicate_open,
-                    "打开绝区零",
+                    "打开星海纪元",
                     &[],
                     &[],
                     "",
@@ -1968,9 +1974,9 @@ mod tests {
 
     #[tokio::test]
     async fn rail_named_double_lock_allows_selected_no_uia_but_blocks_mismatched_border() {
-        let win = (103isize, "米哈游启动器".to_string());
+        let win = (103isize, "通用游戏启动器".to_string());
         let launch_plan = crate::agent::parse_actions_from_raw(
-            r#"{"action":"click","x":756,"y":706,"reason":"点击开始游戏启动绝区零"}"#,
+            r#"{"action":"click","x":756,"y":706,"reason":"点击开始游戏启动星海纪元"}"#,
         )
         .unwrap()
         .remove(0);
@@ -1988,10 +1994,10 @@ mod tests {
         let ok = gate_ok
             .check_with(
                 &launch_plan,
-                "打开绝区零",
+                "打开星海纪元",
                 &[],
                 &[],
-                "「绝区零」(210,547) 「开始游戏」(756,706)",
+                "「星海纪元」(210,547) 「开始游戏」(756,706)",
                 &win,
                 false,
                 || win.clone(),
@@ -1999,9 +2005,9 @@ mod tests {
                 |_| async {
                     Ok(serde_json::json!({
                         "kind": "execute",
-                        "selectedName": "绝区零",
+                        "selectedName": "星海纪元",
                         "evidenceSource": "selectedTab",
-                        "evidence": "左侧第3项选中框标明绝区零",
+                        "evidence": "左侧第3项选中框标明星海纪元",
                         "x": 172,
                         "y": 547
                     }))
@@ -2011,7 +2017,7 @@ mod tests {
             .await;
         assert!(ok);
 
-        // Case B: Rail has 「绝区零」 at (172,547), but border is on HSR at (172,435) -> BLOCKED!
+        // Case B: Rail has 「星海纪元」 at (172,547), but border is on HSR at (172,435) -> BLOCKED!
         let mut gate_bad = Selection::default();
         gate_bad.eval_seed(
             true,
@@ -2024,10 +2030,10 @@ mod tests {
         let bad = gate_bad
             .check_with(
                 &launch_plan,
-                "打开绝区零",
+                "打开星海纪元",
                 &[],
                 &[],
-                "「星穹铁道」(172,435) 「绝区零」(172,547) 「开始游戏」(756,706)",
+                "「苍穹旅人」(172,435) 「星海纪元」(172,547) 「开始游戏」(756,706)",
                 &win,
                 false,
                 || win.clone(),
@@ -2035,7 +2041,7 @@ mod tests {
                 |_| async {
                     Ok(serde_json::json!({
                         "kind": "execute",
-                        "selectedName": "绝区零",
+                        "selectedName": "星海纪元",
                         "evidenceSource": "selectedTab",
                         "evidence": "左侧选中框",
                         "x": 172,
@@ -2051,40 +2057,40 @@ mod tests {
     #[test]
     fn classifies_launcher_updater_login_target_and_wrong_windows() {
         assert_eq!(
-            classify_window("米哈游启动器", "开始游戏", "打开绝区零", &[]),
+            classify_window("通用游戏启动器", "开始游戏", "打开星海纪元", &[]),
             WindowRole::Launcher
         );
         assert_eq!(
-            classify_window("游戏更新器", "检测到新版本", "打开绝区零", &[]),
+            classify_window("游戏更新器", "检测到新版本", "打开星海纪元", &[]),
             WindowRole::Updater
         );
         assert_eq!(
-            classify_window("用户账户控制", "", "打开绝区零", &[]),
+            classify_window("用户账户控制", "", "打开星海纪元", &[]),
             WindowRole::Updater
         );
         assert_eq!(
             classify_window(
-                "绝区零",
+                "星海纪元",
                 "点击进入 扫码登录",
-                "打开绝区零，进入登录界面后停止",
+                "打开星海纪元，进入登录界面后停止",
                 &[]
             ),
             WindowRole::LoginScreen
         );
         assert_eq!(
-            classify_window("绝区零", "新艾利都 绳网日程", "打开绝区零，进入主界面", &[]),
+            classify_window("星海纪元", "主城大厅 任务日程", "打开星海纪元，进入主界面", &[]),
             WindowRole::TargetApp
         );
         assert_eq!(
-            classify_window("崩坏：星穹铁道", "", "打开绝区零", &[]),
+            classify_window("苍穹旅人", "", "打开星海纪元", &[]),
             WindowRole::WrongApp
         );
         assert_eq!(
-            completion_goal("打开绝区零，进入登录界面后停止"),
+            completion_goal("打开星海纪元，进入登录界面后停止"),
             CompletionGoal::ReachLogin
         );
         assert_eq!(
-            completion_goal("打开绝区零，进入主界面做日常"),
+            completion_goal("打开星海纪元，进入主界面做日常"),
             CompletionGoal::ReachMainScreen
         );
         assert_eq!(completion_goal("打开记事本"), CompletionGoal::OpenWindow);
@@ -2100,7 +2106,7 @@ mod tests {
             "x": 775,
             "y": 768
         });
-        assert!(!Selection::approved(&v, "打开绝区零", &[], None, 7));
+        assert!(!Selection::approved(&v, "打开星海纪元", &[], None, 7));
     }
 
     #[test]

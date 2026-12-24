@@ -2468,24 +2468,24 @@ mod tests {
     #[test]
     fn compressed_history_deduplicates_reconnect_and_preserves_tail_steering() {
         let history = vec![
-            "Step 1: open_app -> 打开米哈游启动器等待窗口加载完成".to_string(),
+            "Step 1: open_app -> 打开通用游戏启动器等待窗口加载完成".to_string(),
             "Step 2: hover norm(169,282) -> 悬停第一个侧栏图标查看游戏名称提示".to_string(),
-            "Step 3: hover norm(169,405) -> 悬停第二个侧栏图标确认是星穹铁道".to_string(),
-            "Step 4: hover norm(169,528) -> 悬停第三个侧栏图标确认是绝区零".to_string(),
-            "Step 5: click norm(169,528) -> 点击绝区零侧栏图标切换选中项".to_string(),
+            "Step 3: hover norm(169,405) -> 悬停第二个侧栏图标确认是苍穹旅人".to_string(),
+            "Step 4: hover norm(169,528) -> 悬停第三个侧栏图标确认是星海纪元".to_string(),
+            "Step 5: click norm(169,528) -> 点击星海纪元侧栏图标切换选中项".to_string(),
         ];
         let handover =
-            "\n【连接无缝续接提示】上一步执行了：Step 5 click norm(169,528) (点击绝区零)";
+            "\n【连接无缝续接提示】上一步执行了：Step 5 click norm(169,528) (点击星海纪元)";
         let steers = vec!["进入登录界面后立刻停止，不要点登录".to_string()];
 
         let v1 = super::build_turn_prompt_v1_baseline(
             true,
             6,
-            "打开绝区零",
+            "打开星海纪元",
             &steers,
             "",
             handover,
-            "\n前台窗口：米哈游启动器",
+            "\n前台窗口：通用游戏启动器",
             "\nOCR：开始游戏",
             &history,
             "",
@@ -2493,11 +2493,11 @@ mod tests {
         let v2 = super::build_turn_prompt(
             true,
             6,
-            "打开绝区零",
+            "打开星海纪元",
             &steers,
             "",
             handover,
-            "\n前台窗口：米哈游启动器",
+            "\n前台窗口：通用游戏启动器",
             "\nOCR：开始游戏",
             &history,
             "",
@@ -2505,7 +2505,7 @@ mod tests {
         // v2 must be strictly shorter, deduplicate Step 5 already in handover,
         // keep stable task+rule prefix at start, and keep latest steering at the very tail.
         assert!(v2.chars().count() < v1.chars().count());
-        assert!(v2.starts_with("主任务：打开绝区零\n执行准则："));
+        assert!(v2.starts_with("主任务：打开星海纪元\n执行准则："));
         assert!(v2.ends_with("进入登录界面后立刻停止，不要点登录"));
         assert_eq!(v2.matches("Step 5").count(), 1);
     }

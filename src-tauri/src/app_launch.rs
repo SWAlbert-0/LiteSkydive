@@ -722,7 +722,7 @@ mod tests {
     }
     fn state() -> LaunchState {
         LaunchState {
-            goal: Some("绝区零".into()),
+            goal: Some("星海纪元".into()),
             learn: true,
             ..Default::default()
         }
@@ -733,21 +733,21 @@ mod tests {
         let chord = plan(r#"{"action":"hotkey","keys":["win","s"]}"#);
         assert!(s.guard_with(&chord, "桌面", true, false, false).is_none());
         s.record("hotkey");
-        let typed = plan(r#"{"action":"type","text":"绝区零"}"#);
+        let typed = plan(r#"{"action":"type","text":"星海纪元"}"#);
         assert!(s.guard_with(&typed, "搜索", false, true, false).is_none());
         s.record("type");
         let bad = plan(r#"{"action":"click","x":326,"y":263,"reason":"打开游戏"}"#);
         assert!(s.guard_with(&bad, "搜索", false, true, false).is_some());
         assert_eq!(s.search, Search::Spent);
         assert!(s.guard_with(&chord, "搜索", false, true, false).is_some());
-        let via = plan(r#"{"action":"open_launcher","name":"米哈游启动器"}"#);
+        let via = plan(r#"{"action":"open_launcher","name":"通用游戏启动器"}"#);
         assert!(s.guard_with(&via, "搜索", false, true, false).is_none());
         assert!(s
-            .guard_with(&bad, "绝区零FES", true, false, false)
+            .guard_with(&bad, "星海纪元FES", true, false, false)
             .is_some());
         assert!(s
             .guard_with(
-                &plan(r#"{"action":"open_app","name":"绝区零FES"}"#),
+                &plan(r#"{"action":"open_app","name":"星海纪元FES"}"#),
                 "搜索",
                 false,
                 true,
@@ -757,7 +757,7 @@ mod tests {
         assert!(s
             .guard_with(
                 &plan(r#"{"action":"done"}"#),
-                "绝区零FES",
+                "星海纪元FES",
                 true,
                 false,
                 false
@@ -879,7 +879,7 @@ mod tests {
         assert!(s.guard_with(&p, "搜索", false, true, true).is_some());
         assert!(s
             .guard_with(
-                &plan(r#"{"action":"type","text":"绝区零","pressEnter":true}"#),
+                &plan(r#"{"action":"type","text":"星海纪元","pressEnter":true}"#),
                 "搜索",
                 false,
                 true,
@@ -890,13 +890,13 @@ mod tests {
     #[test]
     fn receipt_does_not_authorize_an_unrelated_or_already_failed_entry() {
         let mut s = state();
-        s.memory.preferred = Some("米哈游启动器".into());
-        assert_eq!(s.entry_name("绝区零", false), "米哈游启动器");
+        s.memory.preferred = Some("通用游戏启动器".into());
+        assert_eq!(s.entry_name("星海纪元", false), "通用游戏启动器");
         assert_eq!(s.entry_name("其他目标", false), "其他目标");
-        s.tried.push("米哈游启动器".into());
-        assert_eq!(s.entry_name("绝区零", false), "绝区零");
+        s.tried.push("通用游戏启动器".into());
+        assert_eq!(s.entry_name("星海纪元", false), "星海纪元");
         s.memory.preferred = Some(r"C:\temp\app.exe".into());
-        assert_eq!(s.entry_name("绝区零", false), "绝区零");
+        assert_eq!(s.entry_name("星海纪元", false), "星海纪元");
         s.steer("要通过另一个启动器");
         assert!(s.memory.preferred.is_none());
         assert!(s.learn);
@@ -930,13 +930,13 @@ mod tests {
     #[test]
     fn exact_launch_names_never_select_compound_or_file_tasks() {
         assert_eq!(
-            direct_name("找到白银之城的快捷方式，启动该游戏的启动器"),
-            Some("白银之城")
+            direct_name("找到银翼工坊的快捷方式，启动该游戏的启动器"),
+            Some("银翼工坊")
         );
         assert_eq!(direct_name("请帮我打开纸船"), Some("纸船"));
         for t in [
             "打开网页，然后登录",
-            "打开绝区零FES文件夹",
+            "打开星海纪元FES文件夹",
             "打开文档",
             "打开我的笔记.txt",
             "打开../tool",
@@ -946,7 +946,7 @@ mod tests {
         }
         assert!(!ready("应用", "另一个应用启动器"));
         assert!(ready("应用", "应用启动器"));
-        assert!(!ready("绝区零", "绝区零FES"));
+        assert!(!ready("星海纪元", "星海纪元FES"));
     }
     #[test]
     #[ignore = "recheck the first proposal of a specified historical launch without executing any input"]

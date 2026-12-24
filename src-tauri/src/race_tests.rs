@@ -265,7 +265,7 @@ fn round12_static_refresh_vs_actual_capture_timestamp_separation() {
 #[test]
 fn round12_t10_request_t12_switch_target_t14_late_response_20x() {
     let fp = vec![32u8; 2560];
-    let win = (7isize, "米哈游启动器".to_string());
+    let win = (7isize, "通用游戏启动器".to_string());
     let bounds = Some((160, 120, 1120, 680));
     let plan = click_plan(775., 768.);
 
@@ -285,8 +285,8 @@ fn round12_t10_request_t12_switch_target_t14_late_response_20x() {
 
         // t = 12s: user switches target mid-flight
         clock.set(12_000);
-        job.steer("改成打开原神".to_string());
-        selection.steer("改成打开原神");
+        job.steer("改成打开风起之境".to_string());
+        selection.steer("改成打开风起之境");
 
         // t = 14s: old response arrives -> MUST NOT click, announce done, update hint, or write playbook!
         clock.set(14_000);
@@ -313,7 +313,7 @@ fn round12_t10_request_t12_switch_target_t14_late_response_20x() {
             &win,
             bounds,
             clock.now(),
-            "已打开绝区零",
+            "已打开星海纪元",
             "前提：启动器；操作：开始游戏"
         ));
         assert_eq!(harness.post_cancel_business_inputs(job.id, 12_000), 0);

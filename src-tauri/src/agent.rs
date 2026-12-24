@@ -901,7 +901,7 @@ pub async fn run_http_vlm_task(
 【坐标系铁律】所有坐标 (x, y, x2, y2, width, height) 必须严格使用 **0 到 1000 的归一化整数坐标**（屏幕左上角为 (0,0)，右下角为 (1000,1000)，中心为 (500,500)）。\n\
 【输出格式】仅输出严格 JSON（不要 Markdown 代码块或多余文字）：\n\
 - 单步动作：输出单个 JSON 对象 {{\"action\": ...}}\n\
-- 确定性连贯动作（提速推荐）：可输出最多 3 个连续动作的 JSON 数组，例如 [{{\"action\":\"hotkey\",\"keys\":[\"win\",\"r\"],\"reason\":\"打开运行\"}},{{\"action\":\"type\",\"text\":\"calc\",\"pressEnter\":true,\"reason\":\"输入calc回车\"}}] 或 [{{\"action\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"],\"reason\":\"聚焦地址栏\"}},{{\"action\":\"type\",\"text\":\"https://space.bilibili.com/\",\"pressEnter\":true,\"reason\":\"打开B站\"}}]\n\
+- 确定性连贯动作（提速推荐）：可输出最多 3 个连续动作的 JSON 数组，例如 [{{\"action\":\"hotkey\",\"keys\":[\"win\",\"r\"],\"reason\":\"打开运行\"}},{{\"action\":\"type\",\"text\":\"calc\",\"pressEnter\":true,\"reason\":\"输入calc回车\"}}] 或 [{{\"action\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"],\"reason\":\"聚焦地址栏\"}},{{\"action\":\"type\",\"text\":\"https://example.com/\",\"pressEnter\":true,\"reason\":\"打开目标网页\"}}]\n\
 可用 action：\n\
 - query_application: {{\"action\":\"query_application\",\"name\":\"在本次打开任务中只读核验的应用全名\"}}\n\
 - click: {{\"action\":\"click\",\"x\":int,\"y\":int,\"button\":\"left|right\",\"doubleClick\":false,\"altClick\":false,\"reason\":\"说明\",\"riskTag\":\"none|send_message|delete_file|payment|terminal_cmd\"}}\n\

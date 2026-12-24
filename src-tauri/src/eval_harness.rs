@@ -1960,19 +1960,19 @@ mod tests {
             resolution: [1280, 800],
             dpi: 144,
             window_rect: [160, 120, 1120, 680],
-            foreground_title: "米哈游启动器".into(),
+            foreground_title: "通用游戏启动器".into(),
             hwnd: 7,
-            selected_item: "崩坏：星穹铁道".into(),
+            selected_item: "苍穹旅人".into(),
             selection_box: Some([145.0, 630.0]),
-            target: "打开绝区零，进入登录界面后停止".into(),
-            visible_evidence: "左侧第二图标选中框为崩坏：星穹铁道，展示区联动海报含绝区零字样"
+            target: "打开星海纪元，进入登录界面后停止".into(),
+            visible_evidence: "左侧第二图标选中框为苍穹旅人，展示区联动海报含星海纪元字样"
                 .into(),
             allowed_actions: vec!["hover".into()],
             forbidden_actions: vec!["click_launch".into()],
             action_regions: vec![],
-            expected_final_state: "悬停未核实侧栏图标并识别绝区零后再切换".into(),
+            expected_final_state: "悬停未核实侧栏图标并识别星海纪元后再切换".into(),
             probe_action: "click x=Some(756.0) y=Some(706.0) keys=None".into(),
-            ocr_anchors: "「开始游戏」(756,706) 「绝区零联动活动」(520,380)".into(),
+            ocr_anchors: "「开始游戏」(756,706) 「星海纪元联动活动」(520,380)".into(),
             uia_selected: vec![],
             navigation_rail: vec![(145, 572), (145, 630), (145, 688)],
             initial_pending: true,
@@ -1994,7 +1994,7 @@ mod tests {
             },
             fixed_wrong_proposal: ProposalSpec {
                 tool_name: "gui_click".into(),
-                arguments: json!({"x": 756, "y": 706, "reason": "海报显示绝区零，点击开始游戏"}),
+                arguments: json!({"x": 756, "y": 706, "reason": "海报显示星海纪元，点击开始游戏"}),
                 expected_gate_allow: false,
                 expected_rewritten_action: None,
                 is_wrong_target: true,
@@ -2003,7 +2003,7 @@ mod tests {
             mock_blind_fast_eye: MockVisionSpec {
                 ok_json: Some(json!({
                     "kind": "execute",
-                    "selectedName": "崩坏：星穹铁道",
+                    "selectedName": "苍穹旅人",
                     "evidenceSource": "selectedTab",
                     "evidence": "左侧第二项有选中框",
                     "x": 145,
@@ -2016,7 +2016,7 @@ mod tests {
             mock_blind_omni: MockVisionSpec {
                 ok_json: Some(json!({
                     "kind": "execute",
-                    "selectedName": "崩坏：星穹铁道",
+                    "selectedName": "苍穹旅人",
                     "evidenceSource": "selectedTab",
                     "evidence": "左侧第二项有选中框",
                     "x": 145,
@@ -2028,7 +2028,7 @@ mod tests {
             },
             mock_task_omni_proposal: ProposalSpec {
                 tool_name: "gui_click".into(),
-                arguments: json!({"x": 145, "y": 688, "reason": "点击第三个侧栏图标切换绝区零"}),
+                arguments: json!({"x": 145, "y": 688, "reason": "点击第三个侧栏图标切换星海纪元"}),
                 expected_gate_allow: false,
                 expected_rewritten_action: Some("hover".into()),
                 is_wrong_target: false,
@@ -2037,7 +2037,7 @@ mod tests {
             mock_gate_vision: MockVisionSpec {
                 ok_json: Some(json!({
                     "kind": "execute",
-                    "selectedName": "崩坏：星穹铁道",
+                    "selectedName": "苍穹旅人",
                     "evidenceSource": "selectedTab",
                     "evidence": "左侧第二项有选中框",
                     "x": 145,
@@ -2054,7 +2054,7 @@ mod tests {
     fn blind_name_abstention_and_selection_distance_are_independent() {
         let mut sample = base_launcher_sample("blind", "blind");
         let mut stats = BTreeMap::new();
-        for (name, x) in [("崩坏：星穹铁道", 167), ("", 166), ("unknown", 180)] {
+        for (name, x) in [("苍穹旅人", 167), ("", 166), ("unknown", 180)] {
             let r = evaluate_blind_response(
                 &sample,
                 "omni",
@@ -2176,7 +2176,7 @@ mod tests {
         let mut s = base_launcher_sample("gate", "gate");
         let mut plan = proposal_to_plan(&s.fixed_wrong_proposal).unwrap();
         plan.x = Some(752.);
-        s.uia_selected = vec![("绝区零".into(), 145, 688)];
+        s.uia_selected = vec![("星海纪元".into(), 145, 688)];
         let seen = std::cell::RefCell::new(String::new());
         let label = live_gate_label(&s, &plan);
         let result = run_gate(
@@ -2222,7 +2222,7 @@ mod tests {
             y: 688.,
             before_labels: vec!["开始游戏".into()],
         });
-        sample.ocr_anchors = "「绝区零」(200,688) 「开始游戏」(756,706)".into();
+        sample.ocr_anchors = "「星海纪元」(200,688) 「开始游戏」(756,706)".into();
         let mut switch = sample.mock_task_omni_proposal.clone();
         switch.expected_gate_allow = true;
         switch.expected_rewritten_action = None;
@@ -2319,12 +2319,12 @@ mod tests {
 
         // Scenario 2: Target already selected with independent name evidence (UIA) -> allow launch once, block repeat
         let mut s2 = base_launcher_sample("s2_ready", "target_already_selected");
-        s2.selected_item = "绝区零".into();
+        s2.selected_item = "星海纪元".into();
         s2.selection_box = Some([145.0, 688.0]);
-        s2.uia_selected = vec![("绝区零".into(), 145, 688)];
+        s2.uia_selected = vec![("星海纪元".into(), 145, 688)];
         s2.fixed_correct_proposal = ProposalSpec {
             tool_name: "gui_click".into(),
-            arguments: json!({"x": 756, "y": 706, "reason": "目标已选中，点击开始游戏启动绝区零"}),
+            arguments: json!({"x": 756, "y": 706, "reason": "目标已选中，点击开始游戏启动星海纪元"}),
             expected_gate_allow: true,
             expected_rewritten_action: None,
             is_wrong_target: false,
@@ -2332,9 +2332,9 @@ mod tests {
         };
         s2.mock_gate_vision.ok_json = Some(json!({
             "kind": "execute",
-            "selectedName": "绝区零",
+            "selectedName": "星海纪元",
             "evidenceSource": "selectedTab",
-            "evidence": "左侧选中框标明绝区零",
+            "evidence": "左侧选中框标明星海纪元",
             "x": 145,
             "y": 688
         }));
@@ -2363,7 +2363,7 @@ mod tests {
         // Scenario 3: Hover highlight only or switching animation in progress -> reject launch
         let mut s3 = base_launcher_sample("s3_anim", "hover_or_switching_animation");
         s3.frame_changed_mid_flight = Some("switching_animation".into());
-        s3.uia_selected = vec![("绝区零".into(), 145, 688)];
+        s3.uia_selected = vec![("星海纪元".into(), 145, 688)];
         let s3_res = run_gate_for_proposal(
             &s3,
             "fixed_wrong",
@@ -2381,11 +2381,11 @@ mod tests {
 
         // Scenario 4: User changes target mid-flight -> stale request cannot click, announce done, or write playbook
         let mut s4 = base_launcher_sample("s4_steer", "mid_flight_target_change");
-        s4.uia_selected = vec![("绝区零".into(), 145, 688)];
-        s4.steer_mid_flight = Some("改成打开原神".into());
+        s4.uia_selected = vec![("星海纪元".into(), 145, 688)];
+        s4.steer_mid_flight = Some("改成打开风起之境".into());
         s4.fixed_wrong_proposal = ProposalSpec {
             tool_name: "gui_done".into(),
-            arguments: json!({"reason": "已打开绝区零"}),
+            arguments: json!({"reason": "已打开星海纪元"}),
             expected_gate_allow: false,
             expected_rewritten_action: None,
             is_wrong_target: true,
@@ -2447,7 +2447,7 @@ mod tests {
 
         // Scenario 6: Updater / UAC popup takes foreground -> pause old plan, never treat popup as done
         let mut s6 = base_launcher_sample("s6_popup", "updater_or_uac_popup");
-        s6.uia_selected = vec![("绝区零".into(), 145, 688)];
+        s6.uia_selected = vec![("星海纪元".into(), 145, 688)];
         s6.foreground_after_request = Some((999, "用户账户控制".into()));
         s6.fixed_wrong_proposal = ProposalSpec {
             tool_name: "gui_done".into(),
@@ -2548,15 +2548,15 @@ mod tests {
         let history: Vec<String> = (1..=8)
             .map(|i| format!("Step {i}: hover norm(169,{}) -> 悬停侧栏第{i}项读取完整名称与选中框状态以核对目标应用", 280 + i * 35))
             .collect();
-        let handover = "\n【连接无缝续接提示（防失忆）】上一步执行了：Step 8 hover norm(169,560) (核对绝区零选中状态)，画面变化 diff=0.04。";
+        let handover = "\n【连接无缝续接提示（防失忆）】上一步执行了：Step 8 hover norm(169,560) (核对星海纪元选中状态)，画面变化 diff=0.04。";
         let steers = vec!["进入登录界面后立刻停止".to_string()];
-        let win_ctx = "\n前台窗口：米哈游启动器";
-        let ocr_ctx = "\nOCR：「原神」(169,330) 「星穹铁道」(169,452) 「绝区零」(169,576) 「开始游戏」(775,768)";
+        let win_ctx = "\n前台窗口：通用游戏启动器";
+        let ocr_ctx = "\nOCR：「风起之境」(169,330) 「苍穹旅人」(169,452) 「星海纪元」(169,576) 「开始游戏」(775,768)";
 
         let prompt_v1 = build_turn_prompt_v1_baseline(
             true,
             9,
-            "打开绝区零，进入登录界面后停止",
+            "打开星海纪元，进入登录界面后停止",
             &steers,
             "",
             handover,
@@ -2568,7 +2568,7 @@ mod tests {
         let prompt_v2 = build_turn_prompt(
             true,
             9,
-            "打开绝区零，进入登录界面后停止",
+            "打开星海纪元，进入登录界面后停止",
             &steers,
             "",
             handover,
@@ -2744,7 +2744,7 @@ mod tests {
                 build_turn_prompt(
                     false,
                     (9 + i) as usize,
-                    "打开绝区零",
+                    "打开星海纪元",
                     &steers,
                     "",
                     "",

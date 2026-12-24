@@ -133,35 +133,21 @@ fn has_tactical_keyword(task: &str) -> bool {
         "任务",
         "活动",
         "合成",
-        "树脂",
         "领取",
         "奖励",
         "签到",
         "副本",
-        "深渊",
         "体力",
         "清体",
         "攻略",
-        "纪行",
         "邮件",
-        "抽卡",
         "传送",
         "背包",
-        "原神",
-        "星穹铁道",
-        "星铁",
-        "鸣潮",
-        "绝区零",
-        "崩坏",
-        "minecraft",
-        "steam",
-        "genshin",
-        "star rail",
-        "wuthering",
-        "zenless",
-        "blender",
-        "excel",
-        "ppt",
+        "表格",
+        "演示",
+        "渲染",
+        "批处理",
+        "自动化",
     ];
     tactical_keywords.iter().any(|k| lower.contains(k))
 }
@@ -177,43 +163,265 @@ pub fn should_generate_briefing(task: &str) -> bool {
         && (t.contains('，') || t.contains(',') || t.contains("然后") || t.contains("并且"))
 }
 
-const KNOWN_APP_PATTERNS: &[(&str, &[&str])] = &[
-    ("原神", &["原神", "genshin"]),
-    (
-        "崩坏：星穹铁道",
-        &["星穹铁道", "星铁", "崩铁", "star rail", "hsr"],
-    ),
-    ("鸣潮", &["鸣潮", "wuthering"]),
-    ("绝区零", &["绝区零", "zenless", "zenless zone zero", "zzz"]),
-    ("英雄联盟", &["英雄联盟", "lol", "league of legends"]),
-    ("无畏契约", &["无畏契约", "valorant"]),
-    ("Minecraft", &["minecraft", "我的世界"]),
-];
-
-fn distinct_known_apps(text: &str) -> Vec<String> {
-    let lower = text.to_lowercase();
-    KNOWN_APP_PATTERNS
-        .iter()
-        .filter(|(_, pats)| pats.iter().any(|p| lower.contains(p)))
-        .map(|(canonical, _)| (*canonical).to_string())
-        .collect()
+fn is_non_app_noun(s: &str) -> bool {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+    let chars = trimmed.chars().count();
+    if !(2..=24).contains(&chars) {
+        return true;
+    }
+    if lower.contains("http")
+        || lower.contains("://")
+        || lower.contains(".com")
+        || lower.contains(".cn")
+        || lower.contains(".org")
+        || lower.contains('/')
+        || lower.contains('\\')
+        || trimmed.contains(['×', '|', '·', '（', '(', '：', ':'])
+    {
+        return true;
+    }
+    let exact_generic = [
+        "启动器",
+        "应用",
+        "软件",
+        "程序",
+        "游戏",
+        "窗口",
+        "桌面",
+        "文件",
+        "文件夹",
+        "目录",
+        "网页",
+        "页面",
+        "网站",
+        "链接",
+        "设置",
+        "首页",
+        "推荐",
+        "菜单",
+        "搜索",
+        "计算器",
+        "记事本",
+        "资源管理器",
+        "文件资源管理器",
+        "任务管理器",
+        "控制面板",
+        "正在加载",
+        "加载中",
+        "启动中",
+        "请稍候",
+        "开始游戏",
+        "启动游戏",
+        "进入游戏",
+        "未确认",
+        "未确认目标",
+        "其他应用",
+        "用户账户控制",
+        "github",
+        "unknown",
+        "loading",
+        "launcher",
+        "settings",
+        "desktop",
+        "explorer",
+        "browser",
+        "editor",
+        "notepad",
+        "calculator",
+        "calc",
+    ];
+    if exact_generic.iter().any(|g| lower == *g) {
+        return true;
+    }
+    let non_app_markers = [
+        "启动器",
+        "快捷方式",
+        "文件夹",
+        "目录",
+        "文档",
+        "网页",
+        "网站",
+        "页面",
+        "标签页",
+        "按钮",
+        "图标",
+        "窗口",
+        "登录",
+        "扫码",
+        "更新",
+        "安装",
+        "联动",
+        "活动",
+        "海报",
+        "日程",
+        "加载",
+        "提示",
+        "报错",
+        "失败",
+        "错误",
+        "issue",
+        "repo",
+        "repository",
+        "拉取",
+        "仓库",
+        "编辑",
+        "保存",
+        "查看",
+        "点击",
+        "悬停",
+        "切换",
+        "输入",
+        "搜索",
+        "任务",
+        "日常",
+        "奖励",
+        "体力",
+        "领取",
+        "合成",
+        "打开",
+        "启动",
+        "进入",
+        "运行",
+    ];
+    non_app_markers.iter().any(|m| lower.contains(m))
 }
 
-/// Extracts a stable app/game key so playbooks, verified routes & learned user tips are reused across runs.
+fn clean_extracted_candidate(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_matches(['"', '\'', '「', '」', '《', '》', '[', ']', ' ']);
+    for stop in [
+        "主界面",
+        "登录界面",
+        "的快捷方式",
+        "快捷方式",
+        "文件夹",
+        "的日常",
+        "日常",
+        "清完",
+        "完成",
+        "并领",
+        "并且",
+        "然后",
+        "后停止",
+        "后结束",
+        "即可",
+        "就行",
+        "做日常",
+        "做任务",
+        "查看",
+        "里",
+        "中",
+    ] {
+        if let Some((head, _)) = s.split_once(stop) {
+            s = head.trim();
+        }
+    }
+    s = s.trim_end_matches(['的', '吧', '啊', '呀', '。', '！', '!', '，', ',', ' ']);
+    if is_non_app_noun(s) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn extract_apps_from_clauses(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let verbs = [
+        "不是",
+        "我说的是",
+        "切换到",
+        "改成打开",
+        "换成打开",
+        "帮我打开",
+        "帮我启动",
+        "只打开",
+        "仅打开",
+        "改成",
+        "换成",
+        "打开",
+        "启动",
+        "进入",
+        "运行",
+        "open ",
+        "launch ",
+        "start ",
+    ];
+    for clause in text.split(['，', ',', '。', '；', ';', '！', '!', '\n']) {
+        let mut c = clause.trim();
+        if c.is_empty() {
+            continue;
+        }
+        // Skip clauses explicitly asking only for a shortcut/launcher rather than launching an app directly
+        if c.contains("快捷方式") || c.contains("启动器") {
+            continue;
+        }
+        for prefix in ["请", "帮我", "给我", "先", "再"] {
+            c = c.strip_prefix(prefix).unwrap_or(c).trim();
+        }
+        let lower = c.to_lowercase();
+        for verb in verbs {
+            if let Some(pos) = lower.find(verb) {
+                let rest = &c[pos + verb.len()..];
+                if let Some(name) = clean_extracted_candidate(rest) {
+                    if !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&name)) {
+                        found.push(name);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn extract_bracketed_windows(win_summary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = win_summary;
+    while let Some(start) = rest.find('[') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        let title = after[..end].trim();
+        if !is_non_app_noun(title) && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(title)) {
+            out.push(title.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn distinct_known_apps(text: &str) -> Vec<String> {
+    let from_clauses = extract_apps_from_clauses(text);
+    if !from_clauses.is_empty() {
+        return from_clauses;
+    }
+    let from_brackets = extract_bracketed_windows(text);
+    if !from_brackets.is_empty() {
+        return from_brackets;
+    }
+    let trimmed = text.trim();
+    if !trimmed.contains(['，', ',', '。', '；', ';', '！', '!', '\n']) && !is_non_app_noun(trimmed)
+    {
+        return vec![trimmed.to_string()];
+    }
+    Vec::new()
+}
+
+/// Extracts a stable app key generically from a task or standalone window/UI title
+/// without relying on any hardcoded game or vendor dictionary.
 pub fn known_app(task: &str) -> Option<String> {
     distinct_known_apps(task).into_iter().next()
 }
 
-// The legacy alias dictionary is only for recognition. A substring match cannot
-// establish the identity of a window, a tooltip or an application memory key.
-pub(crate) fn exact_app_name(canonical:&str, label:&str)->bool {
-    let label=label.trim();
-    label.eq_ignore_ascii_case(canonical) || KNOWN_APP_PATTERNS.iter().any(|(key,aliases)|
-        *key==canonical && aliases.iter().any(|alias|label.eq_ignore_ascii_case(alias)))
+/// Exact case-insensitive identity match. A substring match cannot establish
+/// the identity of a window, a tooltip, or an application memory key.
+pub(crate) fn exact_app_name(canonical: &str, label: &str) -> bool {
+    let label = label.trim();
+    !label.is_empty() && label.eq_ignore_ascii_case(canonical.trim())
 }
 
 pub fn extract_app_key(task: &str, win_summary: &str) -> Option<String> {
-    let task_apps = distinct_known_apps(task);
+    let task_apps = extract_apps_from_clauses(task);
     if task_apps.len() == 1 {
         return task_apps.into_iter().next();
     }
@@ -221,10 +429,10 @@ pub fn extract_app_key(task: &str, win_summary: &str) -> Option<String> {
         // Multi-app mention / name conflict in task: refuse to guess so playbooks never cross-contaminate.
         return None;
     }
-    // Only inherit a known app from open windows when the task uses tactical/domain keywords
+    // Only inherit an app from open windows when the task uses tactical/domain keywords
     // and there is a single unambiguous matching window (prevents background windows from hijacking unrelated desktop tasks).
     if has_tactical_keyword(task) {
-        let win_apps = distinct_known_apps(win_summary);
+        let win_apps = extract_bracketed_windows(win_summary);
         if win_apps.len() == 1 {
             return win_apps.into_iter().next();
         }
@@ -1065,42 +1273,42 @@ mod tests {
     #[test]
     fn skips_trivial_tasks_and_triggers_for_games() {
         assert!(!should_generate_briefing("打开计算器"));
-        assert!(!should_generate_briefing("打开B站"));
+        assert!(!should_generate_briefing("打开示例页"));
         assert!(should_generate_briefing(
-            "帮我做完原神的日常，合成两个浓缩树脂，然后领取奖励"
+            "帮我做完风起之境的日常，合成两个强化材料，然后领取奖励"
         ));
         assert!(should_generate_briefing(
-            "打开鸣潮清完今天体力并领活跃度奖励"
+            "打开潮汐边界清完今天体力并领活跃度奖励"
         ));
         assert_eq!(
-            extract_app_key("启动崩铁，完成日常", ""),
-            Some("崩坏：星穹铁道".to_string())
+            extract_app_key("启动苍穹旅人，完成日常", ""),
+            Some("苍穹旅人".to_string())
         );
         assert_eq!(
-            extract_app_key("打开鸣潮清完今天体力", ""),
-            Some("鸣潮".to_string())
+            extract_app_key("打开潮汐边界清完今天体力", ""),
+            Some("潮汐边界".to_string())
         );
         assert_eq!(
-            extract_app_key("做完日常领奖励", "已打开窗口: [崩坏：星穹铁道]"),
-            Some("崩坏：星穹铁道".to_string())
+            extract_app_key("做完日常领奖励", "已打开窗口: [苍穹旅人]"),
+            Some("苍穹旅人".to_string())
         );
         // Name conflicts & background windows must not cause cross-app playbook leaks
         assert_eq!(
-            extract_app_key("不是崩铁，帮我打开绝区零", "已打开窗口: [崩坏：星穹铁道]"),
+            extract_app_key("不是苍穹旅人，帮我打开星海纪元", "已打开窗口: [苍穹旅人]"),
             None
         );
         assert_eq!(
-            extract_app_key("做完日常领奖励", "已打开窗口: [原神] [崩坏：星穹铁道]"),
+            extract_app_key("做完日常领奖励", "已打开窗口: [风起之境] [苍穹旅人]"),
             None
         );
         assert_ne!(
             extract_app_key(
                 "在编辑器里切换到第二个标签页，然后保存文件",
-                "已打开窗口: [原神]"
+                "已打开窗口: [风起之境]"
             ),
-            Some("原神".to_string())
+            Some("风起之境".to_string())
         );
-        assert_eq!(extract_app_key("找到白银之城的快捷方式，启动该游戏的启动器", ""), None);
+        assert_eq!(extract_app_key("找到银翼工坊的快捷方式，启动该游戏的启动器", ""), None);
         assert_eq!(extract_app_key("打开github，查看我的最新仓库的issue", ""), None);
         // Tip filtering keeps actionable tips and strips one-off complaints
         assert!(clean_reusable_tip("你没启动自动战斗啊").is_none());

@@ -263,10 +263,10 @@ mod tests {
     use super::*;
     #[test]
     fn launcher_goal_is_distinct_from_starting_game() {
-        let task = "找到白银之城的快捷方式，启动该游戏的启动器";
+        let task = "找到银翼工坊的快捷方式，启动该游戏的启动器";
         let text = "「开始游戏」(700,800)";
-        assert!(named_launcher(task, &[], "白银之城启动器", text));
-        assert!(named_launcher(task, &[], "白银之城", text));
+        assert!(named_launcher(task, &[], "银翼工坊启动器", text));
+        assert!(named_launcher(task, &[], "银翼工坊", text));
         assert!(launcher_still_ready(text, text, &[0; 2560], &[0; 2560]).is_some());
         assert!(launcher_still_ready(
             text,
@@ -279,13 +279,13 @@ mod tests {
             launcher_still_ready(text, "「开始游戏」(64,190)", &[0; 2560], &[0; 2560]).is_none()
         );
         assert!(!named_launcher(task, &[], "其他启动器", text));
-        assert!(!launcher_only("打开启动器，启动绝区零", &[]));
+        assert!(!launcher_only("打开启动器，启动星海纪元", &[]));
         assert!(!launcher_only(task, &["改成进入游戏".into()]));
-        assert!(incompatible("启动绝区零", &[], "米哈游启动器", text));
+        assert!(incompatible("启动星海纪元", &[], "通用游戏启动器", text));
         assert!(incompatible(
-            "进入绝区零主界面",
+            "进入星海纪元主界面",
             &["别再点那个图标".into()],
-            "绝区零",
+            "星海纪元",
             "扫码登录"
         ));
         let base = vec![0; 2560];
@@ -302,9 +302,9 @@ mod tests {
             modal[y * 64 + 25..y * 64 + 40].fill(230);
         }
         assert_eq!(launcher_still_ready(text, text, &base, &modal), None);
-        assert!(incompatible("进入绝区零主界面", &[], "绝区零", "扫码登录"));
-        assert!(incompatible(task, &[], "白银之城启动器", "启动失败"));
-        assert!(!incompatible(task, &[], "白银之城启动器", text));
+        assert!(incompatible("进入星海纪元主界面", &[], "星海纪元", "扫码登录"));
+        assert!(incompatible(task, &[], "银翼工坊启动器", "启动失败"));
+        assert!(!incompatible(task, &[], "银翼工坊启动器", text));
     }
     #[test]
     fn same_window_error_or_modal_cannot_inherit_success() {

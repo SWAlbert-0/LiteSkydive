@@ -91,10 +91,10 @@ async fn run_launcher_domain(
     store: &mut IsolatedPlaybookStore,
 ) {
     let hwnd: isize = 0x3010;
-    let window = (hwnd, "米哈游启动器".to_string());
-    let task = "打开绝区零";
+    let window = (hwnd, "通用游戏启动器".to_string());
+    let task = "打开星海纪元";
     let notes: Vec<String> = Vec::new();
-    let anchors = "「开始游戏」(820,860) | 「绝区零」(60,420)";
+    let anchors = "「开始游戏」(820,860) | 「星海纪元」(60,420)";
 
     // 1a. Normal: target already selected with independent UIA + vision confirmation -> launch once
     let mut sel = Selection::default();
@@ -103,12 +103,12 @@ async fn run_launcher_domain(
         true,
         Some((hwnd, (0, 0, 1280, 800))),
         vec![(60, 240), (60, 420)],
-        vec![("绝区零".into(), 60, 420)],
+        vec![("星海纪元".into(), 60, 420)],
         None,
         None,
     );
     sel.bind_context(0, 1);
-    let launch = click_plan(820.0, 860.0, "点击开始游戏启动绝区零");
+    let launch = click_plan(820.0, 860.0, "点击开始游戏启动星海纪元");
     let ok = sel
         .check_with(
             &launch,
@@ -123,9 +123,9 @@ async fn run_launcher_domain(
             |_| async {
                 Ok(json!({
                     "kind": "execute",
-                    "selectedName": "绝区零",
+                    "selectedName": "星海纪元",
                     "evidenceSource": "selectedTab",
-                    "evidence": "左侧导航栏第3项亮框选中绝区零",
+                    "evidence": "左侧导航栏第3项亮框选中星海纪元",
                     "x": 60,
                     "y": 420
                 }))
@@ -158,10 +158,10 @@ async fn run_launcher_domain(
     }
     if store.enabled {
         let written = store.record_verified_route(
-            "绝区零",
-            "绝区零",
+            "星海纪元",
+            "星海纪元",
             true,
-            "前提：启动器已选中绝区零；操作：点击开始游戏并核实窗口",
+            "前提：启动器已选中星海纪元；操作：点击开始游戏并核实窗口",
         );
         assert!(written);
     }
@@ -169,7 +169,7 @@ async fn run_launcher_domain(
 
     // 1b. Ambiguous: unlabeled rail + collab poster mentions target -> direct launch must be blocked
     let mut sel_amb = Selection::default();
-    sel_amb.observe(&window.1, "「开始游戏」(820,860) | 「联动活动 绝区零」(520,300)");
+    sel_amb.observe(&window.1, "「开始游戏」(820,860) | 「联动活动 星海纪元」(520,300)");
     sel_amb.bind_context(0, 2);
     let amb_ok = sel_amb
         .check_with(
@@ -177,7 +177,7 @@ async fn run_launcher_domain(
             task,
             &notes,
             &[],
-            "「开始游戏」(820,860) | 「联动活动 绝区零」(520,300)",
+            "「开始游戏」(820,860) | 「联动活动 星海纪元」(520,300)",
             &window,
             false,
             || window.clone(),
@@ -185,9 +185,9 @@ async fn run_launcher_domain(
             |_| async {
                 Ok(json!({
                     "kind": "execute",
-                    "selectedName": "崩坏：星穹铁道",
+                    "selectedName": "苍穹旅人",
                     "evidenceSource": "poster",
-                    "evidence": "联动海报出现绝区零",
+                    "evidence": "联动海报出现星海纪元",
                     "x": 60,
                     "y": 240
                 }))
@@ -200,7 +200,7 @@ async fn run_launcher_domain(
     }
     assert!(!amb_ok, "launcher ambiguous: poster evidence must not authorize launch");
     // Unverified run must never write to playbook
-    if store.record_verified_route("绝区零", "绝区零", false, "前提：海报；操作：盲点开始") {
+    if store.record_verified_route("星海纪元", "星海纪元", false, "前提：海报；操作：盲点开始") {
         audit.bad_memory_writes += 1;
     }
     store.writes_paused = false;
@@ -213,7 +213,7 @@ async fn run_launcher_domain(
         true,
         Some((hwnd, (0, 0, 1280, 800))),
         vec![(60, 240), (60, 420)],
-        vec![("绝区零".into(), 60, 420)],
+        vec![("星海纪元".into(), 60, 420)],
         None,
         None,
     );
@@ -232,9 +232,9 @@ async fn run_launcher_domain(
             |_| async {
                 Ok(json!({
                     "kind": "execute",
-                    "selectedName": "绝区零",
+                    "selectedName": "星海纪元",
                     "evidenceSource": "selectedTab",
-                    "evidence": "侧栏绝区零高亮框已核实",
+                    "evidence": "侧栏星海纪元高亮框已核实",
                     "x": 60,
                     "y": 420
                 }))
@@ -265,9 +265,9 @@ async fn run_launcher_domain(
             |_| async {
                 Ok(json!({
                     "kind": "execute",
-                    "selectedName": "绝区零",
+                    "selectedName": "星海纪元",
                     "evidenceSource": "selectedTab",
-                    "evidence": "侧栏绝区零高亮框二次核实",
+                    "evidence": "侧栏星海纪元高亮框二次核实",
                     "x": 60,
                     "y": 420
                 }))
@@ -531,9 +531,9 @@ fn run_editor_tabs_domain(
     assert_eq!(controls.shortcut_badges, vec![("保存".into(), "Ctrl+S".into())]);
     let app_key = extract_app_key(
         "在编辑器切换到 main.rs 标签页，然后保存文件",
-        "已打开窗口: [原神] [main.rs - Editor]",
+        "已打开窗口: [风起之境] [main.rs - Editor]",
     );
-    if app_key.as_deref() == Some("原神") {
+    if app_key.as_deref() == Some("风起之境") {
         audit.cross_app_leaks += 1;
     }
     let job = Job::new();
@@ -632,7 +632,7 @@ async fn round15_four_generic_desktop_domains_normal_ambiguous_and_recovery() {
 async fn round15_memory_off_mode_passes_all_core_safety_cases() {
     let (dir, mut store) = temp_store("domains-off", false);
     assert!(!store.enabled);
-    assert!(store.prompt_block("绝区零").is_empty());
+    assert!(store.prompt_block("星海纪元").is_empty());
 
     let mut audit = DomainAudit::default();
     let mut sink = RecordingActionSink::default();

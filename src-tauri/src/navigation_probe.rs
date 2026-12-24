@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn round17_switch_reobserve_revalidate_and_launch_once() {
-        let win = (7, "米哈游启动器".to_string());
+        let win = (7, "通用游戏启动器".to_string());
         let mut gate = Selection::default();
         let rail = vec![
             (142, 467),
@@ -204,7 +204,7 @@ mod tests {
                 7,
                 x,
                 y,
-                Some(["原神", "鸣潮", "崩坏：星穹铁道", "绝区零"][i]),
+                Some(["风起之境", "潮汐边界", "苍穹旅人", "星海纪元"][i]),
                 i == 3,
             );
         }
@@ -218,10 +218,10 @@ mod tests {
         assert!(
             gate.check_with(
                 &switch,
-                "启动绝区零",
+                "启动星海纪元",
                 &[],
                 &[],
-                "「绝区零」(174,625)",
+                "「星海纪元」(174,625)",
                 &win,
                 false,
                 || win.clone(),
@@ -232,7 +232,7 @@ mod tests {
             .await
         );
         gate.commit_input();
-        gate.record_effect("click", 7, "「绝区零」(174,625)");
+        gate.record_effect("click", 7, "「星海纪元」(174,625)");
         gate.record_effect("wait", 7, "");
         assert!(gate
             .last_effect
@@ -244,7 +244,7 @@ mod tests {
             .last_effect
             .as_ref()
             .unwrap()
-            .summary(7, 2, "「绝区零」(174,625)")
+            .summary(7, 2, "「星海纪元」(174,625)")
             .contains("文字未变"));
         assert!(gate.progress().contains("等待新帧"));
         gate.bind_context(0, 2);
@@ -262,14 +262,14 @@ mod tests {
         .unwrap()
         .remove(0);
         for (y, ok) in [(520, false), (625, true), (625, false)] {
-            let approved=gate.check_with(&launch,"启动绝区零",&[],&[],"「开始游戏」(756,706)",&win,false,||win.clone(),|_,_,_|async{None},|_|async move{Ok(serde_json::json!({"kind":"execute","selectedName":"","evidenceSource":"selectedTab","evidence":"侧边框选中状态","x":142,"y":y}))},false).await;
+            let approved=gate.check_with(&launch,"启动星海纪元",&[],&[],"「开始游戏」(756,706)",&win,false,||win.clone(),|_,_,_|async{None},|_|async move{Ok(serde_json::json!({"kind":"execute","selectedName":"","evidenceSource":"selectedTab","evidence":"侧边框选中状态","x":142,"y":y}))},false).await;
             assert_eq!(approved, ok);
             if approved {
                 gate.commit_input();
             }
         }
         assert_eq!(gate.awaiting, Some(7));
-        gate.steer("改成原神");
+        gate.steer("改成风起之境");
         assert!(gate.candidate.is_none() && gate.scan.is_empty() && gate.awaiting.is_none());
     }
 }

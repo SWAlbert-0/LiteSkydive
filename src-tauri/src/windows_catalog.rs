@@ -327,18 +327,18 @@ mod tests {
     fn a_search_hit_needs_exact_application_identity() {
         assert!(app_row("演示工具", "应用", "演示工具"));
         assert!(app_row("Demo, Desktop app", "", "demo"));
-        assert!(!app_row("绝区零FES", "文件夹", "绝区零"));
-        assert!(!app_row("绝区零FES", "应用", "绝区零"));
-        assert!(!app_row("绝区零", "文件夹", "绝区零"));
-        assert!(!app_row("绝区零", "", "绝区零"));
-        assert!(!app_row("绝区零, 应用", "文件夹", "绝区零"));
+        assert!(!app_row("星海纪元FES", "文件夹", "星海纪元"));
+        assert!(!app_row("星海纪元FES", "应用", "星海纪元"));
+        assert!(!app_row("星海纪元", "文件夹", "星海纪元"));
+        assert!(!app_row("星海纪元", "", "星海纪元"));
+        assert!(!app_row("星海纪元, 应用", "文件夹", "星海纪元"));
     }
     #[test]
     fn shortcut_to_folder_or_document_is_not_an_app() {
         for path in [
-            r"D:\Games\绝区零FES",
+            r"C:\Apps\星海纪元FES",
             r"C:\Windows\explorer.exe",
-            r"C:\Apps\绝区零.pdf",
+            r"C:\Apps\星海纪元.pdf",
             r"D:\Game\unins000.exe",
         ] {
             assert!(!executable_target(Path::new(path), ""));

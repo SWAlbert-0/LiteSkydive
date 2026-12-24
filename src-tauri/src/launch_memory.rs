@@ -171,12 +171,12 @@ mod tests {
     #[test]
     fn user_preference_can_override_old_search_advice_without_a_hardcoded_route() {
         let mut entry = PlaybookEntry {
-            app_key: "绝区零".into(),
-            user_tips: vec!["要通过米哈游启动器".into()],
+            app_key: "星海纪元".into(),
+            user_tips: vec!["要通过通用游戏启动器".into()],
             briefing: "在开始菜单反复搜索".into(),
             ..Default::default()
         };
-        assert_eq!(recall(&entry).as_deref(), Some("米哈游启动器"));
+        assert_eq!(recall(&entry).as_deref(), Some("通用游戏启动器"));
         entry.user_tips.clear();
         assert!(recall(&entry).is_none());
         assert!(!is_route_correction("这次换成另一个启动器"));

@@ -542,29 +542,22 @@ fn list_running_process_names() -> Vec<String> {
 
 #[cfg(windows)]
 pub(crate) fn find_running_target_process(query: &str) -> Option<String> {
-    let q = query.trim().to_lowercase();
-    let mut exe_hints: Vec<&str> = Vec::new();
-    // Legacy process hints only prevent duplicate starts. They never select a launcher.
-    if matches!(q.as_str(), "原神" | "genshin" | "genshin impact") {
-        exe_hints.extend(["yuanshen.exe", "genshinimpact.exe"]);
-    } else if matches!(q.as_str(), "崩坏：星穹铁道" | "星穹铁道" | "崩铁" | "星铁" | "star rail" | "honkai: star rail") {
-        exe_hints.push("starrail.exe");
-    } else if matches!(q.as_str(), "绝区零" | "zenless zone zero" | "zzz") {
-        exe_hints.push("zenlesszonezero.exe");
-    } else if matches!(q.as_str(), "鸣潮" | "wuthering waves") {
-        exe_hints.push("client-win64-shipping.exe");
-    }
-    if exe_hints.is_empty() {
+    // Generic duplicate-start guard: match running `<normalized_stem>.exe` without
+    // hardcoding any application or game executable names.
+    let stem: String = query
+        .trim()
+        .to_lowercase()
+        .strip_suffix(".exe")
+        .unwrap_or(&query.trim().to_lowercase())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if stem.len() < 3 {
         return None;
     }
+    let expected = format!("{stem}.exe");
     let procs = list_running_process_names();
-    for p in procs {
-        let pl = p.to_lowercase();
-        if exe_hints.iter().any(|h| pl == *h) {
-            return Some(p);
-        }
-    }
-    None
+    procs.into_iter().find(|p| p.to_lowercase() == expected)
 }
 
 #[cfg(windows)]
@@ -870,7 +863,7 @@ pub fn send_mouse_click(x: i32, y: i32, right_button: bool, double_click: bool) 
     send_mouse_click_ex(x, y, right_button, double_click, false)
 }
 
-/// Extended click supporting `alt_hold` for 3D PC games (Genshin / Wuthering Waves / Star Rail / etc.)
+/// Extended click supporting `alt_hold` for 3D PC applications/games
 /// where holding Left Alt unlocks & reveals the OS mouse cursor so HUD buttons can be clicked reliably.
 #[cfg(windows)]
 pub fn send_mouse_click_ex(
@@ -1522,7 +1515,7 @@ mod tests {
     fn process_identity_rejects_pid_reuse_and_path_mismatch() {
         let a = ProcessIdentity {
             pid: 4242,
-            exe_path: r"D:\Games\ZenlessZoneZero\ZenlessZoneZero.exe".into(),
+            exe_path: r"C:\Apps\GameAlpha\GameAlpha.exe".into(),
             start_time_100ns: 133700000000,
         };
         assert!(verify_process_identity(&a, &a));
@@ -1536,7 +1529,7 @@ mod tests {
         assert!(!verify_process_identity(
             &a,
             &ProcessIdentity {
-                exe_path: r"C:\Temp\ZenlessZoneZero.exe".into(),
+                exe_path: r"C:\Temp\GameAlpha.exe".into(),
                 ..a.clone()
             }
         ));
