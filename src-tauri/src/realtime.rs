@@ -555,8 +555,13 @@ async fn run_voice_loop(
         let silence_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 3200]);
         while !stop_vid.load(Ordering::Relaxed) {
             interval.tick().await;
-            let privacy = app_vid.state::<AppState>().runtime.lock().unwrap().privacy_shield;
-            if privacy {
+            let (privacy, blacklist) = {
+                let st = app_vid.state::<AppState>();
+                let shield = st.runtime.lock().unwrap().privacy_shield;
+                let bl = st.config.lock().unwrap().privacy_blacklist.clone();
+                (shield, bl)
+            };
+            if privacy || crate::agent::active_privacy_blacklist_hit(&blacklist).is_some() {
                 continue;
             }
             if !audio_primed_vid.load(Ordering::Acquire) {

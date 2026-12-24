@@ -1,7 +1,8 @@
 use crate::agent::{
-    append_agent_log, capture_screen_resilient_capped, check_indirect_injection_guard,
-    checked_input, emit_overlay, needs_user_confirmation, reassert_windows_topmost,
-    refine_click_with_27b, wait_for_frame_change, with_pill_dodge, AgentActionPlan,
+    active_privacy_blacklist_hit, append_agent_log, capture_screen_resilient_capped,
+    check_indirect_injection_guard, checked_input, emit_overlay, needs_user_confirmation,
+    reassert_windows_topmost, refine_click_with_27b, wait_for_frame_change, with_pill_dodge,
+    AgentActionPlan,
 };
 use crate::config::AppConfig;
 use crate::playbook::{
@@ -1543,6 +1544,14 @@ pub async fn run_realtime_stream_task(
                 reobserve!();
             }
             if mode == "agent" {
+                if let Some(hit) = active_privacy_blacklist_hit(&cfg.privacy_blacklist) {
+                    selection.rollback_input();
+                    append_agent_log(&format!("[privacy] action blocked by blacklist entry={hit}"));
+                    results[batch_idx] = Some("privacy_blacklist_blocked".into());
+                    final_summary = format!("隐私保护已停止操作：当前窗口命中黑名单「{hit}」");
+                    should_terminate_task = true;
+                    break;
+                }
                 let confirm_req =
                     check_indirect_injection_guard(&plan, &task, &steering_notes, &terminal_ocr)
                         .or_else(|| needs_user_confirmation(&plan, &cfg));
@@ -2391,7 +2400,9 @@ pub async fn run_realtime_stream_task(
             );
         }
     } else if let Some(pk) = playbook_key {
-        let outcome = if job.cancel.load(Ordering::SeqCst) {
+        let outcome = if job.cancel.load(Ordering::SeqCst)
+            || final_summary.contains("隐私保护")
+        {
             MemoryOutcome::TransientIgnored
         } else if final_summary.contains("停止重复")
             || final_summary.contains("卡住")

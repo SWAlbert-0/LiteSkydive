@@ -13,19 +13,20 @@ LiteSkydive 是一款面向 **Windows 10 / 11** 的开源实时多模态桌面�
 LiteSkydive 拆分为 **画面采集、模型调度、校验与执行** 三部分，职责边界清晰：
 
 1. **画面采集（Screen Input）**
-   - **DXGI GPU 零拷贝屏幕流**（`video_stream.rs`）：基于 `D3D11 + IDXGIOutputDuplication` 后台采帧（支持高分屏缩放至 `1280×800` 与自适应 JPEG 体积压制），处理 UAC / 全屏切换 `DXGI_ERROR_ACCESS_LOST` 自动重连，空闲时自动释放采集资源。
+   - **多显示器 DXGI GPU 零拷贝屏幕流**（`video_stream.rs`）：基于 `IDXGIFactory1` + `D3D11 + IDXGIOutputDuplication` 后台采帧，支持主屏、跟随前台窗口或指定扩展屏（含副屏负坐标虚拟桌面映射）；按 `active_fps` / `idle_fps` 动态降采样并缓存静态帧 JPEG，支持从已采帧零开销裁剪局部高清 ROI（`crop_roi_jpeg`），处理 UAC / 全屏切换 `DXGI_ERROR_ACCESS_LOST` 自动重连，空闲时释放采集资源。
    - **本机离线 WinRT OCR**（`ocr_engine.rs`）：独立多线程单元缓存 `Windows.Media.Ocr::OcrEngine`，毫秒级提取屏幕文字与 `0..1000` 归一化坐标锚点，与视觉模型互补。
-   - **Win32 UIA & 窗口状态**（`interaction.rs`、`win_native.rs`）：读取前台窗口身份、边界矩形、DPI、光标受限状态与无障碍控件树（自动识别重名控件与快捷键角标），并在 3D 锁视角等光标受限场景切换至角落 HUD OCR。
+   - **Win32 UIA、窗口状态与隐私黑名单**（`interaction.rs`、`win_native.rs`、`agent.rs`）：读取前台窗口身份、进程名、边界矩形、DPI、光标受限状态与无障碍控件树；在采帧、语音后台推帧与动作下发前主动检查 `privacy_blacklist`，命中即阻断采集与操作。
 
 2. **模型调度（Model Routing）**
-   - **实时流大脑（Omni-Realtime WebSocket）**（`stream_agent.rs`、`realtime.rs`）：长连接流式推帧驱动原生 Function Calling（`gui_click`、`gui_hover`、`gui_type`、`gui_hotkey`、`gui_key_hold`、`gui_drag`、`gui_scroll`、`gui_open_app`、`gui_open_launcher`、`gui_query_application`、`gui_wait`、`gui_highlight`、`gui_done`），按 5 轮静默轮转连接控制上下文体积；断连或不支持实时流时自动回退至标准 HTTP 多模态视觉循环（`agent.rs`）。
-   - **视觉复核与卡顿会诊**（`vision.rs`、`playbook.rs`、`completion.rs`）：在关键操作前进行独立视觉核验，在卡顿或震荡时介入会诊破局，并在 `gui_done` 时核验任务终态证据。
-   - **本地应用记忆（Playbook & Launch Memory）**（`playbook.rs`、`launch_memory.rs`）：按应用隔离存储操作指南、经核实的可复用路径与用户长期偏好，支持在设置界面查看、手工编辑与删除，不会向模型注入过期坐标对。
+   - **双引擎能力平权（Realtime WS & HTTP VLM）**（`stream_agent.rs`、`agent.rs`、`realtime.rs`）：主路径通过 Omni-Realtime WebSocket 长连接驱动原生 Function Calling（按 5 轮静默轮转控制上下文）；HTTP VLM 引擎与实时引擎共享应用记忆、跨应用工作流、健康度归因、局部 ROI 精定位与抗注入门控。
+   - **视觉复核与卡顿会诊**（`vision.rs`、`playbook.rs`、`completion.rs`）：在关键操作前进行独立视觉核验，卡顿震荡时介入会诊破局，在 `gui_done` 时核验任务终态证据（并在可见 Overlay 录屏场景自动屏蔽外圈呼吸光晕误判）。
+   - **分层本地记忆与跨应用工作流**（`playbook.rs`、`launch_memory.rs`、`workflow_memory.rs`）：单应用记忆支持失败归因自动降权/熔断隔离（瞬态超时与取消不扣分）、中英文别名 + 非宿主进程双锚点精确召回（严禁绑定浏览器/资源管理器等通用宿主）；跨多软件流程独立存储在 `workflows.json`，运行时自动组合健康单应用操作卡。
 
 3. **校验与执行（Checks & Input）**
+   - **间接提示词注入防御与高危确认**（`agent.rs`、`vision.rs`）：隔离屏幕不可信数据与用户指令，客户端确定性拦截未授权终端/脚本载荷、`Win+R` 及疑似劫持外链/应用启动，强制弹出人工确认卡片。
    - **候选验证与任务状态**（`selection.rs`、`task_progress.rs`、`navigation_probe.rs`、`app_launch.rs`、`windows_catalog.rs`）：将“候选发现”“只读查询”“假设验证”“输入许可”与“终态确认”分开；多对象界面禁止仅凭宣传海报盲点启动。
    - **任务隔离与画面变化校验**（`lifecycle.rs`、`observation.rs`）：按任务 ID、修订号、窗口句柄、矩形与帧差过滤过期响应和突发弹窗遮挡；滚动后自动使旧坐标失效。
-   - **Win32 原生输入与按键释放**（`win_native.rs`）：二次贝塞尔曲线平滑移动光标，支持 `Alt+Click` 与受控长按/拖拽；通过 RAII 守卫确保任何取消或异常退出都不会留下按键/鼠标按住残留；支持单实例互斥锁与普通/管理员权限 WebView2 用户数据目录隔离。
+   - **Win32 原生输入与按键释放**（`win_native.rs`）：二次贝塞尔曲线平滑移动光标，支持多屏虚拟桌面坐标映射、`Alt+Click` 与受控长按/拖拽；通过 RAII 守卫确保任何取消或异常退出都不会留下按键/鼠标按住残留；支持单实例互斥锁与普通/管理员权限 WebView2 用户数据目录隔离。
 
 ---
 
@@ -79,14 +80,16 @@ LiteSkydive/
 │   ├── windows_catalog.rs      # 按指定名称只读查询本地入口
 │   ├── navigation_probe.rs     # 受控悬停探查
 │   ├── interaction.rs          # UIA 控件摘要、重名/角标识别与滚动失效
-│   ├── playbook.rs             # 应用记忆读写、指南生成与慢大脑会诊
+│   ├── playbook.rs             # 应用记忆读写、健康度降权/熔断、双锚点召回与会诊
 │   ├── launch_memory.rs        # 本机按原名隔离的启动路径记忆
-│   ├── config.rs               # 8 家服务商配置与角色路由
+│   ├── workflow_memory.rs      # 独立跨应用工作流记忆（workflows.json）与组合注入
+│   ├── config.rs               # 8 家服务商配置、多显示器与安全路由
 │   ├── usage.rs                # Token 用量、缓存命中与费用统计
-│   ├── win_native.rs           # Win32 键鼠、钩子、单实例锁与 WebView2 隔离
+│   ├── win_native.rs           # Win32 多屏采帧、键鼠、钩子、单实例锁与 WebView2 隔离
 │   ├── tray.rs                 # 系统托盘菜单与图标
 │   └── lib.rs                  # Tauri 命令注册与应用生命周期入口
-├── scripts/                    # 离线评测、场景回放、日志分析与稳定性压测脚本
+├── scripts/                    # 离线评测、场景回放、12 例实机基准与原生输入验收脚本
+├── .github/workflows/          # Windows GitHub Actions 自动检查工作流
 ├── docs/                       # 对外技术架构与快速上手文档
 └── assets/                     # README 架构图、流程图、UI 截图与演示 GIF
 ```

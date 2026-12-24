@@ -175,26 +175,28 @@ Launch `src-tauri\target\release\liteskydive.exe`, right-click the system tray i
 
 ## Safety
 
-- **Type-to-Pause Live Steering**: Typing in the floating bar during a run immediately pauses execution and discards stale pending actions; hit Enter to continue with your updated instruction.
-- **Emergency stop**. Stop the task and voice session from the command bar or tray. Input guards release held keys and mouse buttons on cancellation. Restricted desktops may block global Esc events. Before using automatic control, open a test confirmation, focus a different test window and press Esc twice to check that the confirmation closes.
+- **Type-to-Pause & Voice Live Steering**: Typing in the floating bar or speaking (`speech_started`) pauses execution and discards stale pending actions before steering the running task; optional physical mouse takeover is available in Settings.
+- **Emergency Stop**: Dedicated stop controls in both the floating bar and system tray, with RAII input guards releasing held keys and mouse buttons on cancellation. Restricted desktops may block global Esc events — verify double-Esc stop before relying on automatic control.
 - **Target & Screen-Diff Checks**: Verifies active window, task revision, scroll state, and frame changes before clicking to avoid stale actions or popup misclicks.
-- **Confirmation and privacy**. Optional prompts cover sending, deletion, payments, and terminal commands. Detection can miss actions. The tray privacy shield stops tasks and voice sessions. Capture does not yet enforce the window blacklist. Stop tasks and voice before displaying sensitive information.
-- **Single-Instance & Isolated WebView2 Profiles**: Built-in single-instance mutex and separate standard/admin WebView2 folders prevent `0x800700AA` profile lock errors during elevation restarts. All credentials, logs, and playbooks stay strictly in `%APPDATA%\LiteSkydive\`.
+- **Indirect Prompt-Injection Defense**: Isolates untrusted on-screen content from user instructions and enforces a deterministic client-side guard that forces confirmation on unsolicited terminal/shell payloads, `Win+R`, or hijacked external URLs/apps.
+- **High-Risk Confirmation & Active Privacy Blacklist**: Optional prompts cover sending messages, deletion, payments, and terminal commands; both the tray Privacy Shield and the configurable window/process blacklist actively block screen capture, voice frame pushes, and input dispatch when matched.
+- **Single-Instance & Isolated WebView2 Profiles**: Built-in single-instance mutex and separate standard/admin WebView2 folders prevent `0x800700AA` profile lock errors during elevation restarts. All credentials, logs, playbooks, and workflows stay strictly in `%APPDATA%\LiteSkydive\`.
 
 ---
 
 ## Status & Roadmap
 
-LiteSkydive is currently **`v0.1.0-alpha` (Developer Preview)**: core architecture, 102 Rust unit tests, 20 scene-diff replay pairs, and zero-warning Release builds are in place; long-running real-desktop stability is actively being refined.
+LiteSkydive is currently **`v0.1.0-alpha` (Developer Preview)**: core architecture, 130 Rust offline unit tests, Node runner/benchmark tests, 20 scene-diff replay pairs, GitHub Actions CI, and zero-warning Release builds are in place; real-desktop benchmark runs and multi-monitor hardware polish are actively underway.
 
-- [x] DXGI zero-copy screen stream & offline WinRT OCR
-- [x] Omni-Realtime WebSocket streaming with 5-turn rotation and HTTP fallback
-- [x] Multi-provider mix-and-match, live model fetching, usage dashboard, and playbook editor
-- [x] Target/frame checks, post-scroll invalidation, RAII input release, single-instance lock, and elevated profile isolation
-- [x] Offline evaluation (`scripts/Eval-LiteSkydive.mjs`), scene replay (`scripts/Replay-LiteSkydive.mjs`), and soak monitoring (`scripts/Soak-LiteSkydive.ps1`)
-- [ ] Multi-monitor DXGI output selector & high-DPI hot-switch polish
-- [ ] Expanded end-to-end real-desktop benchmarks
-- [ ] Prebuilt MSI / NSIS installers via GitHub Releases
+- [x] Multi-monitor DXGI zero-copy screen stream (with negative-offset virtual desktop mapping), adaptive cadence, local high-res ROI refinement & offline WinRT OCR
+- [x] Omni-Realtime WebSocket streaming (5-turn rotation) and HTTP VLM dual-engine feature parity (shared playbooks, workflows, health attribution, and ROI refinement)
+- [x] Voice live steering, type-to-pause lock, optional physical mouse takeover, and input delivery receipts
+- [x] Indirect prompt-injection guard, high-risk confirmations, and runtime privacy window/process blacklist enforcement
+- [x] Layered local memory (failure attribution with automatic demotion/quarantine, dual-anchor alias + non-host exe recall) and standalone cross-app `workflows.json`
+- [x] Offline evaluation (`scripts/Eval-LiteSkydive.mjs`), scene replay (`scripts/Replay-LiteSkydive.mjs`), 12-task reversible E2E benchmark suite (`scripts/Bench-LiteSkydive.mjs`), and GitHub Actions CI
+- [ ] Published real-desktop E2E benchmark scores on standard interactive & dual-monitor hardware
+- [ ] Speaker acoustic echo cancellation (AEC) for voice mode & multi-step arrow annotations in Guide mode
+- [ ] Signed MSI / NSIS installers via GitHub Releases
 
 ---
 
