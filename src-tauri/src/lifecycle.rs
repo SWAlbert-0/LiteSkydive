@@ -20,13 +20,46 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Pause {
+    Typing = 1,
+    Voice = 2,
+    Mouse = 4,
+    Manual = 8,
+}
+
+// A worker may outlive its async parent. Keep the issuing revision, never
+// recalculate it in the blocking thread after the user has taken over.
+#[derive(Clone)]
+pub(crate) struct InputPermit {
+    job: Arc<Job>,
+    revision: u64,
+}
+
+impl InputPermit {
+    pub fn current(&self) -> bool {
+        self.job.valid(self.revision)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.current() {
+            Ok(())
+        } else {
+            Err("stale_input".into())
+        }
+    }
+}
+
 pub struct Job {
     pub id: u64,
+    pauses: std::sync::atomic::AtomicU8,
+    speech: AtomicU64,
     pub cancel: Arc<AtomicBool>,
     pub revision: AtomicU64,
     cancelled_at_ms: AtomicU64,
     stopped: Notify,
     revised: Notify,
+    mouse_settled: Notify,
     notes: Mutex<Vec<String>>,
     consumed: Mutex<Vec<String>>,
 }
@@ -35,11 +68,14 @@ impl Job {
     pub(crate) fn new() -> Self {
         Self {
             id: next_id(),
+            pauses: Default::default(),
+            speech: AtomicU64::new(0),
             cancel: Arc::new(AtomicBool::new(false)),
             revision: AtomicU64::new(0),
             cancelled_at_ms: AtomicU64::new(0),
             stopped: Notify::new(),
             revised: Notify::new(),
+            mouse_settled: Notify::new(),
             notes: Mutex::default(),
             consumed: Mutex::default(),
         }
@@ -97,8 +133,111 @@ impl Job {
     pub fn pending(&self) -> bool {
         !self.notes.lock().unwrap().is_empty()
     }
+    // State changes are serialized under AppState.runtime, then runs.current.
+    // Native input reads the atomic flags without taking either application lock.
+    pub(crate) fn pause(&self, reason: Pause) -> bool {
+        let bit = reason as u8;
+        if self.pauses.fetch_or(bit, SeqCst) & bit != 0 {
+            return false;
+        }
+        self.changed();
+        true
+    }
+
+    pub(crate) fn unpause(&self, reason: Pause) -> bool {
+        let bit = reason as u8;
+        if self.pauses.fetch_and(!bit, SeqCst) & bit == 0 {
+            return false;
+        }
+        self.changed();
+        true
+    }
+
+    pub(crate) fn pause_reason(&self) -> Option<&'static str> {
+        let flags = self.pauses.load(SeqCst);
+        [
+            (Pause::Mouse, "mouse"),
+            (Pause::Manual, "manual"),
+            (Pause::Voice, "voice"),
+            (Pause::Typing, "typing"),
+        ]
+        .into_iter()
+        .find_map(|(reason, name)| (flags & reason as u8 != 0).then_some(name))
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.pauses.load(SeqCst) != 0 || crate::win_native::mouse_pending(self.id)
+            || crate::win_native::stop_pending()
+    }
+
+    pub(crate) fn mouse_settled(&self) {
+        self.mouse_settled.notify_waiters();
+    }
+
+    pub(crate) async fn wait_for_resume(&self) -> bool {
+        let mut waited = false;
+        loop {
+            let changed = self.revised.notified();
+            let settled = self.mouse_settled.notified();
+            if !self.paused() || self.cancel.load(SeqCst) {
+                return waited;
+            }
+            waited = true;
+            tokio::select! { _ = changed => (), _ = settled => () }
+        }
+    }
+
+    pub(crate) fn resume_manual(&self) {
+        self.unpause(Pause::Mouse);
+        self.unpause(Pause::Manual);
+    }
+
+    pub(crate) fn steer_text(&self, note: String) {
+        self.steer(note);
+        self.speech.store(0, SeqCst);
+        self.pauses.store(0, SeqCst);
+        self.revised.notify_waiters();
+    }
+
+    pub(crate) fn start_speech(&self) -> u64 {
+        let token = next_id();
+        self.pause(Pause::Voice);
+        self.speech.store(token, SeqCst);
+        token
+    }
+
+    pub(crate) fn steer_voice(&self, token: u64, note: String) -> bool {
+        if token == 0
+            || self.cancel.load(SeqCst)
+            || self
+                .speech
+                .compare_exchange(token, 0, SeqCst, SeqCst)
+                .is_err()
+        {
+            return false;
+        }
+        self.steer(note);
+        self.unpause(Pause::Manual);
+        self.unpause(Pause::Voice);
+        true
+    }
+
+    // Silence, a network error or an unrecognised correction must never
+    // silently restart the old action. Leave a visible Resume control.
+    pub(crate) fn finish_speech(&self) -> bool {
+        if self.speech.swap(0, SeqCst) == 0 {
+            return false;
+        }
+        self.pause(Pause::Manual);
+        self.unpause(Pause::Voice);
+        true
+    }
+
     pub fn valid(&self, revision: u64) -> bool {
-        !self.cancel.load(SeqCst) && self.revision.load(SeqCst) == revision && !self.pending()
+        !self.pending()
+            && !self.cancel.load(SeqCst)
+            && !self.paused()
+            && self.revision.load(SeqCst) == revision
     }
 }
 
@@ -128,37 +267,73 @@ impl Runs {
     }
 }
 
-// Reserve synchronously, before spawning. Voice and keyboard use the very same gate.
-pub fn submit(
+pub(crate) enum Source {
+    Keyboard(Option<u64>),
+    Voice {
+        speech: Option<u64>,
+        stopped: Arc<AtomicBool>,
+    },
+}
+
+impl Source {
+    fn route(self, job: Option<&Job>, task: &str) -> Result<(), String> {
+        match (self, job) {
+            (Self::Voice { stopped, .. }, _) if stopped.load(SeqCst) => {
+                Err("语音会话已结束".into())
+            }
+            (Self::Voice { speech: None, .. } | Self::Keyboard(None), None) => Ok(()),
+            (
+                Self::Voice {
+                    speech: Some(token),
+                    ..
+                },
+                Some(job),
+            ) if job.steer_voice(token, task.into()) => Ok(()),
+            (Self::Keyboard(Some(id)), Some(job)) if job.id == id => {
+                job.steer_text(task.into());
+                Ok(())
+            }
+            _ => Err("原任务已结束或已改向，请核对后重新提交".into()),
+        }
+    }
+}
+
+// Reserve synchronously. A correction can never start a second job or steer a replacement.
+pub(crate) fn submit(
     app: AppHandle,
     task: String,
-) -> impl std::future::Future<Output = Result<String, String>> + Send + 'static {
+    source: Source,
+) -> Result<impl std::future::Future<Output = Result<String, String>> + Send + 'static, String> {
     let reservation = {
         let state = app.state::<AppState>();
         let mut rt = state.runtime.lock().unwrap();
         let mut slot = state.runs.current.lock().unwrap();
         if rt.privacy_shield {
-            Err("请先关闭隐私遮蔽".to_string())
-        } else if let Some(job) = slot.as_ref() {
-            job.steer(task.clone());
-            state.user_typing_pause.store(false, SeqCst);
+            return Err("请先关闭隐私遮蔽".into());
+        }
+        if crate::win_native::stop_pending() {
+            return Err("正在紧急停止，请稍后重试".into());
+        }
+        source.route(slot.as_deref(), &task)?;
+        state.clear_confirmation(&mut rt);
+        if slot.is_some() {
             rt.status_message = format!("已收到中途纠偏：{task}");
-            Ok(None)
+            None
         } else {
             let job = Arc::new(Job::new());
             *slot = Some(job.clone());
             rt.active = true;
+            rt.stop_generation = job.id;
             rt.current_task = Some(task.clone());
             rt.last_steps.clear();
             rt.status_message = format!("准备执行：{task}");
-            state.user_typing_pause.store(false, SeqCst);
-            Ok(Some(job))
+            Some(job)
         }
     };
-    async move {
+    Ok(async move {
         let state = app.state::<AppState>();
         state.sync_runtime_and_ui(&app);
-        let Some(job) = reservation? else {
+        let Some(job) = reservation else {
             return Ok("已将指令补充到当前任务".into());
         };
         let lease = Arc::new(state.runs.lane.clone().lock_owned().await);
@@ -182,7 +357,6 @@ pub fn submit(
             rt.current_task = None;
             rt.pending_confirmation = None;
             state.confirm_tx.lock().unwrap().take();
-            state.user_typing_pause.store(false, SeqCst);
             rt.status_message = match &result {
                 Ok(summary) => summary.clone(),
                 Err(e) => format!("执行失败：{e}"),
@@ -191,7 +365,7 @@ pub fn submit(
         append_agent_log(&format!("[job] id={} end ok={}", job.id, result.is_ok()));
         state.sync_runtime_and_ui(&app);
         result
-    }
+    })
 }
 
 pub struct Decision {
@@ -265,6 +439,29 @@ impl Decision {
         job.until_change(self.revision, work).await
     }
 
+    // Do not drop an outstanding confirmation when the mouse is merely on its
+    // way to the pill. A real pause revokes its sender under the runtime lock.
+    pub(crate) async fn confirmation(
+        &self,
+        job: &Job,
+        rx: tokio::sync::oneshot::Receiver<bool>,
+    ) -> Option<bool> {
+        let approved = rx.await.ok()?;
+        if !approved {
+            return Some(false);
+        }
+        job.wait_for_resume().await;
+        self.valid_revision(job).then_some(true)
+    }
+
+    pub(crate) fn input_permit(&self, job: &Arc<Job>) -> InputPermit {
+        debug_assert_eq!(self.task_id, job.id);
+        InputPermit {
+            job: job.clone(),
+            revision: self.revision,
+        }
+    }
+
     pub fn valid_revision(&self, job: &Job) -> bool {
         self.task_id == job.id && job.valid(self.revision)
     }
@@ -288,6 +485,8 @@ impl Decision {
             Some("task")
         } else if job.cancel.load(SeqCst) {
             Some("cancelled")
+        } else if job.paused() {
+            Some("paused")
         } else if job.pending() {
             Some("steering")
         } else if job.revision.load(SeqCst) != self.revision {
@@ -826,6 +1025,71 @@ mod tests {
         job.take_notes();
         assert!(decision.while_current(&job, async { true }).await.is_none());
         assert_eq!(job.until_change(1, async { true }).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn in_flight_approval_is_invalidated_even_after_immediate_resume() {
+        let job = Job::new();
+        let decision = Decision::begin_with(&job, &(1, "test".into()), None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let approval = decision.confirmation(&job, rx);
+        let change = async {
+            tokio::task::yield_now().await;
+            job.pause(Pause::Mouse);
+            tx.send(true).unwrap();
+            tokio::task::yield_now().await;
+            job.resume_manual();
+        };
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            tokio::join!(approval, change)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, None);
+    }
+
+    #[test]
+    fn stopped_voice_and_stale_steering_cannot_start_or_modify_a_job() {
+        let job = Job::new();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let voice = |speech| Source::Voice {
+            speech,
+            stopped: stopped.clone(),
+        };
+        assert!(voice(None).route(None, "首次语音任务").is_ok());
+        assert!(voice(None).route(Some(&job), "过期首轮").is_err());
+        let speech = job.start_speech();
+        assert!(voice(Some(speech)).route(None, "原任务已结束").is_err());
+        assert!(voice(Some(speech))
+            .route(Some(&Job::new()), "串任务")
+            .is_err());
+        assert!(Source::Keyboard(Some(job.id))
+            .route(Some(&job), "改用键盘")
+            .is_ok());
+        assert!(voice(Some(speech)).route(Some(&job), "迟到的语音").is_err());
+        let speech = job.start_speech();
+        stopped.store(true, SeqCst);
+        assert!(voice(Some(speech)).route(Some(&job), "旧会话").is_err());
+        assert!(voice(None).route(None, "已停止").is_err());
+        assert_eq!(job.take_notes(), ["改用键盘"]);
+    }
+
+    #[tokio::test]
+    async fn confirmation_is_revoked_on_pause_and_an_old_approval_never_resumes_input() {
+        let job = Job::new();
+        let decision = Decision::begin_with(&job, &(1, "test".into()), None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(true).unwrap();
+        job.pause(Pause::Mouse);
+        job.resume_manual();
+        assert_eq!(decision.confirmation(&job, rx).await, None);
+        let decision = Decision::begin_with(&job, &(1, "test".into()), None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(tx);
+        assert_eq!(decision.confirmation(&job, rx).await, None);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(false).unwrap();
+        assert_eq!(decision.confirmation(&job, rx).await, Some(false));
     }
 
     #[test]

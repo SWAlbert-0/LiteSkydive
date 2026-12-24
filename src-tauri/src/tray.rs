@@ -65,6 +65,13 @@ pub fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         None::<&str>,
     )?;
 
+    let stop_item = MenuItem::with_id(
+        app,
+        "stop_now",
+        "立即停止任务和语音",
+        true,
+        None::<&str>,
+    )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let settings_item = MenuItem::with_id(app, "open_settings", "⚙ 设置...", true, None::<&str>)?;
     let admin_item = MenuItem::with_id(
@@ -94,6 +101,7 @@ pub fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             &status_item,
             &sep1,
             &cmd_bar_item,
+            &stop_item,
             &mode_submenu,
             &privacy_item,
             &sep2,
@@ -128,6 +136,7 @@ pub fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             "mode_guide" => {
                 app.state::<AppState>().set_mode(app, "guide");
             }
+            "stop_now" => crate::trigger_emergency_stop(app, "托盘停止"),
             "toggle_privacy" => {
                 app.state::<AppState>().toggle_privacy(app);
             }

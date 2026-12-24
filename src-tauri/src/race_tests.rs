@@ -206,6 +206,94 @@ impl FakeInputHarness {
     }
 }
 
+#[tokio::test]
+async fn takeover_invalidates_inflight_work_and_queued_native_input_20x() {
+    use super::Pause;
+    for _ in 0..20 {
+        let job = Arc::new(Job::new());
+        let win = (12, "editor".to_owned());
+        let decision = Decision::begin_with(&job, &win, None);
+        let input = decision.input_permit(&job);
+        let harness = FakeInputHarness::default();
+        harness.key_down(1, job.id, "shift");
+        let request = decision.while_current(&job, std::future::pending::<()>());
+        let interrupt = async {
+            tokio::task::yield_now().await;
+            job.pause(Pause::Voice);
+            job.pause(Pause::Mouse);
+        };
+        let (res, ()) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            tokio::join!(request, interrupt)
+        })
+        .await
+        .unwrap();
+        assert!(res.is_none());
+        assert!(!decision.current_with(&job, &win, None));
+        assert!(!input.current());
+        harness.release_key_up(2, job.id, "shift");
+        job.unpause(Pause::Voice);
+        assert_eq!(job.pause_reason(), Some("mouse"));
+        assert!(!Decision::begin_with(&job, &win, None).current_with(&job, &win, None));
+        job.resume_manual();
+        if input.current() {
+            harness.record_business_click(3, job.id);
+        }
+        assert_eq!(harness.post_cancel_business_inputs(job.id, 2), 0);
+        assert_eq!(harness.stuck_count(), 0);
+        assert!(Decision::begin_with(&job, &win, None)
+            .input_permit(&job)
+            .current());
+    }
+}
+
+#[tokio::test]
+async fn no_instruction_holds_for_manual_resume_or_fresh_speech() {
+    let job = Job::new();
+    let old = job.start_speech();
+    job.finish_speech();
+    assert_eq!(job.pause_reason(), Some("manual"));
+    assert!(!job.steer_voice(old, "过期".into()));
+    let waiting = job.wait_for_resume();
+    let retry = async {
+        tokio::task::yield_now().await;
+        let new = job.start_speech();
+        assert!(job.steer_voice(new, "重新读屏".into()));
+    };
+    let (waited, ()) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        tokio::join!(waiting, retry)
+    })
+    .await
+    .unwrap();
+    assert!(waited);
+    assert!(!job.paused());
+    assert_eq!(job.take_notes(), ["重新读屏"]);
+}
+
+#[test]
+fn voice_correction_belongs_to_the_original_task_and_cannot_release_typing() {
+    use super::Pause;
+    let job = Job::new();
+    job.pause(Pause::Typing);
+    let turn = job.start_speech();
+    let next = job.start_speech();
+    assert!(!job.steer_voice(turn, "旧意图".into()));
+    assert!(!Job::new().steer_voice(next, "串任务".into()));
+    assert!(job.steer_voice(next, "改查明天的高铁".into()));
+    assert!(!job.steer_voice(next, "重复回调".into()));
+    assert_eq!(job.pause_reason(), Some("typing"));
+    assert_eq!(job.take_notes(), ["改查明天的高铁"]);
+    job.unpause(Pause::Typing);
+    assert!(!job.paused());
+    let aborted = job.start_speech();
+    job.finish_speech();
+    assert_eq!(job.pause_reason(), Some("manual"));
+    job.resume_manual();
+    assert!(!job.steer_voice(aborted, "过期回调".into()));
+    let cancelled = job.start_speech();
+    job.stop();
+    assert!(!job.steer_voice(cancelled, "已停止".into()));
+}
+
 fn click_plan(x: f64, y: f64) -> AgentActionPlan {
     crate::agent::parse_actions_from_raw(&format!(
         r#"{{"action":"click","x":{x},"y":{y},"reason":"执行点击"}}"#

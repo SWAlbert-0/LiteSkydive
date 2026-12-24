@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   Square,
+  Play,
   AlertCircle,
   Check,
   X,
@@ -14,9 +15,11 @@ import {
   GripVertical,
 } from "lucide-react";
 import type { RuntimeState } from "../types";
+import { useWindowEscape } from "../useWindowEscape";
 
 export default function PillApp() {
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
+  useWindowEscape(runtime);
   const [input, setInput] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
   const [voiceLine, setVoiceLine] = useState("");
@@ -42,12 +45,16 @@ export default function PillApp() {
     };
   }, []);
 
-  // Pause AI actions while user is focused/typing inside the pill during an active task
+  const taskId = runtime?.taskId;
+  const typingPaused = Boolean(runtime?.active && (inputFocused || input.trim().length > 0));
   useEffect(() => {
-    const busyNow = Boolean(runtime?.active);
-    const shouldPause = busyNow && (inputFocused || input.trim().length > 0);
-    invoke("set_user_typing_pause", { paused: shouldPause }).catch(() => {});
-  }, [runtime?.active, inputFocused, input]);
+    if (taskId == null) return;
+    invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) => setErrMsg(String(e)));
+  }, [taskId, typingPaused]);
+
+  useEffect(() => {
+    if (!runtime?.voiceActive) setVoiceLine("");
+  }, [runtime?.voiceActive]);
 
   function handleStartDrag(e: React.MouseEvent) {
     if (e.button !== 0) return;
@@ -59,12 +66,12 @@ export default function PillApp() {
     const task = input.trim();
     if (!task) return;
     setErrMsg("");
-    setInput("");
-    setInputFocused(false);
-    inputRef.current?.blur();
     try {
-      await invoke("set_user_typing_pause", { paused: false });
-      await invoke("submit_task", { task });
+      // The backend queues the correction and releases the pause together.
+      await invoke("submit_task", { task, taskId: taskId ?? null });
+      setInput("");
+      setInputFocused(false);
+      inputRef.current?.blur();
     } catch (err) {
       setErrMsg(String(err));
     }
@@ -84,7 +91,12 @@ export default function PillApp() {
   const confirm = runtime.pendingConfirmation;
   const isGuide = runtime.mode === "guide";
   const busy = runtime.active;
-  const typingPaused = busy && (inputFocused || input.trim().length > 0);
+  const manual = runtime.pauseReason === "mouse" || runtime.pauseReason === "manual";
+  const paused = typingPaused || Boolean(runtime.pauseReason);
+  const pauseText = runtime.pauseReason === "mouse" ? "鼠标已接管，点击继续或输入新指令"
+    : runtime.pauseReason === "manual" ? "语音未识别，点击继续或输入新指令"
+    : runtime.pauseReason === "voice" ? "执行已暂停，正在听取语音指令…"
+    : "已暂停，按回车纠偏，按 Esc 取消输入";
   const isDefaultIdle =
     !runtime.statusMessage ||
     runtime.statusMessage.startsWith("就绪") ||
@@ -92,8 +104,8 @@ export default function PillApp() {
     runtime.statusMessage.startsWith("屏幕引导模式");
   const placeholder = errMsg
     ? errMsg
-    : typingPaused
-    ? "已暂停 — 打完字按回车注入纠偏，点外部或 Esc 恢复..."
+    : paused
+    ? pauseText
     : busy
     ? "执行中 — 点此打字将自动暂停，回车继续..."
     : voiceLine
@@ -102,6 +114,8 @@ export default function PillApp() {
     ? runtime.statusMessage
     : isGuide
     ? "引导模式：问我某个按钮在哪..."
+    : runtime.restrictedInput
+    ? "权限受限，建议切换引导模式。急停请点停止按钮"
     : "输入任务，回车执行...";
 
   return (
@@ -134,7 +148,7 @@ export default function PillApp() {
           borderRadius: 27,
           background: "rgba(255, 255, 255, 0.96)",
           border: `1px solid ${
-            typingPaused
+            paused
               ? "#f59e0b"
               : busy
               ? "#16a34a"
@@ -200,14 +214,14 @@ export default function PillApp() {
                 setInput("");
                 setInputFocused(false);
                 inputRef.current?.blur();
-                invoke("set_user_typing_pause", { paused: false }).catch(() => {});
               } else if (!runtime.voiceActive) {
                 invoke("hide_command_bar");
               }
             }
           }}
           placeholder={placeholder}
-          title={runtime.statusMessage || placeholder}
+          title={paused ? pauseText : runtime.statusMessage || placeholder}
+          aria-label={paused ? pauseText : "桌面任务或纠偏指令"}
           style={{
             flex: 1,
             minWidth: 0,
@@ -243,11 +257,24 @@ export default function PillApp() {
           {isGuide ? <Eye size={15} /> : <MousePointer2 size={15} />}
         </button>
 
-        {/* Primary Action: Send (or Steer when typing mid-task) / Stop */}
-        {busy && !input.trim() ? (
+        {manual && !input.trim() && (
           <button
             type="button"
-            onClick={() => invoke("emergency_stop", { reason: "用户停止" })}
+            title="继续原任务并重新观察桌面"
+            aria-label="继续原任务"
+            onClick={() => invoke("resume_task", { taskId }).catch((e) => setErrMsg(String(e)))}
+            style={{ display: "grid", placeItems: "center", width: 34, height: 34, borderRadius: "50%", border: "none", background: "#fef3c7", color: "#92400e", cursor: "pointer", flexShrink: 0 }}
+          >
+            <Play size={15} fill="currentColor" />
+          </button>
+        )}
+        {/* Primary Action: Send (or Steer when typing mid-task) / Stop */}
+        {(busy || runtime.voiceActive) && (
+          <button
+            type="button"
+            aria-label="立即停止任务和语音"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => invoke("emergency_stop", { reason: "用户停止" }).catch((e) => setErrMsg(String(e)))}
             style={{
               display: "grid",
               placeItems: "center",
@@ -260,11 +287,12 @@ export default function PillApp() {
               cursor: "pointer",
               flexShrink: 0,
             }}
-            title="立即停止（也可双击 Esc）"
+            title="立即停止任务和语音"
           >
             <Square size={12} fill="#fff" />
           </button>
-        ) : (
+        )}
+        {((!busy && !runtime.voiceActive) || input.trim().length > 0) && (
           <button
             type="submit"
             disabled={!input.trim()}

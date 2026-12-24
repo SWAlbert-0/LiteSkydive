@@ -1,10 +1,11 @@
 ﻿param(
     [string]$ExePath = (Join-Path (Split-Path -Parent $PSScriptRoot) "src-tauri\target\release\liteskydive.exe"),
-    [int]$DurationMinutes = 30,
-    [int]$IntervalSeconds = 15,
+    [ValidateRange(1, 1440)][int]$DurationMinutes = 30,
+    [ValidateRange(1, 3600)][int]$IntervalSeconds = 15,
     [string]$OutReport = (Join-Path (Split-Path -Parent $PSScriptRoot) "docs\iterations.local\eval\reports\round16-soak.json"),
     [switch]$LaunchIfNotRunning,
-    [switch]$StopOnExit
+    [switch]$StopOnExit,
+    [ValidateRange(0, 2147483647)][int]$ProcessId = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,10 +15,18 @@ if (-not (Test-Path $ExePath)) {
 }
 
 $logPath = Join-Path $env:APPDATA "LiteSkydive\agent.log"
-$initialLogLines = if (Test-Path $logPath) { (Get-Content $logPath).Count } else { 0 }
+$initialLogLines = if (Test-Path $logPath) { [System.IO.File]::ReadAllLines($logPath, [System.Text.Encoding]::UTF8).Length } else { 0 }
 
 $launchedByScript = $false
-$proc = Get-Process -Name "liteskydive" -ErrorAction SilentlyContinue | Select-Object -First 1
+$ExePath = (Resolve-Path -LiteralPath $ExePath).Path
+$exeHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash
+if ($ProcessId) {
+    $proc = Get-Process -Id $ProcessId -ErrorAction Stop
+    if ($proc.Path -ne $ExePath) { throw 'Selected PID does not match the requested executable.' }
+} else {
+    $proc = Get-Process -Name "liteskydive" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $ExePath } | Select-Object -First 1
+}
 if (-not $proc -and $LaunchIfNotRunning) {
     $proc = Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path -Parent $ExePath) -PassThru
     $launchedByScript = $true
@@ -27,30 +36,33 @@ if (-not $proc) {
     throw "liteskydive.exe is not running. Start it or pass -LaunchIfNotRunning."
 }
 
-$totalSeconds = [Math]::Max(1, $DurationMinutes * 60)
+if ($proc.HasExited -or $proc.Path -ne $ExePath) { throw 'Candidate process exited or its identity changed.' }
+$startedAt = $proc.StartTime.ToUniversalTime()
+$totalSeconds = $DurationMinutes * 60
 $startTime = Get-Date
-$deadline = $startTime.AddSeconds($totalSeconds)
+$elapsed = [System.Diagnostics.Stopwatch]::StartNew()
 $samples = New-Object System.Collections.Generic.List[object]
 $prevCpu = $proc.CPU
-$prevTime = $startTime
+$prevTime = 0.0
 $exitUnexpected = $false
 
-while ((Get-Date) -lt $deadline) {
+while ($true) {
     $cur = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
-    if (-not $cur) {
+    if (-not $cur -or $cur.Path -ne $ExePath -or $cur.StartTime.ToUniversalTime() -ne $startedAt) {
         $exitUnexpected = $true
         break
     }
     $now = Get-Date
-    $dt = ($now - $prevTime).TotalSeconds
+    $seconds = $elapsed.Elapsed.TotalSeconds
+    $dt = $seconds - $prevTime
     $dCpu = if ($null -ne $cur.CPU -and $null -ne $prevCpu) { $cur.CPU - $prevCpu } else { 0.0 }
     $cpuPct = if ($dt -gt 0.01) { [Math]::Round(($dCpu / ($dt * [Environment]::ProcessorCount)) * 100.0, 2) } else { 0.0 }
     $prevCpu = $cur.CPU
-    $prevTime = $now
+    $prevTime = $seconds
 
     $samples.Add([pscustomobject]@{
         timestampUtc = $now.ToUniversalTime().ToString("o")
-        elapsedSec = [Math]::Round(($now - $startTime).TotalSeconds, 1)
+        elapsedSec = [Math]::Round($seconds, 1)
         workingSetMB = [Math]::Round($cur.WorkingSet64 / 1MB, 2)
         privateMemoryMB = [Math]::Round($cur.PrivateMemorySize64 / 1MB, 2)
         handles = $cur.HandleCount
@@ -58,24 +70,26 @@ while ((Get-Date) -lt $deadline) {
         cpuPct = $cpuPct
     })
 
-    $remaining = ($deadline - (Get-Date)).TotalSeconds
+    $remaining = $totalSeconds - $seconds
     if ($remaining -le 0) { break }
-    Start-Sleep -Seconds ([Math]::Min($IntervalSeconds, [Math]::Ceiling($remaining)))
+    Start-Sleep -Milliseconds ([int][Math]::Ceiling(1000 * [Math]::Min([double]$IntervalSeconds, $remaining)))
 }
+$elapsed.Stop()
 
 $newLogLines = @()
 if (Test-Path $logPath) {
-    $allLines = Get-Content $logPath
+    $allLines = @([System.IO.File]::ReadAllLines($logPath, [System.Text.Encoding]::UTF8))
     if ($allLines.Count -gt $initialLogLines) {
         $newLogLines = $allLines[$initialLogLines..($allLines.Count - 1)]
     }
 }
 
 $reconnects = ($newLogLines | Select-String -Pattern "reconnect|轮转|DXGI_ERROR_ACCESS_LOST" -AllMatches).Count
-$inputAnomalies = ($newLogLines | Select-String -Pattern "SendInput|stale_input|UIPI BLOCKED|线程异常|panic" -AllMatches).Count
+$inputAnomalies = ($newLogLines | Select-String -Pattern "SendInput|stale_input|UIPI BLOCKED|move_unverified|click_unverified|cursor_position_mismatch|线程异常|panic" -AllMatches).Count
 
-if ($launchedByScript -and $StopOnExit) {
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+if ($launchedByScript -and $StopOnExit -and !$proc.HasExited) {
+    $proc.Kill()
+    [void]$proc.WaitForExit(5000)
 }
 
 $wsVals = $samples | ForEach-Object { $_.workingSetMB }
@@ -84,11 +98,13 @@ $cpuVals = $samples | ForEach-Object { $_.cpuPct }
 
 $summary = [ordered]@{
     exePath = $ExePath
-    exeSha256 = (Get-FileHash $ExePath -Algorithm SHA256).Hash
+    exeSha256 = $exeHash
+    processId = $proc.Id
+    processStartedUtc = $startedAt.ToString("o")
     startedUtc = $startTime.ToUniversalTime().ToString("o")
     endedUtc = (Get-Date).ToUniversalTime().ToString("o")
     durationRequestedMin = $DurationMinutes
-    durationActualSec = [Math]::Round(((Get-Date) - $startTime).TotalSeconds, 1)
+    durationActualSec = [Math]::Round($elapsed.Elapsed.TotalSeconds, 1)
     sampleCount = $samples.Count
     unexpectedExit = $exitUnexpected
     workingSetMB = [ordered]@{
@@ -116,3 +132,6 @@ if (-not (Test-Path $outDir)) {
 }
 $summary | ConvertTo-Json -Depth 6 | Set-Content -Path $OutReport -Encoding UTF8
 Write-Output ($summary | ConvertTo-Json -Depth 4)
+if ($exitUnexpected -or $elapsed.Elapsed.TotalSeconds -lt $totalSeconds) {
+    throw "Process exited or changed before the requested duration. See $OutReport"
+}

@@ -27,6 +27,7 @@ import type {
 } from "../types";
 
 import { Playbooks } from "./Playbooks";
+import { useWindowEscape } from "../useWindowEscape";
 
 type TabId = "memory" | "model" | "usage" | "capture" | "voice" | "overlay" | "safety";
 
@@ -278,6 +279,7 @@ export default function SettingsApp() {
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem("sd-theme") === "dark");
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
+  useWindowEscape(runtime);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
@@ -295,6 +297,21 @@ export default function SettingsApp() {
   const [sendMsg, setSendMsg] = useState("");
 
   const [hookLogs, setHookLogs] = useState<string[]>([]);
+  const [hookStatus, setHookStatus] = useState("");
+
+  async function readHookStatus() {
+    try {
+      const status = await invoke<{
+        keyboardRegistered: boolean; mouseRegistered: boolean;
+        escPresses: number; escPairs: number; escPolled: number; escHandled: number;
+        moveReceipts: number; clickReceipts: number;
+      }>("get_hook_status");
+      const registered = (v: boolean) => v ? "已注册" : "未注册";
+      setHookStatus(`键盘${registered(status.keyboardRegistered)}，鼠标${registered(status.mouseRegistered)}。钩子收到 Esc ${status.escPresses} 次，双击 ${status.escPairs} 次，备用检测 ${status.escPolled} 次，已处理 ${status.escHandled} 次。已核对移动 ${status.moveReceipts} 次，点击事件 ${status.clickReceipts} 次。`);
+    } catch (e) {
+      setHookStatus(`读取失败：${String(e)}`);
+    }
+  }
   const [newBlacklistItem, setNewBlacklistItem] = useState("");
 
   useEffect(() => {
@@ -527,7 +544,7 @@ export default function SettingsApp() {
                   runtime.privacyShield ? "privacy" : runtime.active ? "running" : ""
                 }`}
               />
-              {runtime.privacyShield ? "隐私遮蔽" : runtime.active ? "运行中" : "待机"}
+              {runtime.privacyShield ? "隐私遮蔽" : runtime.pauseReason ? "已暂停" : runtime.active ? "运行中" : "待机"}
             </span>
             <button
               className="btn btn-ghost"
@@ -1129,7 +1146,7 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">唤起指令输入框</div>
-                        <div className="row-sub">随时在任意应用上方呼出或收起底部指令条</div>
+                        <div className="row-sub">随时在任意应用上方呼出或收起指令条</div>
                       </div>
                       <span className="kbd">{config.wakeShortcut}</span>
                     </div>
@@ -1151,8 +1168,24 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
+                        <div className="row-title">移动鼠标接管</div>
+                        <div className="row-sub">自动执行时大幅移动鼠标即可暂停。在指令条上操作或拖动指令条不会触发接管。</div>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          aria-label="移动鼠标接管"
+                          checked={config.physicalMouseOverride}
+                          onChange={(e) => setField("physicalMouseOverride", e.target.checked)}
+                        />
+                        <span className="slider" />
+                      </label>
+                    </div>
+
+                    <div className="row">
+                      <div className="row-info">
                         <div className="row-title">双击 Esc 立即停止</div>
-                        <div className="row-sub">单按 Esc 正常透传给当前软件，连按两次立即中断任务（移动鼠标不会打断任务）</div>
+                        <div className="row-sub">单按 Esc 正常透传给当前软件，连按两次立即终止任务和语音会话</div>
                       </div>
                       <label className="switch">
                         <input
@@ -1162,6 +1195,20 @@ export default function SettingsApp() {
                         />
                         <span className="slider" />
                       </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="group">
+                  <div className="group-label">本次运行的输入诊断</div>
+                  <div className="group-box">
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">急停与鼠标事件</div>
+                        <div className="row-sub" role="status">{hookStatus || "在安全与隐私中打开测试弹窗，切换到其他窗口双击 Esc，再读取计数。仅统计任务、语音或确认期间的事件。"}</div>
+                        {runtime.restrictedInput && <div className="row-sub">权限受限，请优先使用指令条或托盘的停止按钮。</div>}
+                      </div>
+                      <button className="btn" onClick={readHookStatus}>读取计数</button>
                     </div>
                   </div>
                 </div>
@@ -1344,7 +1391,9 @@ export default function SettingsApp() {
                       <div className="row-info">
                         <div className="row-title">运行权限状态</div>
                         <div className="row-sub">
-                          {runtime.isElevated
+                          {runtime.restrictedInput
+                            ? "当前进程权限受限或无法核实。全局急停和鼠标接管可能不可用，请使用引导模式和指令条停止按钮。"
+                            : runtime.isElevated
                             ? "当前已以管理员身份运行，可操控提权窗口"
                             : "当前为普通权限，若需操控管理员软件可一键提权重启"}
                         </div>

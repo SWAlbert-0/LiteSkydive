@@ -176,9 +176,9 @@ Launch `src-tauri\target\release\liteskydive.exe`, right-click the system tray i
 ## Safety
 
 - **Type-to-Pause Live Steering**: Typing in the floating bar during a run immediately pauses execution and discards stale pending actions; hit Enter to continue with your updated instruction.
-- **Global Double-Esc Stop**: Low-level keyboard hook halts execution immediately. RAII input guards automatically release any held keys, drags, or modifiers on cancel or error.
+- **Emergency stop**. Stop the task and voice session from the command bar or tray. Input guards release held keys and mouse buttons on cancellation. Restricted desktops may block global Esc events. Before using automatic control, open a test confirmation, focus a different test window and press Esc twice to check that the confirmation closes.
 - **Target & Screen-Diff Checks**: Verifies active window, task revision, scroll state, and frame changes before clicking to avoid stale actions or popup misclicks.
-- **Confirmation Prompts & Privacy Blacklist**: Optional confirmation before sending messages, deleting files, payments, or terminal commands; pauses capture when privacy-blacklisted windows are active.
+- **Confirmation and privacy**. Optional prompts cover sending, deletion, payments, and terminal commands. Detection can miss actions. The tray privacy shield stops tasks and voice sessions. Capture does not yet enforce the window blacklist. Stop tasks and voice before displaying sensitive information.
 - **Single-Instance & Isolated WebView2 Profiles**: Built-in single-instance mutex and separate standard/admin WebView2 folders prevent `0x800700AA` profile lock errors during elevation restarts. All credentials, logs, and playbooks stay strictly in `%APPDATA%\LiteSkydive\`.
 
 ---
@@ -200,13 +200,6 @@ LiteSkydive is currently **`v0.1.0-alpha` (Developer Preview)**: core architectu
 
 ## Contributing & License
 
-Issues and Pull Requests are welcome. Before opening a PR, please verify the local build and offline suites pass:
-
-```powershell
-pnpm build
-cargo test --manifest-path src-tauri\Cargo.toml --lib
-node scripts/Replay-LiteSkydive.mjs
-node scripts/Replay-LiteSkydive.mjs --expanded
-```
+Issues and Pull Requests are welcome. Once dependencies are cached, use `pnpm check` for local changes and `pnpm check:all` before a PR. The Rust suite includes both built-in frame replays. `pnpm check:release` also checks the production Rust configuration. Screen capture, desktop input, cloud calls and soak testing remain separate, explicit steps.
 
 Licensed under the **[MIT License](LICENSE)**.

@@ -271,6 +271,11 @@ impl VideoStreamHub {
         Ok(res)
     }
 
+    fn invalidate(&self) {
+        *self.latest.lock().unwrap() = None;
+        *self.cached_jpeg.lock().unwrap() = None;
+    }
+
     fn store_frame(&self, mut frame: RawStreamFrame) {
         let next_seq = crate::lifecycle::next_id();
         frame.seq = next_seq;
@@ -530,9 +535,18 @@ impl DxgiDuplicator {
     }
 }
 
+// After DuplicateOutput some adapters deliver a zero-filled surface before
+// the first desktop present. Defer it once, never drop a later fade to black.
+fn defer_initial_black(first: &mut bool, signature: &[u8], pixels: &[u8]) -> bool {
+    std::mem::take(first)
+        && signature.iter().all(|&luma| luma == 0)
+        && pixels.iter().all(|&channel| channel == 0)
+}
+
 #[cfg(windows)]
 fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
     let mut dup: Option<DxgiDuplicator> = None;
+    let mut first = true;
     let mut last_frame_at = Instant::now() - Duration::from_secs(10);
 
     loop {
@@ -540,8 +554,7 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
             // Release DXGI session while idle so zero GPU/CPU resources are held
             if dup.is_some() {
                 dup = None;
-                *hub.latest.lock().unwrap() = None;
-                *hub.cached_jpeg.lock().unwrap() = None;
+                hub.invalidate();
                 hub.dxgi_healthy.store(false, Ordering::Relaxed);
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -551,6 +564,7 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
         if dup.is_none() {
             match DxgiDuplicator::new() {
                 Ok(d) => {
+                    first = true;
                     dup = Some(d);
                     hub.dxgi_healthy.store(true, Ordering::Relaxed);
                 }
@@ -565,6 +579,10 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
         if let Some(ref mut d) = dup {
             match d.acquire_frame(110, 1280) {
                 Ok(Some(frame)) => {
+                    if defer_initial_black(&mut first, &frame.fingerprint, &frame.rgb) {
+                        crate::agent::append_agent_log("[capture] deferred_initial_black");
+                        continue;
+                    }
                     last_frame_at = Instant::now();
                     hub.store_frame(frame);
                     // Cap background capture at ~12 FPS (~80ms cadence) to stay super lightweight
@@ -619,6 +637,7 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
                     // DXGI_ERROR_ACCESS_LOST (UAC / fullscreen mode switch / resolution change)
                     // Drop & recreate DXGI cleanly without crashing any consumer!
                     dup = None;
+                    hub.invalidate();
                     hub.dxgi_healthy.store(false, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -630,6 +649,17 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
 #[cfg(test)]
 mod tests {
     use super::global_video_hub;
+
+    #[test]
+    fn skip_only_one_empty_startup_surface() {
+        use super::defer_initial_black;
+        let mut first = true;
+        assert!(defer_initial_black(&mut first, &[0; 2560], &[0; 48]));
+        assert!(!defer_initial_black(&mut first, &[0; 2560], &[0; 48]));
+        first = true;
+        assert!(!defer_initial_black(&mut first, &[0; 2560], &[0, 1, 0]));
+        assert!(!defer_initial_black(&mut first, &[0; 2560], &[0; 48]));
+    }
 
     #[test]
     fn signatures_ignore_scaling_padding_and_channel_order() {

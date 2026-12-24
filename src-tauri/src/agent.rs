@@ -6,9 +6,9 @@ use crate::usage::{
 use crate::video_stream::global_video_hub;
 use crate::win_native::{
     capture_fingerprint_only, ensure_window_topmost, frame_diff_ratio, get_window_rect,
-    hide_window_fast, is_current_process_elevated, is_target_point_uipi_blocked, send_hotkey,
-    send_key_hold, send_mouse_click, send_mouse_move_rel, send_mouse_move_smooth,
-    send_mouse_scroll, send_unicode_text, show_window_no_activate, CaptureResult,
+    hide_window_fast, is_current_process_elevated, is_target_point_uipi_blocked, send_key_hold,
+    send_mouse_move_rel, send_mouse_move_smooth, send_mouse_scroll, send_unicode_text,
+    show_window_no_activate, CaptureResult,
 };
 use crate::{ActionConfirmation, AppState, HighlightBox, OverlayDirective};
 use serde::{Deserialize, Serialize};
@@ -466,34 +466,18 @@ pub(crate) fn reassert_windows_topmost(app: &AppHandle) {
     }
 }
 
-pub(crate) async fn wait_while_user_typing(
-    app: &AppHandle,
-    cfg: &AppConfig,
-    mode: &str,
-    state: &AppState,
-    job: &crate::lifecycle::Job,
-) -> bool {
-    if !state.user_typing_pause.load(Ordering::SeqCst) {
-        return false;
-    }
-    append_agent_log("  -> paused while user is typing in command bar...");
-    emit_overlay(
-        app,
-        cfg,
-        mode,
-        None,
-        false,
-        None,
-        "已暂停操作 — 等待你输入完纠偏指令按回车继续...".to_string(),
-    );
-    while state.user_typing_pause.load(Ordering::SeqCst) && !job.cancel.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if !job.cancel.load(Ordering::SeqCst) {
-        append_agent_log("  -> user finished typing, resuming task (will re-observe fresh frame)");
-    }
-    true
+// A user interrupt invalidates only this decision. Both transports must
+// re-observe instead of treating the stale action as a fatal input failure.
+macro_rules! checked_input {
+    ($result:expr, $retry:ident) => {
+        match $result {
+            Ok(()) => (),
+            Err(e) if e == "stale_input" => $retry!(),
+            Err(e) => return Err(e),
+        }
+    };
 }
+pub(crate) use checked_input;
 
 /// High-precision single-shot coordinate refinement via qwen3.8-27b (2.5px avg error)
 /// used automatically when the fast realtime stream misses or repeats a stalled click.
@@ -697,7 +681,7 @@ pub(crate) async fn wait_for_frame_change(
 pub async fn run_desktop_task(
     app: AppHandle,
     task: String,
-    job: &crate::lifecycle::Job,
+    job: &std::sync::Arc<crate::lifecycle::Job>,
 ) -> Result<String, String> {
     append_agent_log(&format!("=== INCOMING TASK: '{task}' ==="));
     let state = app.state::<AppState>();
@@ -763,7 +747,7 @@ pub async fn run_http_vlm_task(
     app: AppHandle,
     task: String,
     cfg: AppConfig,
-    job: &crate::lifecycle::Job,
+    job: &std::sync::Arc<crate::lifecycle::Job>,
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
 
@@ -830,7 +814,7 @@ pub async fn run_http_vlm_task(
             final_summary = "重复点击未能推进，已停止。请补充操作入口。".into();
             break;
         }
-        let _ = wait_while_user_typing(&app, &cfg, &mode, &state, job).await;
+        let _ = job.wait_for_resume().await;
         if job.cancel.load(Ordering::SeqCst) {
             final_summary = "任务已被用户中断".to_string();
             break;
@@ -1177,7 +1161,7 @@ pub async fn run_http_vlm_task(
                 break;
             }
             // If user sent a live steering correction mid-batch, stop stale batch actions and re-plan immediately
-            if job.pending() || state.user_typing_pause.load(Ordering::SeqCst) {
+            if job.pending() || job.paused() {
                 append_agent_log("  -> mid-batch steering detected, re-planning immediately");
                 break;
             }
@@ -1276,10 +1260,7 @@ pub async fn run_http_vlm_task(
                 }
             }
             let critical_selection_action = selection.is_critical_pending();
-            if job.cancel.load(Ordering::SeqCst)
-                || job.pending()
-                || state.user_typing_pause.load(Ordering::SeqCst)
-            {
+            if job.cancel.load(Ordering::SeqCst) || job.pending() || job.paused() {
                 selection.rollback_input();
                 break;
             }
@@ -1288,7 +1269,7 @@ pub async fn run_http_vlm_task(
                 if let Some((title, detail)) = needs_user_confirmation(&plan, &cfg) {
                     let rx = state.request_confirmation(
                         &app,
-                        Some(job),
+                        Some((job, &decision)),
                         ActionConfirmation {
                             id: format!("step-{display_step}-{batch_idx}"),
                             title,
@@ -1296,7 +1277,9 @@ pub async fn run_http_vlm_task(
                             risk_level: "high".to_string(),
                         },
                     );
-                    let approved = rx.await.unwrap_or(false);
+                    let Some(approved) = decision.confirmation(job, rx).await else {
+                        reobserve!()
+                    };
                     if !approved || job.cancel.load(Ordering::SeqCst) {
                         selection.rollback_input();
                         state.push_step_log(
@@ -1342,6 +1325,7 @@ pub async fn run_http_vlm_task(
 
             let _exec = (plan.action != "wait").then(|| turn.stage(Stage::Exec));
             let mut failed = false;
+            let permit = decision.input_permit(job);
             match plan.action.as_str() {
                 "open_app" | "open_launcher" => {
                     let app_name = plan
@@ -1420,8 +1404,15 @@ pub async fn run_http_vlm_task(
                         None,
                         format!("等待画面更新（{reason}）..."),
                     );
-                    let (changed, waited, peak_diff) =
-                        wait_for_frame_change(&cap.fingerprint, wait_ms, &job.cancel, true).await;
+                    let Some((changed, waited, peak_diff)) = decision
+                        .while_current(
+                            job,
+                            wait_for_frame_change(&cap.fingerprint, wait_ms, &job.cancel, true),
+                        )
+                        .await
+                    else {
+                        reobserve!()
+                    };
                     total_wait_ms += waited;
                     if changed {
                         // Screen is actively loading/animating — do NOT treat as stuck!
@@ -1488,9 +1479,7 @@ pub async fn run_http_vlm_task(
                     // UIPI check: warn cleanly if clicking an elevated admin window from non-elevated process
                     if mode == "agent" && is_target_point_uipi_blocked(cx, cy) {
                         selection.rollback_input();
-                        let msg =
-                            "目标窗口为管理员权限（UIPI 拦截），请右键托盘点击「以管理员身份重启」后再试"
-                                .to_string();
+                        let msg = crate::win_native::INPUT_RESTRICTED.to_string();
                         append_agent_log(&format!("  -> UIPI BLOCKED at ({cx}, {cy})"));
                         emit_overlay(&app, &cfg, &mode, Some((cx, cy)), false, None, msg.clone());
                         final_summary = msg;
@@ -1538,6 +1527,7 @@ pub async fn run_http_vlm_task(
                             right,
                             dbl,
                             plan.alt_click.unwrap_or(false),
+                            Some(&permit),
                             || {
                                 decision.validate_input(job, &cap, &plan)
                                     && launches.search_click_current(observed_window.0, cx, cy)
@@ -1583,7 +1573,7 @@ pub async fn run_http_vlm_task(
                     );
                     if mode == "agent" {
                         let dragged = with_pill_dodge(&app, &[(x1, y1), (x2, y2)], || {
-                            crate::win_native::guarded_drag(x1, y1, x2, y2, &job.cancel, || {
+                            crate::win_native::guarded_drag(x1, y1, x2, y2, &permit, || {
                                 decision.validate_input(job, &cap, &plan)
                             })
                         })
@@ -1646,7 +1636,7 @@ pub async fn run_http_vlm_task(
                         format!("相对移动：{reason}"),
                     );
                     if mode == "agent" {
-                        send_mouse_move_rel(dx, dy)?;
+                        checked_input!(send_mouse_move_rel(dx, dy, &permit), reobserve);
                         turn.input_succeeded();
                         tokio::time::sleep(Duration::from_millis(160)).await;
                     }
@@ -1665,8 +1655,13 @@ pub async fn run_http_vlm_task(
                         format!("滚动：{reason}"),
                     );
                     if mode == "agent" {
-                        with_pill_dodge(&app, &[(cx, cy)], || send_mouse_scroll(cx, cy, delta))
-                            .await?;
+                        checked_input!(
+                            with_pill_dodge(&app, &[(cx, cy)], || {
+                                send_mouse_scroll(cx, cy, delta, &permit, || decision.current(job))
+                            })
+                            .await,
+                            reobserve
+                        );
                         turn.input_succeeded();
                         scroll_epochs.on_scroll(observed_window.0);
                         selection.invalidate();
@@ -1674,7 +1669,7 @@ pub async fn run_http_vlm_task(
                     }
                 }
                 "type" => {
-                    let txt = plan.text.unwrap_or_default();
+                    let txt = plan.text.take().unwrap_or_default();
                     emit_overlay(
                         &app,
                         &cfg,
@@ -1686,24 +1681,38 @@ pub async fn run_http_vlm_task(
                     );
                     if mode == "agent" {
                         if let (Some(cx), Some(cy)) = (px, py) {
-                            with_pill_dodge(&app, &[(cx, cy)], || {
-                                send_mouse_click(cx, cy, false, false)
-                            })
-                            .await?;
+                            checked_input!(
+                                with_pill_dodge(&app, &[(cx, cy)], || {
+                                    crate::win_native::guarded_click(
+                                        cx,
+                                        cy,
+                                        false,
+                                        false,
+                                        false,
+                                        Some(&permit),
+                                        || decision.validate_input(job, &cap, &plan),
+                                    )
+                                })
+                                .await,
+                                reobserve
+                            );
                             turn.input_succeeded();
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         if !decision.current(job) {
                             reobserve!();
                         }
-                        send_unicode_text(&txt)?;
+                        checked_input!(send_unicode_text(&txt, Some(&permit)), reobserve);
                         turn.input_succeeded();
                         if plan.press_enter.unwrap_or(false) {
                             tokio::time::sleep(Duration::from_millis(70)).await;
                             if !decision.current(job) {
                                 reobserve!();
                             }
-                            send_hotkey(&["enter".to_string()])?;
+                            checked_input!(
+                                crate::win_native::send_hotkey_guarded(&["enter".into()], &permit),
+                                reobserve
+                            );
                         }
                         tokio::time::sleep(Duration::from_millis(320)).await;
                     }
@@ -1720,14 +1729,9 @@ pub async fn run_http_vlm_task(
                         format!("快捷键 {}：{reason}", keys.join("+")),
                     );
                     if mode == "agent" {
-                        match crate::win_native::send_hotkey_guarded(&keys, &job.cancel) {
+                        match crate::win_native::send_hotkey_guarded(&keys, &permit) {
                             Ok(()) => turn.input_succeeded(),
-                            Err(e) if e == "cancelled" => {
-                                selection.rollback_input();
-                                final_summary = "任务已被用户中断".to_string();
-                                should_terminate_task = true;
-                                break;
-                            }
+                            Err(e) if e == "stale_input" => reobserve!(),
                             Err(e) => return Err(e),
                         }
                         tokio::time::sleep(Duration::from_millis(380)).await;
@@ -1749,21 +1753,15 @@ pub async fn run_http_vlm_task(
                         format!("长按 {k} ({ms}ms)：{reason}"),
                     );
                     if mode == "agent" {
-                        let cancel_arc = job.cancel.clone();
                         let k_owned = k.clone();
                         let held = crate::lifecycle::input_worker(move || {
-                            send_key_hold(&k_owned, ms, &cancel_arc)
+                            send_key_hold(&k_owned, ms, &permit)
                         })
                         .await
                         .map_err(|e| format!("key_hold 线程异常: {e}"))?;
                         match held {
                             Ok(()) => turn.input_succeeded(),
-                            Err(e) if e == "cancelled" => {
-                                selection.rollback_input();
-                                final_summary = "任务已被用户中断".to_string();
-                                should_terminate_task = true;
-                                break;
-                            }
+                            Err(e) if e == "stale_input" => reobserve!(),
                             Err(e) => return Err(e),
                         }
                         tokio::time::sleep(Duration::from_millis(160)).await;
@@ -1781,12 +1779,14 @@ pub async fn run_http_vlm_task(
                             reason.clone(),
                         );
                         if mode == "agent" {
-                            let cancel_arc = job.cancel.clone();
-                            crate::lifecycle::input_worker(move || {
-                                send_mouse_move_smooth(cx, cy, Some(&cancel_arc))
-                            })
-                            .await
-                            .map_err(|e| format!("鼠标移动线程异常: {e}"))??;
+                            checked_input!(
+                                crate::lifecycle::input_worker(move || {
+                                    send_mouse_move_smooth(cx, cy, Some(&permit))
+                                })
+                                .await
+                                .map_err(|e| format!("鼠标移动线程异常: {e}"))?,
+                                reobserve
+                            );
                             turn.input_succeeded();
                         }
                         tokio::time::sleep(Duration::from_millis(120)).await;

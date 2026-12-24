@@ -64,9 +64,13 @@ export interface TaskStepLog {
 
 export interface RuntimeState {
   active: boolean;
+  taskId: number | null;
+  stopGeneration: number;
+  pauseReason: "typing" | "voice" | "mouse" | "manual" | null;
   voiceActive: boolean;
   commandBarOpen: boolean;
   isElevated: boolean;
+  restrictedInput: boolean;
   mode: "agent" | "guide" | string;
   privacyShield: boolean;
   currentTask: string | null;

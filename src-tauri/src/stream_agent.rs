@@ -1,7 +1,7 @@
 use crate::agent::{
-    append_agent_log, capture_screen_resilient_capped, emit_overlay, needs_user_confirmation,
-    reassert_windows_topmost, refine_click_with_27b, wait_for_frame_change, wait_while_user_typing,
-    with_pill_dodge, AgentActionPlan,
+    append_agent_log, capture_screen_resilient_capped, checked_input, emit_overlay,
+    needs_user_confirmation, reassert_windows_topmost, refine_click_with_27b,
+    wait_for_frame_change, with_pill_dodge, AgentActionPlan,
 };
 use crate::config::AppConfig;
 use crate::playbook::{
@@ -14,8 +14,8 @@ use crate::usage::{
 use crate::video_stream::global_video_hub;
 use crate::win_native::{
     foreground_summary, frame_diff_ratio, is_current_process_elevated,
-    is_target_point_uipi_blocked, send_hotkey, send_key_hold, send_mouse_click,
-    send_mouse_move_rel, send_mouse_move_smooth, send_mouse_scroll, send_unicode_text,
+    is_target_point_uipi_blocked, send_key_hold, send_mouse_move_rel, send_mouse_move_smooth,
+    send_mouse_scroll, send_unicode_text,
 };
 use crate::{ActionConfirmation, AppState, HighlightBox, TaskStepLog};
 use base64::Engine;
@@ -594,7 +594,7 @@ pub async fn run_realtime_stream_task(
     app: AppHandle,
     task: String,
     cfg: AppConfig,
-    job: &crate::lifecycle::Job,
+    job: &std::sync::Arc<crate::lifecycle::Job>,
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
     let mode = state.runtime.lock().unwrap().mode.clone();
@@ -677,7 +677,7 @@ pub async fn run_realtime_stream_task(
             final_summary = "多次尝试未能推进，已停止。请补充入口或当前界面信息。".into();
             break;
         }
-        let _ = wait_while_user_typing(&app, &cfg, &mode, &state, job).await;
+        let _ = job.wait_for_resume().await;
         if job.cancel.load(Ordering::SeqCst) {
             final_summary = "任务已被用户中断".to_string();
             break;
@@ -1313,7 +1313,7 @@ pub async fn run_realtime_stream_task(
                 break;
             }
             // Pause right before executing any action if user started typing while model was thinking!
-            let was_paused = wait_while_user_typing(&app, &cfg, &mode, &state, job).await;
+            let was_paused = job.wait_for_resume().await;
             if job.cancel.load(Ordering::SeqCst) {
                 final_summary = "任务已被用户中断".to_string();
                 should_terminate_task = true;
@@ -1544,7 +1544,7 @@ pub async fn run_realtime_stream_task(
                 if let Some((title, detail)) = needs_user_confirmation(&plan, &cfg) {
                     let rx = state.request_confirmation(
                         &app,
-                        Some(job),
+                        Some((job, &decision)),
                         ActionConfirmation {
                             id: format!("stream-{display_step}-{batch_idx}"),
                             title,
@@ -1552,7 +1552,9 @@ pub async fn run_realtime_stream_task(
                             risk_level: "high".to_string(),
                         },
                     );
-                    let approved = rx.await.unwrap_or(false);
+                    let Some(approved) = decision.confirmation(job, rx).await else {
+                        reobserve!()
+                    };
                     if !approved || job.cancel.load(Ordering::SeqCst) {
                         state.push_step_log(
                             job,
@@ -1662,7 +1664,7 @@ pub async fn run_realtime_stream_task(
                 should_terminate_task = true;
                 break;
             }
-            if state.user_typing_pause.load(Ordering::SeqCst) || job.pending() {
+            if job.paused() || job.pending() {
                 selection.rollback_input();
                 rejected = Some("用户正在纠偏，重新观察");
             }
@@ -1726,6 +1728,7 @@ pub async fn run_realtime_stream_task(
             let mut failed = false;
             let mut tool_out_status = "ok".to_string();
 
+            let permit = decision.input_permit(job);
             match plan.action.as_str() {
                 "open_app" | "open_launcher" => {
                     let app_name = plan
@@ -1820,13 +1823,20 @@ pub async fn run_realtime_stream_task(
                             }
                         ),
                     );
-                    let (changed, waited, peak_diff) = wait_for_frame_change(
-                        &cap.fingerprint,
-                        wait_ms,
-                        &job.cancel,
-                        allow_early_wake,
-                    )
-                    .await;
+                    let Some((changed, waited, peak_diff)) = decision
+                        .while_current(
+                            job,
+                            wait_for_frame_change(
+                                &cap.fingerprint,
+                                wait_ms,
+                                &job.cancel,
+                                allow_early_wake,
+                            ),
+                        )
+                        .await
+                    else {
+                        reobserve!()
+                    };
                     total_wait_ms += waited;
                     if changed {
                         consecutive_stuck_waits = 0;
@@ -1908,9 +1918,7 @@ pub async fn run_realtime_stream_task(
 
                     if mode == "agent" && is_target_point_uipi_blocked(cx, cy) {
                         selection.rollback_input();
-                        let msg =
-                            "目标窗口为管理员权限（UIPI 拦截），请右键托盘点击「以管理员身份重启」后再试"
-                                .to_string();
+                        let msg = crate::win_native::INPUT_RESTRICTED.to_string();
                         append_agent_log(&format!("  -> UIPI BLOCKED at ({cx}, {cy})"));
                         emit_overlay(&app, &cfg, &mode, Some((cx, cy)), false, None, msg.clone());
                         final_summary = msg;
@@ -1960,11 +1968,19 @@ pub async fn run_realtime_stream_task(
                             reobserve!();
                         }
                         let clicked = with_pill_dodge(&app, &[(cx, cy)], || {
-                            crate::win_native::guarded_click(cx, cy, right, dbl, alt_hold, || {
-                                decision.validate_input(job, &cap, &plan)
-                                    && launches.search_click_current(observed_window.0, cx, cy)
-                                    && decision.current(job)
-                            })
+                            crate::win_native::guarded_click(
+                                cx,
+                                cy,
+                                right,
+                                dbl,
+                                alt_hold,
+                                Some(&permit),
+                                || {
+                                    decision.validate_input(job, &cap, &plan)
+                                        && launches.search_click_current(observed_window.0, cx, cy)
+                                        && decision.current(job)
+                                },
+                            )
                         })
                         .await;
                         if let Err(e) = clicked {
@@ -2006,7 +2022,7 @@ pub async fn run_realtime_stream_task(
                     );
                     if mode == "agent" {
                         let dragged = with_pill_dodge(&app, &[(x1, y1), (x2, y2)], || {
-                            crate::win_native::guarded_drag(x1, y1, x2, y2, &job.cancel, || {
+                            crate::win_native::guarded_drag(x1, y1, x2, y2, &permit, || {
                                 decision.validate_input(job, &cap, &plan)
                             })
                         })
@@ -2071,9 +2087,14 @@ pub async fn run_realtime_stream_task(
                         format!("相对移动：{reason}"),
                     );
                     if mode == "agent" {
-                        crate::lifecycle::input_worker(move || send_mouse_move_rel(dx, dy))
+                        checked_input!(
+                            crate::lifecycle::input_worker(move || send_mouse_move_rel(
+                                dx, dy, &permit
+                            ))
                             .await
-                            .map_err(|e| format!("move_rel 线程异常: {e}"))??;
+                            .map_err(|e| format!("move_rel 线程异常: {e}"))?,
+                            reobserve
+                        );
                         turn.input_succeeded();
                         tokio::time::sleep(Duration::from_millis(140)).await;
                     }
@@ -2092,8 +2113,13 @@ pub async fn run_realtime_stream_task(
                         format!("滚动：{reason}"),
                     );
                     if mode == "agent" {
-                        with_pill_dodge(&app, &[(cx, cy)], || send_mouse_scroll(cx, cy, delta))
-                            .await?;
+                        checked_input!(
+                            with_pill_dodge(&app, &[(cx, cy)], || {
+                                send_mouse_scroll(cx, cy, delta, &permit, || decision.current(job))
+                            })
+                            .await,
+                            reobserve
+                        );
                         turn.input_succeeded();
                         scroll_epochs.on_scroll(observed_window.0);
                         selection.invalidate();
@@ -2101,7 +2127,7 @@ pub async fn run_realtime_stream_task(
                     }
                 }
                 "type" => {
-                    let txt = plan.text.unwrap_or_default();
+                    let txt = plan.text.take().unwrap_or_default();
                     emit_overlay(
                         &app,
                         &cfg,
@@ -2113,17 +2139,28 @@ pub async fn run_realtime_stream_task(
                     );
                     if mode == "agent" {
                         if let (Some(cx), Some(cy)) = (px, py) {
-                            with_pill_dodge(&app, &[(cx, cy)], || {
-                                send_mouse_click(cx, cy, false, false)
-                            })
-                            .await?;
+                            checked_input!(
+                                with_pill_dodge(&app, &[(cx, cy)], || {
+                                    crate::win_native::guarded_click(
+                                        cx,
+                                        cy,
+                                        false,
+                                        false,
+                                        false,
+                                        Some(&permit),
+                                        || decision.validate_input(job, &cap, &plan),
+                                    )
+                                })
+                                .await,
+                                reobserve
+                            );
                             turn.input_succeeded();
                             tokio::time::sleep(Duration::from_millis(90)).await;
                         }
                         if !decision.current(job) {
                             reobserve!();
                         }
-                        send_unicode_text(&txt)?;
+                        checked_input!(send_unicode_text(&txt, Some(&permit)), reobserve);
                         turn.input_succeeded();
                         if plan.press_enter.unwrap_or(false) {
                             tokio::time::sleep(Duration::from_millis(60)).await;
@@ -2131,7 +2168,13 @@ pub async fn run_realtime_stream_task(
                                 reobserve!();
                             }
                             if !job.cancel.load(Ordering::SeqCst) {
-                                send_hotkey(&["enter".to_string()])?;
+                                checked_input!(
+                                    crate::win_native::send_hotkey_guarded(
+                                        &["enter".into()],
+                                        &permit
+                                    ),
+                                    reobserve
+                                );
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(240)).await;
@@ -2149,14 +2192,9 @@ pub async fn run_realtime_stream_task(
                         format!("快捷键 {}：{reason}", keys.join("+")),
                     );
                     if mode == "agent" {
-                        match crate::win_native::send_hotkey_guarded(&keys, &job.cancel) {
+                        match crate::win_native::send_hotkey_guarded(&keys, &permit) {
                             Ok(()) => turn.input_succeeded(),
-                            Err(e) if e == "cancelled" => {
-                                selection.rollback_input();
-                                final_summary = "任务已被用户中断".to_string();
-                                should_terminate_task = true;
-                                break;
-                            }
+                            Err(e) if e == "stale_input" => reobserve!(),
                             Err(e) => return Err(e),
                         }
                         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2178,21 +2216,15 @@ pub async fn run_realtime_stream_task(
                         format!("长按 {k} ({ms}ms)：{reason}"),
                     );
                     if mode == "agent" {
-                        let cancel_arc = job.cancel.clone();
                         let k_owned = k.clone();
                         let held = crate::lifecycle::input_worker(move || {
-                            send_key_hold(&k_owned, ms, &cancel_arc)
+                            send_key_hold(&k_owned, ms, &permit)
                         })
                         .await
                         .map_err(|e| format!("key_hold 线程异常: {e}"))?;
                         match held {
                             Ok(()) => turn.input_succeeded(),
-                            Err(e) if e == "cancelled" => {
-                                selection.rollback_input();
-                                final_summary = "任务已被用户中断".to_string();
-                                should_terminate_task = true;
-                                break;
-                            }
+                            Err(e) if e == "stale_input" => reobserve!(),
                             Err(e) => return Err(e),
                         }
                         tokio::time::sleep(Duration::from_millis(140)).await;
@@ -2210,12 +2242,14 @@ pub async fn run_realtime_stream_task(
                             reason.clone(),
                         );
                         if mode == "agent" {
-                            let cancel_arc = job.cancel.clone();
-                            crate::lifecycle::input_worker(move || {
-                                send_mouse_move_smooth(cx, cy, Some(&cancel_arc))
-                            })
-                            .await
-                            .map_err(|e| format!("move 线程异常: {e}"))??;
+                            checked_input!(
+                                crate::lifecycle::input_worker(move || {
+                                    send_mouse_move_smooth(cx, cy, Some(&permit))
+                                })
+                                .await
+                                .map_err(|e| format!("鼠标移动线程异常: {e}"))?,
+                                reobserve
+                            );
                             turn.input_succeeded();
                         }
                     }

@@ -1,8 +1,9 @@
+use crate::lifecycle::InputPermit;
 use base64::Engine;
 use image::{imageops::FilterType, ImageFormat, RgbaImage};
 use serde::Serialize;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
@@ -95,27 +96,268 @@ pub fn frame_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
 pub struct HookSignal {
     pub kind: String, // "double_esc" | "wake_shortcut" | "physical_mouse_override"
     pub detail: String,
+    #[serde(skip)]
+    pub job_id: u64,
 }
 
-// Atomic state shared with Windows low-level hook callbacks
-static HOOK_AI_ACTIVE: AtomicBool = AtomicBool::new(false);
-static HOOK_DOUBLE_ESC_ENABLED: AtomicBool = AtomicBool::new(true);
-static HOOK_MOUSE_OVERRIDE_ENABLED: AtomicBool = AtomicBool::new(true);
-static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
+const STOP_BIT: u64 = 1 << 63;
+static KEYBOARD_READY: AtomicBool = AtomicBool::new(false);
+static MOUSE_READY: AtomicBool = AtomicBool::new(false);
+static ESC_PRESSES: AtomicU64 = AtomicU64::new(0);
+static ESC_PAIRS: AtomicU64 = AtomicU64::new(0);
+static ESC_HANDLED: AtomicU64 = AtomicU64::new(0);
+static ESC_WATCH: AtomicU64 = AtomicU64::new(0);
+static ESC_WATCH_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+static ESC_POLLED: AtomicU64 = AtomicU64::new(0);
+static MOVE_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+static CLICK_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+static INPUT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+// The native input lane is serial. A marker only acknowledges our own event
+// reaching the hook, never that the foreground application accepted an action.
+struct PointerReceipt {
+    expected: std::sync::atomic::AtomicUsize,
+    observed: std::sync::atomic::AtomicUsize,
+}
+
+impl PointerReceipt {
+    fn begin(&self) -> usize {
+        let id = INPUT_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize;
+        let tag = (id << 16) | 0x4c53;
+        self.expected.store(tag, Ordering::Release);
+        tag
+    }
+
+    fn observe(&self, tag: usize) {
+        if tag != 0 && self.expected.load(Ordering::Acquire) == tag {
+            self.observed.store(tag, Ordering::Release);
+        }
+    }
+
+    fn seen(&self, tag: usize) -> bool {
+        self.observed.load(Ordering::Acquire) == tag && self.expected.load(Ordering::Acquire) == tag
+    }
+}
+
+static MOVED: PointerReceipt = PointerReceipt::new();
+static PRESSED: PointerReceipt = PointerReceipt::new();
+
+impl PointerReceipt {
+    const fn new() -> Self {
+        Self {
+            expected: std::sync::atomic::AtomicUsize::new(0),
+            observed: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[derive(Default)]
+struct EscapePair {
+    first: Option<u32>,
+    down: bool,
+}
+
+impl EscapePair {
+    // Use the event's monotonic Windows tick. Holding a key generates repeated
+    // key-down messages, never an additional press until a key-up arrives.
+    fn event(&mut self, time: u32, down: bool, enabled: bool) -> bool {
+        if !enabled {
+            *self = Self::default();
+            return false;
+        }
+        if !down || self.down {
+            self.down = down;
+            return false;
+        }
+        self.down = true;
+        if self.first.is_some_and(|t| time.wrapping_sub(t) <= 420) {
+            self.first = None;
+            true
+        } else {
+            self.first = Some(time);
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct EscapeWatch {
+    generation: u64,
+    pair: EscapePair,
+}
+
+impl EscapeWatch {
+    fn sample(&mut self, generation: u64, down: bool, now: u32) -> bool {
+        if generation != self.generation {
+            self.generation = generation;
+            self.pair = EscapePair::default();
+        }
+        self.pair.event(now, down, generation != 0)
+    }
+}
+
+// Called from the hook and the Escape-only fallback. A delayed observation from
+// an earlier task must not stop its successor or produce a second stop event.
+fn request_escape_stop(generation: u64, polled: bool) {
+    if generation == 0
+        || generation & STOP_BIT != 0
+        || ESC_WATCH
+            .compare_exchange(generation, generation | STOP_BIT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    if polled {
+        ESC_POLLED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ESC_PAIRS.fetch_add(1, Ordering::Relaxed);
+    }
+    let signal = HookSignal {
+        job_id: generation,
+        kind: "double_esc".into(),
+        detail: if polled { "检测到双击 Esc（按键状态）" } else { "检测到双击 Esc（全局钩子）" }.into(),
+    };
+    if !HOOK_SENDER.get().is_some_and(|tx| tx.send(signal).is_ok()) {
+        KEYBOARD_READY.store(false, Ordering::Release);
+        // Keep the barrier until an explicit stop clears it.
+    }
+}
+
+pub(crate) fn stop_pending() -> bool {
+    ESC_WATCH.load(Ordering::SeqCst) & STOP_BIT != 0
+}
+
+pub(crate) fn stop_pending_for(generation: u64) -> bool {
+    ESC_WATCH.load(Ordering::SeqCst) == (generation | STOP_BIT)
+}
+
+pub(crate) fn consume_stop() {
+    ESC_WATCH.store(0, Ordering::SeqCst);
+}
+
+// Only registration state and aggregate event counts. Never retain key contents.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HookStatus {
+    keyboard_registered: bool,
+    mouse_registered: bool,
+    esc_presses: u64,
+    esc_pairs: u64,
+    esc_polled: u64,
+    esc_handled: u64,
+    move_receipts: u64,
+    click_receipts: u64,
+}
+
+pub(crate) fn hook_status() -> HookStatus {
+    HookStatus {
+        keyboard_registered: KEYBOARD_READY.load(Ordering::Acquire),
+        mouse_registered: MOUSE_READY.load(Ordering::Acquire),
+        esc_presses: ESC_PRESSES.load(Ordering::Relaxed),
+        esc_pairs: ESC_PAIRS.load(Ordering::Relaxed),
+        esc_polled: ESC_POLLED.load(Ordering::Relaxed),
+        esc_handled: ESC_HANDLED.load(Ordering::Relaxed),
+        move_receipts: MOVE_RECEIPTS.load(Ordering::Relaxed),
+        click_receipts: CLICK_RECEIPTS.load(Ordering::Relaxed),
+    }
+}
 static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_PHYS_X: AtomicI32 = AtomicI32::new(i32::MIN);
-static LAST_PHYS_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 static HOOK_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<HookSignal>> =
     std::sync::OnceLock::new();
+static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_JOB: AtomicU64 = AtomicU64::new(0);
+static MOUSE_PENDING: AtomicU64 = AtomicU64::new(0);
+static PILL_REACHED: AtomicU64 = AtomicU64::new(0);
 
-pub fn update_hook_flags(ai_active: bool, double_esc: bool, mouse_override: bool) {
-    HOOK_AI_ACTIVE.store(ai_active, Ordering::Relaxed);
-    HOOK_DOUBLE_ESC_ENABLED.store(double_esc, Ordering::Relaxed);
-    HOOK_MOUSE_OVERRIDE_ENABLED.store(mouse_override, Ordering::Relaxed);
-    if !ai_active {
-        LAST_PHYS_X.store(i32::MIN, Ordering::Relaxed);
-        LAST_PHYS_Y.store(i32::MIN, Ordering::Relaxed);
+pub fn update_hook_flags(mouse_job: Option<u64>, double_esc: bool, generation: u64) {
+    let watch = if double_esc { generation } else { 0 };
+    // Runtime updates hold the same mutex. Only a concurrent Esc can win
+    // this comparison, and its pending stop must survive the refresh.
+    let current = ESC_WATCH.load(Ordering::SeqCst);
+    if current != watch && current & STOP_BIT == 0
+        && ESC_WATCH.compare_exchange(current, watch, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        && watch != 0
+    {
+        if let Some(thread) = ESC_WATCH_THREAD.get() {
+            thread.unpark();
+        }
     }
+    MOUSE_JOB.store(mouse_job.unwrap_or(0), Ordering::SeqCst);
+}
+
+pub(crate) fn mouse_pending(id: u64) -> bool {
+    MOUSE_PENDING.load(Ordering::SeqCst) == id
+}
+
+pub(crate) fn reached_pill(id: u64) -> bool {
+    PILL_REACHED.load(Ordering::SeqCst) == id
+}
+
+fn pill_distance((x, y): (i32, i32), (l, t, r, b): (i32, i32, i32, i32)) -> Option<u32> {
+    if r <= l || b <= t { return None; }
+    Some(x.abs_diff(x.clamp(l, r - 1)).saturating_add(y.abs_diff(y.clamp(t, b - 1))))
+}
+
+pub(crate) fn distance_to_pill() -> Option<u32> {
+    let hwnd = PILL_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool() {
+        return None;
+    }
+    pill_distance(get_cursor_pos(), get_window_rect(hwnd)?)
+}
+
+pub(crate) fn finish_mouse_gesture(id: u64) {
+    let _ = MOUSE_PENDING.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+#[derive(Default)]
+struct MouseMotion {
+    job: u64,
+    last: (i32, i32),
+    travel: (i32, i32),
+    over_pill: bool,
+    last_time: u32,
+}
+
+impl MouseMotion {
+    fn moved(
+        &mut self,
+        job: u64,
+        point: (i32, i32),
+        injected: bool,
+        dragging: bool,
+        pill: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
+        let previous = std::mem::replace(&mut self.last, point);
+        if self.job != job {
+            self.job = job;
+            self.travel = (0, 0);
+            self.over_pill = false;
+            return false;
+        }
+        // An injected move shifts the reference position, never the human displacement.
+        if injected {
+            return false;
+        }
+        self.over_pill = (self.over_pill && dragging)
+            || pill
+                .is_some_and(|(l, t, r, b)| (l..r).contains(&point.0) && (t..b).contains(&point.1));
+        if self.over_pill {
+            self.travel = (0, 0);
+            return false;
+        }
+        self.travel.0 += point.0 - previous.0;
+        self.travel.1 += point.1 - previous.1;
+        if self.travel.0.abs() + self.travel.1.abs() < 36 {
+            return false;
+        }
+        self.travel = (0, 0);
+        true
+    }
+}
+
+thread_local! {
+    static MOTION: std::cell::RefCell<MouseMotion> = Default::default();
 }
 
 fn now_ms() -> u64 {
@@ -161,6 +403,7 @@ pub fn configure_overlay_hwnd(hwnd_raw: isize, exclude_from_capture: bool) -> Re
 
 #[cfg(windows)]
 pub fn configure_pill_hwnd(hwnd_raw: isize, exclude_from_capture: bool) -> Result<(), String> {
+    PILL_HWND.store(hwnd_raw, Ordering::Relaxed);
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -445,6 +688,52 @@ fn is_process_handle_elevated(proc_handle: HANDLE) -> Option<bool> {
     }
 }
 
+// TokenElevation alone cannot distinguish a restricted low-integrity process
+// from a standard desktop process. Both can report TokenIsElevated == 0.
+#[cfg(windows)]
+fn integrity_level(process: HANDLE) -> Option<u32> {
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL,
+    };
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        // TOKEN_MANDATORY_LABEL followed by a variable-sized, OS-provided SID.
+        // Storage is pointer-aligned and large enough for SECURITY_MAX_SID_SIZE.
+        let mut buffer = [0usize; 32];
+        let mut bytes = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut bytes,
+        );
+        let _ = CloseHandle(token);
+        result.ok()?;
+        let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+        let sid = label.Label.Sid;
+        if sid.0.is_null() || !IsValidSid(sid).as_bool() {
+            return None;
+        }
+        let count = *GetSidSubAuthorityCount(sid);
+        Some(*GetSidSubAuthority(sid, u32::from(count.checked_sub(1)?)))
+    }
+}
+
+pub(crate) fn current_integrity() -> Option<u32> {
+    static LEVEL: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }))
+}
+
+fn blocked_integrity(sender: Option<u32>, target: Option<u32>) -> bool {
+    match (sender, target) {
+        (Some(from), Some(to)) => from < to,
+        _ => true,
+    }
+}
+
 #[cfg(windows)]
 pub fn is_current_process_elevated() -> bool {
     unsafe { is_process_handle_elevated(GetCurrentProcess()).unwrap_or(false) }
@@ -452,23 +741,23 @@ pub fn is_current_process_elevated() -> bool {
 
 #[cfg(windows)]
 pub fn is_hwnd_uipi_blocked(hwnd_raw: isize) -> bool {
-    if is_current_process_elevated() || hwnd_raw == 0 {
-        return false;
-    }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() {
+        if pid == 0 {
+            return true;
+        }
+        if pid == std::process::id() {
             return false;
         }
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(hproc) => {
-                let elevated = is_process_handle_elevated(hproc).unwrap_or(false);
+                let level = integrity_level(hproc);
                 let _ = CloseHandle(hproc);
-                elevated
+                blocked_integrity(current_integrity(), level)
             }
-            // Access denied when querying a higher-integrity / protected process while we are non-elevated
+            // A protected or inaccessible process cannot be verified as an input target.
             Err(_) => true,
         }
     }
@@ -490,16 +779,19 @@ pub(crate) fn point_in_window(id:isize,x:i32,y:i32) -> bool {
 
 #[cfg(windows)]
 pub fn is_target_point_uipi_blocked(x: i32, y: i32) -> bool {
-    if is_current_process_elevated() {
-        return false;
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    is_hwnd_uipi_blocked(hwnd.0 as isize)
+}
+
+pub(crate) const INPUT_RESTRICTED: &str =
+    "目标窗口权限更高或无法核实，已停止输入。请在同一权限级别运行，或切换到引导模式。";
+
+fn require_foreground_access() -> Result<(), String> {
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    if is_hwnd_uipi_blocked(foreground.0 as isize) {
+        return Err(INPUT_RESTRICTED.into());
     }
-    unsafe {
-        let hwnd = WindowFromPoint(POINT { x, y });
-        if hwnd.0.is_null() {
-            return false;
-        }
-        is_hwnd_uipi_blocked(hwnd.0 as isize)
-    }
+    Ok(())
 }
 
 /// The planning context contains only the active window, never a desktop or app inventory.
@@ -625,7 +917,8 @@ pub fn get_cursor_pos() -> (i32, i32) {
 }
 
 #[cfg(windows)]
-pub fn send_mouse_move_rel(dx: i32, dy: i32) -> Result<(), String> {
+pub fn send_mouse_move_rel(dx: i32, dy: i32, permit: &InputPermit) -> Result<(), String> {
+    require_foreground_access()?;
     // Split large relative movements into smooth 12ms increments so 3D games / viewports track naturally
     let dist = ((dx as f64).hypot(dy as f64)).round() as i32;
     let steps = (dist / 24).clamp(1, 16);
@@ -654,6 +947,7 @@ pub fn send_mouse_move_rel(dx: i32, dy: i32) -> Result<(), String> {
                 },
             },
         };
+        permit.check()?;
         let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
             return Err("SendInput(mouse_move_rel) 失败".to_string());
@@ -719,10 +1013,9 @@ impl Drop for MouseLeftUpGuard {
 }
 
 #[cfg(windows)]
-pub fn send_key_hold(key: &str, duration_ms: u64, cancel_flag: &AtomicBool) -> Result<(), String> {
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
-    }
+pub fn send_key_hold(key: &str, duration_ms: u64, permit: &InputPermit) -> Result<(), String> {
+    permit.check()?;
+    require_foreground_access()?;
     let vk = map_key_name(key).ok_or_else(|| format!("不支持的按键名: {key}"))?;
     let ext = if is_extended_vk(vk) {
         KEYEVENTF_EXTENDEDKEY
@@ -741,6 +1034,7 @@ pub fn send_key_hold(key: &str, duration_ms: u64, cancel_flag: &AtomicBool) -> R
             },
         },
     };
+    permit.check()?;
     let sent = unsafe { SendInput(&[down], std::mem::size_of::<INPUT>() as i32) };
     if sent == 0 {
         return Err("SendInput(key_hold down) 失败".to_string());
@@ -754,10 +1048,7 @@ pub fn send_key_hold(key: &str, duration_ms: u64, cancel_flag: &AtomicBool) -> R
     let capped = duration_ms.clamp(60, 4000);
     let mut elapsed = 0u64;
     while elapsed < capped {
-        if cancel_flag.load(Ordering::SeqCst) {
-            // Drop guard guarantees KEYEVENTF_KEYUP release before returning cancellation
-            return Err("cancelled".to_string());
-        }
+        permit.check()?; // KeyUpGuard still releases the held key on interruption.
         let step = 15.min(capped - elapsed);
         std::thread::sleep(std::time::Duration::from_millis(step));
         elapsed += step;
@@ -780,6 +1071,45 @@ fn to_abs_virtual_coords(x: i32, y: i32) -> (i32, i32) {
 
 #[cfg(windows)]
 pub fn send_mouse_move(x: i32, y: i32) -> Result<(), String> {
+    if is_target_point_uipi_blocked(x, y) {
+        return Err(INPUT_RESTRICTED.into());
+    }
+    verify_move(x, y, None)
+}
+
+const MOVE_UNVERIFIED: &str = "未确认光标到达目标，已停止操作。请检查桌面权限和鼠标接管状态。";
+const CLICK_UNVERIFIED: &str = "点击已请求但未确认送达，已停止。请先核对界面，避免重复操作。";
+
+fn verify_move(x: i32, y: i32, permit: Option<&InputPermit>) -> Result<(), String> {
+    if !MOUSE_READY.load(Ordering::Acquire) {
+        return Err("鼠标钩子不可用，请使用引导模式。".into());
+    }
+    let tag = MOVED.begin();
+    if let Some(p) = permit { p.check()?; }
+    inject_move(x, y, tag)?;
+    // Allow the system to dispatch without re-injecting or overriding a takeover.
+    let start = Instant::now();
+    loop {
+        if let Some(p) = permit {
+            p.check()?;
+        }
+        if MOVED.seen(tag) && cursor_at((x, y), get_cursor_pos()) {
+            check_cursor(x, y)?;
+            MOVE_RECEIPTS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if start.elapsed() >= std::time::Duration::from_millis(50) {
+            crate::agent::append_agent_log(&format!(
+                "[input] discard=move_unverified hook_seen={} position_match={}",
+                MOVED.seen(tag), cursor_at((x, y), get_cursor_pos())
+            ));
+            return Err(MOVE_UNVERIFIED.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+}
+
+fn inject_move(x: i32, y: i32, tag: usize) -> Result<(), String> {
     let (ax, ay) = to_abs_virtual_coords(x, y);
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -790,7 +1120,7 @@ pub fn send_mouse_move(x: i32, y: i32) -> Result<(), String> {
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: tag,
             },
         },
     };
@@ -807,14 +1137,20 @@ pub fn send_mouse_move(x: i32, y: i32) -> Result<(), String> {
 pub fn send_mouse_move_smooth(
     target_x: i32,
     target_y: i32,
-    cancel_flag: Option<&AtomicBool>,
+    permit: Option<&InputPermit>,
 ) -> Result<(), String> {
+    if let Some(p) = permit {
+        p.check()?;
+    }
     let (sx, sy) = get_cursor_pos();
     let dx = (target_x - sx) as f64;
     let dy = (target_y - sy) as f64;
     let dist = dx.hypot(dy);
+    if is_target_point_uipi_blocked(target_x, target_y) {
+        return Err(INPUT_RESTRICTED.into());
+    }
     if dist < 10.0 {
-        return send_mouse_move(target_x, target_y);
+        return verify_move(target_x, target_y, permit);
     }
 
     // Adaptive natural duration: ~75ms for short moves, up to ~150ms for full-screen sweeps
@@ -831,10 +1167,8 @@ pub fn send_mouse_move_smooth(
     let ctrl_y = (sy as f64) + dy * 0.5 + ny * arc_mag;
 
     for i in 1..=steps {
-        if let Some(flag) = cancel_flag {
-            if flag.load(Ordering::SeqCst) {
-                return Ok(());
-            }
+        if let Some(p) = permit {
+            p.check()?;
         }
         let u = (i as f64) / (steps as f64);
         // Cubic ease-out for responsive, natural deceleration onto target
@@ -848,8 +1182,10 @@ pub fn send_mouse_move_smooth(
             + 2.0 * one_minus_t * t * ctrl_y
             + t * t * (target_y as f64))
             .round() as i32;
-        send_mouse_move(px, py)?;
-        if i < steps {
+        if i == steps {
+            verify_move(target_x, target_y, permit)?;
+        } else {
+            inject_move(px, py, 0)?;
             std::thread::sleep(step_sleep);
         }
     }
@@ -873,12 +1209,45 @@ pub fn send_mouse_click_ex(
     double_click: bool,
     alt_hold: bool,
 ) -> Result<(), String> {
-    guarded_click(x,y,right_button,double_click,alt_hold,||true)
+    guarded_click(x, y, right_button, double_click, alt_hold, None, || true)
+}
+
+// A physical movement can occur while validating a target or waiting for UIA.
+// Never press at the user's new cursor position.
+#[cfg(windows)]
+pub(crate) fn check_cursor(x: i32, y: i32) -> Result<(), String> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.map_err(|_| "stale_input")?;
+    if !cursor_at((x, y), (point.x, point.y)) {
+        crate::agent::append_agent_log("[input] discard=cursor_position_mismatch");
+        return Err("stale_input".into());
+    }
+    Ok(())
+}
+
+fn cursor_at(expected: (i32, i32), actual: (i32, i32)) -> bool {
+    expected.0.abs_diff(actual.0) <= 3 && expected.1.abs_diff(actual.1) <= 3
 }
 
 #[cfg(windows)]
-pub fn guarded_click(x:i32,y:i32,right_button:bool,double_click:bool,alt_hold:bool,current:impl Fn()->bool)->Result<(),String>{
-    if !current(){return Err("stale_input".into())}
+pub fn guarded_click(
+    x: i32,
+    y: i32,
+    right_button: bool,
+    double_click: bool,
+    alt_hold: bool,
+    permit: Option<&InputPermit>,
+    current: impl Fn() -> bool,
+) -> Result<(), String> {
+    if !current() {
+        return Err("stale_input".into());
+    }
+    if let Some(p) = permit {
+        p.check()?;
+    }
+    if is_target_point_uipi_blocked(x, y) {
+        return Err(INPUT_RESTRICTED.into());
+    }
     let _alt_guard = if alt_hold {
         let alt_down = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -904,7 +1273,7 @@ pub fn guarded_click(x:i32,y:i32,right_button:bool,double_click:bool,alt_hold:bo
     };
 
     let click_res = (|| -> Result<(), String> {
-        send_mouse_move_smooth(x, y, None)?;
+        send_mouse_move_smooth(x, y, permit)?;
         let (down_flag, up_flag) = if right_button {
             (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
         } else {
@@ -916,7 +1285,8 @@ pub fn guarded_click(x:i32,y:i32,right_button:bool,double_click:bool,alt_hold:bo
             if i > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(52));
             }
-            if !current(){return Err("stale_input".into())}
+            if !current() { return Err("stale_input".into()); }
+            let tag = PRESSED.begin();
             let down = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -926,7 +1296,7 @@ pub fn guarded_click(x:i32,y:i32,right_button:bool,double_click:bool,alt_hold:bo
                         mouseData: 0,
                         dwFlags: down_flag,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: tag,
                     },
                 },
             };
@@ -943,12 +1313,22 @@ pub fn guarded_click(x:i32,y:i32,right_button:bool,double_click:bool,alt_hold:bo
                     },
                 },
             };
+            check_cursor(x, y)?;
+            if let Some(p) = permit {
+                p.check()?;
+            }
             let s1 = unsafe { SendInput(&[down], std::mem::size_of::<INPUT>() as i32) };
             std::thread::sleep(std::time::Duration::from_millis(28));
             let s2 = unsafe { SendInput(&[up], std::mem::size_of::<INPUT>() as i32) };
-            if s1 == 0 || s2 == 0 {
-                return Err("SendInput(mouse_click) 失败".to_string());
+            if s1 != 1 || s2 != 1 || !PRESSED.seen(tag) {
+                crate::agent::append_agent_log(&format!(
+                    "[input] discard=click_unverified down={s1} up={s2} hook_seen={}",
+                    PRESSED.seen(tag)
+                ));
+                // Delivery is ambiguous. Never turn this into an automatic retry.
+                return Err(CLICK_UNVERIFIED.into());
             }
+            CLICK_RECEIPTS.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     })();
@@ -961,7 +1341,7 @@ pub fn guarded_click(x:i32,y:i32,right_button:bool,double_click:bool,alt_hold:bo
 }
 
 #[cfg(windows)]
-pub fn send_unicode_text(text: &str) -> Result<(), String> {
+pub fn send_unicode_text(text: &str, permit: Option<&InputPermit>) -> Result<(), String> {
     let mut inputs = Vec::new();
     for unit in text.encode_utf16() {
         inputs.push(INPUT {
@@ -990,6 +1370,10 @@ pub fn send_unicode_text(text: &str) -> Result<(), String> {
         });
     }
     if !inputs.is_empty() {
+        require_foreground_access()?;
+        if let Some(p) = permit {
+            p.check()?;
+        }
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
             return Err("SendInput(unicode_text) 失败".to_string());
@@ -1004,19 +1388,16 @@ pub fn guarded_drag(
     y1: i32,
     x2: i32,
     y2: i32,
-    cancel_flag: &AtomicBool,
+    permit: &InputPermit,
     current: impl Fn() -> bool,
 ) -> Result<(), String> {
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
-    }
     if !current() {
         return Err("stale_input".to_string());
     }
-    send_mouse_move_smooth(x1, y1, Some(cancel_flag))?;
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
+    if is_target_point_uipi_blocked(x1, y1) || is_target_point_uipi_blocked(x2, y2) {
+        return Err(INPUT_RESTRICTED.into());
     }
+    send_mouse_move_smooth(x1, y1, Some(permit))?;
     if !current() {
         return Err("stale_input".to_string());
     }
@@ -1029,6 +1410,8 @@ pub fn guarded_drag(
             },
         },
     };
+    check_cursor(x1, y1)?;
+    permit.check()?;
     let sent = unsafe { SendInput(&[down], std::mem::size_of::<INPUT>() as i32) };
     if sent == 0 {
         return Err("SendInput(drag down) 失败".to_string());
@@ -1036,27 +1419,29 @@ pub fn guarded_drag(
     // RAII guard guarantees MOUSEEVENTF_LEFTUP is always sent even on cancel or move error.
     let _up_guard = MouseLeftUpGuard { active: true };
     std::thread::sleep(std::time::Duration::from_millis(45));
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
-    }
-    send_mouse_move_smooth(x2, y2, Some(cancel_flag))?;
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
-    }
+    send_mouse_move_smooth(x2, y2, Some(permit))?;
+    permit.check()?;
     std::thread::sleep(std::time::Duration::from_millis(45));
-    Ok(())
+    permit.check()
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
-pub fn send_mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
-    let never = AtomicBool::new(false);
-    guarded_drag(x1, y1, x2, y2, &never, || true)
-}
-
-#[cfg(windows)]
-pub fn send_mouse_scroll(x: i32, y: i32, delta: i32) -> Result<(), String> {
-    send_mouse_move_smooth(x, y, None)?;
+pub fn send_mouse_scroll(
+    x: i32,
+    y: i32,
+    delta: i32,
+    permit: &InputPermit,
+    current: impl Fn() -> bool,
+) -> Result<(), String> {
+    if is_target_point_uipi_blocked(x, y) {
+        return Err(INPUT_RESTRICTED.into());
+    }
+    send_mouse_move_smooth(x, y, Some(permit))?;
+    if !current() {
+        return Err("stale_input".into());
+    }
+    check_cursor(x, y)?;
+    permit.check()?;
     let wheel = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -1129,16 +1514,9 @@ fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
 }
 
 #[cfg(windows)]
-pub fn send_hotkey(keys: &[String]) -> Result<(), String> {
-    let never = AtomicBool::new(false);
-    send_hotkey_guarded(keys, &never)
-}
-
-#[cfg(windows)]
-pub fn send_hotkey_guarded(keys: &[String], cancel_flag: &AtomicBool) -> Result<(), String> {
-    if cancel_flag.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
-    }
+pub fn send_hotkey_guarded(keys: &[String], permit: &InputPermit) -> Result<(), String> {
+    permit.check()?;
+    require_foreground_access()?;
     let mut vks = Vec::new();
     for k in keys {
         if let Some(vk) = map_key_name(k) {
@@ -1153,10 +1531,7 @@ pub fn send_hotkey_guarded(keys: &[String], cancel_flag: &AtomicBool) -> Result<
 
     let mut guards: Vec<KeyUpGuard> = Vec::with_capacity(vks.len());
     for (idx, &vk) in vks.iter().enumerate() {
-        if cancel_flag.load(Ordering::SeqCst) {
-            // Dropping `guards` releases all already-pressed keys in reverse order.
-            return Err("cancelled".to_string());
-        }
+        permit.check()?; // Dropping the guards releases any keys already pressed.
         let ext = if is_extended_vk(vk) {
             KEYEVENTF_EXTENDEDKEY
         } else {
@@ -1218,27 +1593,27 @@ unsafe extern "system" fn keyboard_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYUP, WM_SYSKEYUP};
+    let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if code >= 0 && (down || matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP)) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let vk = kb.vkCode as u16;
-
-        // Double-Esc detection (passes single Esc through normally)
-        if vk == VK_ESCAPE.0 && HOOK_DOUBLE_ESC_ENABLED.load(Ordering::Relaxed) {
-            let now = now_ms();
-            let prev = LAST_ESC_MS.swap(now, Ordering::Relaxed);
-            if now.saturating_sub(prev) <= 420 {
-                LAST_ESC_MS.store(0, Ordering::Relaxed);
-                if let Some(tx) = HOOK_SENDER.get() {
-                    let _ = tx.send(HookSignal {
-                        kind: "double_esc".to_string(),
-                        detail: "检测到双击 Esc，已触发最高优先级急停".to_string(),
-                    });
+        if vk == VK_ESCAPE.0 {
+            thread_local! { static ESC: std::cell::RefCell<EscapeWatch> = Default::default(); }
+            let generation = ESC_WATCH.load(Ordering::SeqCst);
+            let pair = ESC.with_borrow_mut(|esc| {
+                if generation != 0 && down && !esc.pair.down {
+                    ESC_PRESSES.fetch_add(1, Ordering::Relaxed);
                 }
+                esc.sample(generation, down, kb.time)
+            });
+            if pair {
+                request_escape_stop(generation, false);
             }
         }
 
         // Alt + Space global wake / toggle shortcut
-        if vk == VK_SPACE.0 {
+        if down && vk == VK_SPACE.0 {
             let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
@@ -1249,6 +1624,7 @@ unsafe extern "system" fn keyboard_hook_proc(
                     LAST_WAKE_MS.store(now, Ordering::Relaxed);
                     if let Some(tx) = HOOK_SENDER.get() {
                         let _ = tx.send(HookSignal {
+                            job_id: 0,
                             kind: "wake_shortcut".to_string(),
                             detail: "Alt + Space 切换实时控制状态".to_string(),
                         });
@@ -1262,36 +1638,68 @@ unsafe extern "system" fn keyboard_hook_proc(
 
 #[cfg(windows)]
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0
-        && wparam.0 as u32 == WM_MOUSEMOVE
-        && HOOK_AI_ACTIVE.load(Ordering::Relaxed)
-        && HOOK_MOUSE_OVERRIDE_ENABLED.load(Ordering::Relaxed)
-    {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::VK_LBUTTON, WindowsAndMessaging::IsWindowVisible,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_RBUTTONDOWN};
+    if code >= 0 {
         let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        // Ignore AI's own injected SendInput mouse moves
-        let is_injected = (ms.flags & LLMHF_INJECTED) != 0;
-        if !is_injected {
-            let prev_x = LAST_PHYS_X.load(Ordering::Relaxed);
-            let prev_y = LAST_PHYS_Y.load(Ordering::Relaxed);
-            if prev_x == i32::MIN {
-                LAST_PHYS_X.store(ms.pt.x, Ordering::Relaxed);
-                LAST_PHYS_Y.store(ms.pt.y, Ordering::Relaxed);
-            } else {
-                let dx = (ms.pt.x - prev_x).abs();
-                let dy = (ms.pt.y - prev_y).abs();
-                if dx + dy >= 36 {
-                    HOOK_AI_ACTIVE.store(false, Ordering::Relaxed);
-                    LAST_PHYS_X.store(i32::MIN, Ordering::Relaxed);
-                    LAST_PHYS_Y.store(i32::MIN, Ordering::Relaxed);
-                    if let Some(tx) = HOOK_SENDER.get() {
-                        let _ = tx.send(HookSignal {
-                            kind: "physical_mouse_override".to_string(),
-                            detail: "检测到物理鼠标大幅移动，已自动交还控制权".to_string(),
-                        });
-                    }
-                }
+        if ms.flags & LLMHF_INJECTED != 0 {
+            match wparam.0 as u32 {
+                WM_MOUSEMOVE => MOVED.observe(ms.dwExtraInfo),
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => PRESSED.observe(ms.dwExtraInfo),
+                _ => (),
             }
         }
+    }
+    let id = MOUSE_JOB.load(Ordering::SeqCst);
+    if code >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
+        if id == 0 {
+            // Manual control can move the pointer a long way before Resume.
+            MOTION.with_borrow_mut(|motion| motion.job = 0);
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let injected = (ms.flags & LLMHF_INJECTED) != 0;
+        let hwnd = PILL_HWND.load(Ordering::Relaxed);
+        let pill = if !injected && hwnd != 0 && IsWindowVisible(HWND(hwnd as *mut _)).as_bool() {
+            get_window_rect(hwnd)
+        } else {
+            None
+        };
+        MOTION.with_borrow_mut(|motion| {
+            if motion.job != id {
+                *motion = MouseMotion {
+                    job: id,
+                    last: get_cursor_pos(),
+                    ..Default::default()
+                };
+            }
+            if !injected {
+                if ms.time.wrapping_sub(motion.last_time) > 250 {
+                    motion.travel = (0, 0);
+                }
+                motion.last_time = ms.time;
+            }
+            let dragging = !injected && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0;
+            let moved = motion.moved(id, (ms.pt.x, ms.pt.y), injected, dragging, pill);
+            if mouse_pending(id) {
+                if !injected {
+                    PILL_REACHED.store(if motion.over_pill { id } else { 0 }, Ordering::SeqCst);
+                }
+            } else if moved {
+                // Fence SendInput here, before the dispatcher and UI have a chance to run.
+                PILL_REACHED.store(0, Ordering::SeqCst);
+                MOUSE_PENDING.store(id, Ordering::SeqCst);
+                if let Some(tx) = HOOK_SENDER.get() {
+                    let _ = tx.send(HookSignal {
+                        job_id: id,
+                        kind: "physical_mouse_override".into(),
+                        detail: "检测到物理鼠标移动，正在核实是否移向指令条".into(),
+                    });
+                }
+            }
+        });
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -1307,8 +1715,34 @@ pub fn start_global_hooks(app: AppHandle, on_signal: impl Fn(&AppHandle, HookSig
     let app_clone = app.clone();
     std::thread::spawn(move || {
         while let Ok(sig) = rx.recv() {
+            // Stopping and releasing inputs must not wait on a WebView event.
+            on_signal(&app_clone, sig.clone());
+            if sig.kind == "double_esc" {
+                ESC_HANDLED.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = app_clone.emit("hook-signal", &sig);
-            on_signal(&app_clone, sig);
+        }
+    });
+
+    // A registered low-level hook can be silent on some desktops. Only sample
+    // VK_ESCAPE, and only while a task, voice session or confirmation is live.
+    // The high bit reports the current state. No unreliable 'pressed since' bit.
+    std::thread::spawn(|| {
+        let _ = ESC_WATCH_THREAD.set(std::thread::current());
+        let clock = Instant::now();
+        let mut watch = EscapeWatch::default();
+        loop {
+            let generation = ESC_WATCH.load(Ordering::SeqCst);
+            if generation == 0 || generation & STOP_BIT != 0 {
+                watch = EscapeWatch::default();
+                std::thread::park();
+                continue;
+            }
+            let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+            if watch.sample(generation, down, clock.elapsed().as_millis() as u32) {
+                request_escape_stop(generation, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
         }
     });
 
@@ -1317,12 +1751,26 @@ pub fn start_global_hooks(app: AppHandle, on_signal: impl Fn(&AppHandle, HookSig
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
         let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0);
+        crate::agent::append_agent_log(&format!(
+            "[hooks] keyboard_registered={} mouse_registered={} keyboard_error={:?} mouse_error={:?}",
+            kb_hook.is_ok(), ms_hook.is_ok(),
+            kb_hook.as_ref().err().map(|e| e.code().0),
+            ms_hook.as_ref().err().map(|e| e.code().0),
+        ));
+        if kb_hook.is_err() && ms_hook.is_err() {
+            return;
+        }
 
+        KEYBOARD_READY.store(kb_hook.is_ok(), Ordering::Release);
+        MOUSE_READY.store(ms_hook.is_ok(), Ordering::Release);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        KEYBOARD_READY.store(false, Ordering::Release);
+        MOUSE_READY.store(false, Ordering::Release);
+        crate::agent::append_agent_log("[hooks] message_loop_ended");
 
         if let Ok(h) = kb_hook {
             let _ = UnhookWindowsHookEx(h);
@@ -1477,6 +1925,173 @@ mod tests {
         foreground_summary, verify_process_identity, webview2_user_data_folder_path,
         ProcessIdentity, SingleInstanceGuard,
     };
+
+    #[tokio::test]
+    async fn hook_blocks_old_input_before_dispatch_and_pill_landing_wakes_waiters() {
+        use crate::lifecycle::{Decision, Job};
+        use std::sync::atomic::Ordering::SeqCst;
+        let job = std::sync::Arc::new(Job::new());
+        let decision = Decision::begin_with(&job, &(7, "editor".into()), None);
+        let permit = decision.input_permit(&job);
+        assert!(permit.current());
+        super::MOUSE_PENDING.store(job.id, SeqCst);
+        assert!(!permit.current());
+        assert!(Job::new().valid(0));
+        let landing = async {
+            tokio::task::yield_now().await;
+            super::PILL_REACHED.store(job.id, SeqCst);
+            assert!(super::reached_pill(job.id));
+            super::finish_mouse_gesture(job.id);
+            job.mouse_settled();
+        };
+        let (waited, ()) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            tokio::join!(job.wait_for_resume(), landing)
+        }).await.unwrap();
+        assert!(waited);
+        assert!(job.pause_reason().is_none());
+        assert!(!super::mouse_pending(job.id));
+        super::PILL_REACHED.store(0, SeqCst);
+    }
+
+    #[test]
+    fn mouse_override_tracks_only_human_motion_and_exempts_the_live_pill() {
+        assert_eq!(super::pill_distance((-470, 32), (-720, 15, -220, 69)), Some(0));
+        assert_eq!(super::pill_distance((-220, 69), (-720, 15, -220, 69)), Some(2));
+        assert_eq!(super::pill_distance((-470, 32), (0, 0, 0, 0)), None);
+        let mut motion = super::MouseMotion::default();
+        let pill = Some((-720, 15, -220, 69));
+        let mut moved =
+            |id, x, y, injected, dragging| motion.moved(id, (x, y), injected, dragging, pill);
+        assert!(!moved(1, 450, 300, true, false));
+        assert!(!moved(1, 458, 305, false, false));
+        assert!(!moved(1, 100, 300, true, false));
+        assert!(!moved(1, 110, 300, false, false));
+        assert!(moved(1, 135, 300, false, false));
+        assert!(!moved(1, -480, 40, false, false));
+        assert!(!moved(1, 300, 200, false, true));
+        assert!(!moved(1, 305, 205, false, false));
+        assert!(!moved(2, 500, 500, false, false));
+        assert!(moved(2, 580, 500, false, false));
+        assert!(!moved(2, -260, 60, false, false));
+    }
+
+    #[test]
+    fn hook_receipts_are_unique_and_cannot_be_reused() {
+        let receipt = super::PointerReceipt::new();
+        let first = receipt.begin();
+        receipt.observe(0);
+        assert!(!receipt.seen(first));
+        receipt.observe(first);
+        assert!(receipt.seen(first));
+        let second = receipt.begin();
+        receipt.observe(first);
+        assert!(!receipt.seen(first));
+        assert!(!receipt.seen(second));
+        receipt.observe(second);
+        assert!(receipt.seen(second));
+        // Loss of a click receipt is terminal, not a reason to replay a click.
+        assert!(!super::CLICK_UNVERIFIED.contains("SendInput"));
+    }
+
+    #[test]
+    fn pending_stop_fences_input_before_dispatch_even_during_ui_refresh() {
+        // The production hook state is process-global. Exercise it in one
+        // filtered child rather than pausing unrelated concurrent unit tests.
+        const CHILD: &str = "LITESKYDIVE_TEST_ESC_BARRIER";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "win_native::tests::pending_stop_fences_input_before_dispatch_even_during_ui_refresh"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        use crate::lifecycle::{Decision, Job};
+        let (send, recv) = std::sync::mpsc::channel();
+        super::HOOK_SENDER.set(send).unwrap();
+        let first = std::sync::Arc::new(Job::new());
+        let decision = Decision::begin_with(&first, &(11, "test".into()), None);
+        let permit = decision.input_permit(&first);
+        super::update_hook_flags(None, true, first.id);
+        assert!(permit.current());
+        super::request_escape_stop(first.id, false);
+        assert!(!permit.current());
+        super::update_hook_flags(Some(first.id), true, first.id);
+        super::request_escape_stop(first.id, true);
+        assert!(super::stop_pending_for(first.id));
+        assert_eq!(recv.try_recv().unwrap().job_id, first.id);
+        assert!(recv.try_recv().is_err());
+        first.stop();
+        super::consume_stop();
+        let second = Job::new();
+        super::update_hook_flags(None, true, second.id);
+        super::request_escape_stop(first.id, true);
+        assert!(second.valid(0));
+        assert!(!permit.current());
+        super::update_hook_flags(None, false, second.id);
+        super::request_escape_stop(second.id, false);
+        assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn escape_requires_two_presses_with_release_and_resets_when_disabled() {
+        let mut esc = super::EscapePair::default();
+        assert!(!esc.event(100, true, true));
+        assert!(!esc.event(180, true, true)); // auto-repeat
+        assert!(!esc.event(210, false, true));
+        assert!(esc.event(520, true, true));
+        assert!(!esc.event(530, false, true));
+        assert!(!esc.event(540, true, true));
+        assert!(!esc.event(550, false, true));
+        assert!(!esc.event(961, true, true));
+        assert!(!esc.event(971, false, false));
+        assert!(!esc.event(980, true, true));
+    }
+
+    #[test]
+    fn escape_fallback_ignores_holds_idle_and_presses_from_a_previous_task() {
+        let mut watch = super::EscapeWatch::default();
+        for t in 1..6 { assert!(!watch.sample(0, t % 2 == 1, t)); }
+        assert!(!watch.sample(17, true, 20));
+        assert!(!watch.sample(17, false, 35));
+        assert!(!watch.sample(18, true, 89));
+        for t in 90..200 { assert!(!watch.sample(18, true, t)); }
+        assert!(!watch.sample(18, false, 210));
+        assert!(watch.sample(18, true, 300));
+        assert!(!watch.sample(18, true, 302));
+    }
+
+    #[test]
+    fn escape_pair_survives_windows_tick_wrap_without_pairing_a_stale_press() {
+        let mut esc = super::EscapePair::default();
+        assert!(!esc.event(u32::MAX - 48, true, true));
+        assert!(!esc.event(u32::MAX - 40, false, true));
+        assert!(esc.event(41, true, true));
+        assert!(!esc.event(60, false, true));
+        assert!(!esc.event(80, true, true));
+    }
+
+    #[test]
+    fn input_requires_known_equal_or_lower_integrity() {
+        use super::blocked_integrity;
+        assert!(blocked_integrity(Some(4096), Some(8192)));
+        assert!(blocked_integrity(Some(8192), Some(12288)));
+        assert!(!blocked_integrity(Some(8192), Some(8192)));
+        assert!(!blocked_integrity(Some(12288), Some(8192)));
+        assert!(blocked_integrity(None, Some(8192)));
+        assert!(blocked_integrity(Some(8192), None));
+        let level = super::current_integrity().expect("local process integrity");
+        assert!(!blocked_integrity(Some(level), Some(level)));
+    }
+
+    #[test]
+    fn a_successful_send_is_insufficient_when_the_pointer_did_not_move() {
+        assert!(!super::cursor_at((1280, 400), (1680, 878)));
+        assert!(super::cursor_at((1200, 800), (1202, 797)));
+        assert!(!super::cursor_at((-640, 400), (-644, 400)));
+    }
 
     #[test]
     fn planning_context_is_foreground_only() {

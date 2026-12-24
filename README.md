@@ -178,9 +178,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-desktop-shortcut.ps1
 ## 安全机制
 
 - **打字自动暂停**：任务进行中直接在悬浮条打字，会立刻暂停执行并丢弃旧动作，按回车后沿用最新指令继续。
-- **双击 `Esc` 急停**：底层键盘钩子支持随时中断任务；所有长按、拖拽和组合键均在退出时自动释放，避免卡键。
+- **紧急停止**。指令条和托盘可停止任务与语音，长按、拖拽和组合键使用释放守卫。受限桌面下全局双击 `Esc` 可能无法送达，首次自动操作前请按[快速上手指南](docs/QUICKSTART.md)验证急停。
 - **画面变化与目标校验**：点击前检查窗口焦点、任务修订号、滚动状态和画面帧差，阻止过期响应或突发弹窗导致的误点击。
-- **高危确认与隐私屏蔽**：发送消息、删除文件、支付、终端命令可开启二次确认；命中隐私黑名单窗口或开启隐私遮蔽时停止采帧。
+- **高危确认与隐私遮蔽**。可对发送消息、删除、支付和终端命令启用确认。识别可能有遗漏。托盘的隐私遮蔽会中断任务及语音。当前版本尚未在采集链路执行窗口黑名单，处理敏感内容前请先停止任务与语音。
 - **单实例与目录隔离**：内置单实例互斥锁，普通权限和管理员权限自动使用独立的 WebView2 数据目录，避免提权重启冲突；API Key、日志与记忆全部仅保存在 `%APPDATA%\LiteSkydive\`。
 
 ---
@@ -202,13 +202,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-desktop-shortcut.ps1
 
 ## 参与贡献 & License
 
-欢迎提交 Issue 或 Pull Request。提交前可先跑一遍本地构建与离线回归：
-
-```powershell
-pnpm build
-cargo test --manifest-path src-tauri\Cargo.toml --lib
-node scripts/Replay-LiteSkydive.mjs
-node scripts/Replay-LiteSkydive.mjs --expanded
-```
+欢迎提交 Issue 或 Pull Request。依赖准备好后，日常修改运行 `pnpm check`，提交前运行 `pnpm check:all`。两组内置帧差回放随 Rust 测试执行。真实采屏、键鼠、在线模型与长稳需单独验证，详见[分层测试说明](docs/ARCHITECTURE.md#5-离线评测与回归工具)。
 
 本项目采用 **[MIT License](LICENSE)** 开源。

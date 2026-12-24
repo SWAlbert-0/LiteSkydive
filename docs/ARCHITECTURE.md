@@ -33,10 +33,12 @@ LiteSkydive 拆分为 **画面采集、模型调度、校验与执行** 三部�
 
 ![LiteSkydive 任务执行流程](../assets/ls-flow-zh.jpg)
 
-每一轮执行按「输入 → 采帧/OCR → 模型规划 → 安全校验 → 键鼠执行 → 结果确认」推进，并随时响应两种人工接管：
+每一轮依次观察桌面、请求模型、校验动作、执行和核对结果。任务运行时可通过以下方式接管。
 
-- **执行中打字实时纠偏（Human Live Steering）**：在悬浮指令胶囊输入补充说明的瞬间，自动激活琥珀色暂停锁、递增任务修订号并丢弃暂停前尚未执行的旧动作；发送新指令后立即按最新意图续跑。
-- **双击 `Esc` 全局急停 & 物理鼠标接管**：通过底层钩子响应全局双击 `Esc`，立即终止任务并触发 RAII 键鼠释放；高危动作支持弹窗确认拦截，隐私遮蔽模式下拒绝采帧与执行。
+- **打字和语音纠偏**。指令条进入编辑状态或语音服务返回 `speech_started` 后，当前任务暂停并使旧决策失效。语音改向须匹配原任务和当前响应。识别失败时保留手动暂停，可在指令条继续或补充指令。
+- **鼠标接管**。用户可以在「语音与快捷键」中开启此项。物理鼠标大幅移动时先阻止新输入，移向指令条或拖动指令条时检查窗口实际范围。不同暂停原因分别记录。
+- **停止任务和语音**。指令条和托盘都提供独立停止按钮。开启双击 `Esc` 后，任务、语音和确认期间启用全局检测，窗口获得焦点时另有窗口内检测。不同来源的急停按当前任务或会话标识去重。受限桌面下全局按键可能无法送达，须单独验证。
+- **输入回执**。绝对移动需核对本次注入事件及实际光标落点。点击按下事件缺少回执时停止，避免重复操作。钩子回执仅表示 Windows 输入路径观察到事件，业务完成仍须通过目标窗口或画面证据核实。
 
 ---
 
@@ -93,13 +95,23 @@ LiteSkydive/
 
 ## 5. 离线评测与回归工具
 
-LiteSkydive 内置零原生输入（`native_calls = 0`）的离线评测与场景回放脚本，便于在修改决策、帧差或状态机逻辑后快速验证无回归：
+首次运行先执行 `pnpm install --frozen-lockfile` 和 `cargo fetch --locked --manifest-path src-tauri/Cargo.toml` 准备依赖。以后按改动范围选择一个入口即可。三个入口都不会启动桌面程序、真实采屏、注入键鼠、请求付费模型或等待长稳测试。
+
+| 场景 | 命令 | 覆盖范围 |
+|---|---|---|
+| 边改边测 | `pnpm check` | 根据本地相对 HEAD 的变更选测。纯前端做增量类型检查，纯 Rust 跑库测试，混合改动及未知范围并行跑两者。纯文档改动检查已跟踪差异的空白。 |
+| 本轮收尾 | `pnpm check:all` | 类型检查、前端生产打包、Rust 库测试和检查脚本自测。若存在本地样本，再跑默认离线评测与外部帧对，缺少时显示 `SKIP`。 |
+| 候选打包前 | `pnpm check:release` | 包含上一档，并用 `cargo check` 检查 `custom-protocol` 的 Release 配置。生成可执行文件仍用快速上手指南里的构建命令。 |
+
+`pnpm check --dry-run` 可预览命令。工作树累积了跨模块修改时，可用 `pnpm check --ui` 或 `pnpm check --rust` 聚焦当前改动。默认检查比较本地文件和 HEAD，包含未跟踪文件。分支已经提交的差异请使用 `check:all`。两组内置回放随 Rust 套件执行，只有需要逐例输出时才单独运行下列回放脚本。
+
+输入或急停逻辑修改后，应在交互桌面复测对应场景。模型协议或提示词变化时补做小样本在线对照。长期资源占用、断线恢复或发布前稳定性验收可单独后台运行长稳。保留同一候选摘要的测量结果，避免重复跑相同用例。
 
 ```powershell
-# 1. 运行全量 Rust 离线单元测试
-cargo test --manifest-path src-tauri\Cargo.toml --lib
+# 1. 显式运行本机采屏和 OCR 测试，请先准备无敏感内容的桌面
+cargo test --offline --locked --manifest-path src-tauri\Cargo.toml --lib video_stream::tests::dxgi_video_stream_captures_frame -- --exact
 
-# 2. 运行场景帧差回放（基础集 & 多应用双 DPI 扩展集）
+# 2. 查看场景帧差逐例结果（基础集与扩展集）
 node scripts/Replay-LiteSkydive.mjs
 node scripts/Replay-LiteSkydive.mjs --expanded
 
@@ -109,3 +121,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Measure-LiteSkydiv
 # 4. 对运行中的 Release 程序进行内存/CPU/句柄稳定性监测
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Soak-LiteSkydive.ps1 -DurationMinutes 30
 ```
+
+## 6. Windows 原生输入验收
+
+`Test-LiteSkydiveInput.py` 使用临时应用配置和独立的 Tk 接收窗口。它会移动系统光标，在模拟模式下还会发送两次 Esc。运行前退出已有实例，选择无敏感内容的空闲交互桌面。测试只允许点击自己的测试按钮，接收窗口失焦或被遮挡时会中止。无需模型凭据。需要 Windows、带 Tk 的 Python 3.11 或更新版本、Python Playwright 包和已构建的独立 EXE。
+
+```powershell
+python -I scripts/Test-LiteSkydiveInput.py --simulate --exe src-tauri/target/release/liteskydive.exe
+python -I scripts/Test-LiteSkydiveInput.py --manual --exe src-tauri/target/release/liteskydive.exe
+```
+
+`--manual` 要求测试者在接收窗口按两次真实 Esc。脚本用测试确认卡检查急停，记录全局钩子、备用检测和窗口内按键各自的结果。只有全局急停及光标落点均通过才请求测试点击。接收窗口必须按顺序收到按下、松开和按钮激活各一次。任一关键断言失败时退出码非零。可用 `--out` 指向尚不存在的本地 JSON 文件。手动鼠标抢占、语音纠偏和任务终态仍需另外验证。
+
+长稳脚本支持 `-ExePath` 和 `-ProcessId` 指定候选进程，使用单调时钟计时并复核路径和启动时间。只统计宿主进程，WebView2 子进程未计入。测试提前退出时会写入报告并返回失败。建议为每次测量指定独立的 `-OutReport`。

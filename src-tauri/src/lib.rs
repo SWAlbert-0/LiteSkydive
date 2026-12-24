@@ -26,7 +26,7 @@ use realtime::{start_voice_session, stop_voice_session, VoiceSessionHandle};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::{
@@ -44,9 +44,13 @@ use win_native::{
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeState {
     pub active: bool,
+    pub task_id: Option<u64>,
+    pub stop_generation: u64,
+    pub pause_reason: Option<String>,
     pub voice_active: bool,
     pub command_bar_open: bool,
     pub is_elevated: bool,
+    pub restricted_input: bool,
     pub mode: String, // "agent" | "guide"
     pub privacy_shield: bool,
     pub current_task: Option<String>,
@@ -107,7 +111,6 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub runtime: Mutex<RuntimeState>,
     pub runs: lifecycle::Runs,
-    pub user_typing_pause: Arc<AtomicBool>,
     pub pill_positioned: AtomicBool,
     pub confirm_tx: Mutex<Option<oneshot::Sender<bool>>>,
     pub voice_session: Mutex<Option<VoiceSessionHandle>>,
@@ -116,15 +119,19 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         let cfg = load_config();
-        update_hook_flags(false, cfg.double_esc_emergency_stop, false);
+        update_hook_flags(None, cfg.double_esc_emergency_stop, 0);
         let elevated = is_current_process_elevated();
         Self {
             config: Mutex::new(cfg),
             runtime: Mutex::new(RuntimeState {
                 active: false,
+                task_id: None,
+                stop_generation: 0,
+                pause_reason: None,
                 voice_active: false,
                 command_bar_open: true,
                 is_elevated: elevated,
+                restricted_input: win_native::current_integrity().is_none_or(|level| level < 0x2000),
                 mode: "agent".to_string(),
                 privacy_shield: false,
                 current_task: None,
@@ -133,21 +140,51 @@ impl AppState {
                 pending_confirmation: None,
             }),
             runs: Default::default(),
-            user_typing_pause: Arc::new(AtomicBool::new(false)),
             pill_positioned: AtomicBool::new(false),
             confirm_tx: Mutex::new(None),
             voice_session: Mutex::new(None),
         }
     }
 
-    pub fn push_steering(&self, app: &AppHandle, note: String) {
+    fn runtime_snapshot(&self) -> RuntimeState {
+        self.snapshot_locked(&self.runtime.lock().unwrap())
+    }
+
+    fn snapshot_locked(&self, runtime: &RuntimeState) -> RuntimeState {
+        let mut rt = runtime.clone();
+        let slot = self.runs.current.lock().unwrap();
+        rt.task_id = slot.as_ref().map(|job| job.id);
+        rt.pause_reason = slot
+            .as_ref()
+            .and_then(|job| job.pause_reason())
+            .map(str::to_owned);
+        rt
+    }
+
+    fn clear_confirmation(&self, rt: &mut RuntimeState) {
+        rt.pending_confirmation = None;
+        self.confirm_tx.lock().unwrap().take();
+    }
+
+    fn update_job(&self, app: &AppHandle, id: u64, update: impl FnOnce(&lifecycle::Job) -> bool) {
         {
-            let mut rt=self.runtime.lock().unwrap();
-            let slot=self.runs.current.lock().unwrap();
-            let Some(job)=slot.as_ref() else{return};
-            job.steer(note.clone());
-            self.user_typing_pause.store(false,Ordering::SeqCst);
-            rt.status_message=format!("已收到中途纠偏：{note}");
+            let mut rt = self.runtime.lock().unwrap();
+            let slot = self.runs.current.lock().unwrap();
+            let Some(job) = slot.as_ref().filter(|job| job.id == id) else {
+                return;
+            };
+            if !update(job) {
+                return;
+            }
+            self.clear_confirmation(&mut rt);
+            rt.status_message = match job.pause_reason() {
+                Some("mouse") => "鼠标已接管，点击继续或输入新指令",
+                Some("manual") => "未收到有效语音指令，点击继续或输入新指令",
+                Some("voice") => "已暂停，正在听取语音指令",
+                Some(_) => "已暂停，等待输入纠偏指令",
+                None => "正在重新观察桌面…",
+            }
+            .into();
         }
         self.sync_runtime_and_ui(app);
     }
@@ -173,46 +210,63 @@ impl AppState {
                 rt.last_steps.remove(0);
             }
         }
-        let rt = self.runtime.lock().unwrap().clone();
+        let rt = self.runtime_snapshot();
         let _ = app.emit("runtime-state", &rt);
     }
 
-    pub fn request_confirmation(
+    fn request_confirmation(
         &self,
         app: &AppHandle,
-        owner: Option<&lifecycle::Job>,
+        owner: Option<(&lifecycle::Job, &lifecycle::Decision)>,
         conf: ActionConfirmation,
     ) -> oneshot::Receiver<bool> {
         let (tx,rx)=oneshot::channel();
         {
-            let mut rt=self.runtime.lock().unwrap();
-            if owner.is_some_and(|job|job.cancel.load(Ordering::SeqCst)) || (owner.is_none() && rt.active){return rx;}
-            let mut conf=conf;
-            conf.id=format!("{}-{}",conf.id,lifecycle::next_id());
-            *self.confirm_tx.lock().unwrap()=Some(tx);
-            rt.command_bar_open=true;
-            rt.pending_confirmation=Some(conf);
-            rt.status_message="等待你确认高危操作...".into();
+            let mut rt = self.runtime.lock().unwrap();
+            if owner.is_some_and(|(job, decision)| !decision.valid_revision(job))
+                || (owner.is_none() && rt.active)
+            {
+                return rx;
+            }
+            if owner.is_none() {
+                rt.stop_generation = lifecycle::next_id();
+            }
+            let mut conf = conf;
+            conf.id = format!("{}-{}", conf.id, lifecycle::next_id());
+            *self.confirm_tx.lock().unwrap() = Some(tx);
+            rt.command_bar_open = true;
+            rt.pending_confirmation = Some(conf);
+            rt.status_message = "等待你确认高危操作...".into();
         }
         self.sync_runtime_and_ui(app);
         rx
     }
 
     pub fn sync_runtime_and_ui(&self, app: &AppHandle) {
-        let rt = self.runtime.lock().unwrap().clone();
-        let cfg = self.config.lock().unwrap().clone();
-
-        update_hook_flags(
-            rt.active && !rt.privacy_shield,
-            cfg.double_esc_emergency_stop,
-            false,
-        );
+        let (rt, cfg) = {
+            let runtime = self.runtime.lock().unwrap();
+            let rt = self.snapshot_locked(&runtime);
+            let cfg = self.config.lock().unwrap().clone();
+            let mouse_job = rt.task_id.filter(|_| {
+                cfg.physical_mouse_override
+                    && rt.mode == "agent"
+                    && !rt.privacy_shield
+                    && rt.pause_reason.as_deref() != Some("mouse")
+            });
+            let armed = rt.active || rt.voice_active || rt.pending_confirmation.is_some();
+            update_hook_flags(
+                mouse_job,
+                cfg.double_esc_emergency_stop,
+                if armed { rt.stop_generation } else { 0 },
+            );
+            (rt, cfg)
+        };
 
         let _ = app.emit("runtime-state", &rt);
         let _ = tray::build_tray(app);
 
         if let Some(overlay) = app.get_webview_window("overlay") {
-            if rt.active && !rt.privacy_shield {
+            if rt.active && !rt.privacy_shield && rt.pause_reason.is_none() {
                 let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
                 let _ = overlay.show();
             } else {
@@ -247,7 +301,7 @@ impl AppState {
             }
         }
 
-        if !rt.active || rt.privacy_shield {
+        if !rt.active || rt.privacy_shield || rt.pause_reason.is_some() {
             let directive = OverlayDirective {
                 active: false,
                 mode: rt.mode.clone(),
@@ -291,6 +345,7 @@ impl AppState {
             let mut rt = self.runtime.lock().unwrap();
             rt.privacy_shield = !rt.privacy_shield;
             if rt.privacy_shield {
+                realtime::stop_locked(self, &mut rt);
                 self.runs.stop();
                 self.confirm_tx.lock().unwrap().take();
                 rt.pending_confirmation=None;
@@ -349,20 +404,58 @@ pub fn toggle_command_bar(app: &AppHandle) {
     }
 }
 
+enum StopSource {
+    Explicit,
+    Hook(u64),
+    Window(u64),
+}
+
 pub fn trigger_emergency_stop(app: &AppHandle, reason: &str) {
+    stop_runtime(app, reason, StopSource::Explicit);
+}
+
+#[tauri::command]
+fn window_escape_stop(app: AppHandle, generation: u64) {
+    stop_runtime(&app, "窗口内双击 Esc", StopSource::Window(generation));
+}
+
+fn stop_runtime(app: &AppHandle, reason: &str, source: StopSource) {
     let state = app.state::<AppState>();
-    stop_voice_session(app);
     {
-        let mut rt=state.runtime.lock().unwrap();
+        let mut rt = state.runtime.lock().unwrap();
+        match source {
+            StopSource::Hook(id) if !win_native::stop_pending_for(id) => return,
+            StopSource::Hook(id) if id != rt.stop_generation => {
+                win_native::consume_stop();
+                // An old hook event raced the reservation of a new job. Re-arm
+                // its watcher and wake any waiters that saw the old barrier.
+                if let Some(job) = state.runs.current.lock().unwrap().as_ref() {
+                    job.changed();
+                }
+                drop(rt);
+                state.sync_runtime_and_ui(app);
+                return;
+            }
+            StopSource::Window(generation) if generation != rt.stop_generation
+                || !state.config.lock().unwrap().double_esc_emergency_stop
+                || !(rt.active || rt.voice_active || rt.pending_confirmation.is_some()) => return,
+            _ => (),
+        }
+        rt.stop_generation = lifecycle::next_id();
         state.runs.stop();
-        state.user_typing_pause.store(false,Ordering::SeqCst);
-        state.confirm_tx.lock().unwrap().take();
+        realtime::stop_locked(&state, &mut rt);
+        state.clear_confirmation(&mut rt);
         rt.active = false;
         rt.current_task = None;
-        rt.pending_confirmation = None;
         rt.status_message = format!("已紧急停止：{reason}");
+        win_native::consume_stop();
     }
     state.sync_runtime_and_ui(app);
+}
+
+#[tauri::command]
+fn get_hook_status() -> win_native::HookStatus {
+    win_native::hook_status()
 }
 
 fn setup_overlay_geometry(
@@ -533,7 +626,7 @@ fn import_bailian_csv(
 
 #[tauri::command]
 fn get_runtime_state(state: State<'_, AppState>) -> RuntimeState {
-    state.runtime.lock().unwrap().clone()
+    state.runtime_snapshot()
 }
 
 #[tauri::command]
@@ -570,15 +663,16 @@ fn set_mode(app: AppHandle, state: State<'_, AppState>, mode: String) {
 }
 
 #[tauri::command]
-fn submit_task(app: AppHandle, state: State<'_, AppState>, task: String) -> Result<(), String> {
+fn submit_task(app: AppHandle, task: String, task_id: Option<u64>) -> Result<(), String> {
     let trimmed = task.trim().to_string();
     if trimmed.is_empty() {
         return Err("请输入任务内容".to_string());
     }
-    if state.runtime.lock().unwrap().privacy_shield {return Err("请先关闭隐私遮蔽".into());}
-    let run=lifecycle::submit(app,trimmed);
-    tauri::async_runtime::spawn(async move{
-        if let Err(e)=run.await{crate::agent::append_agent_log(&format!("=== END TASK (err): {e} ==="));}
+    let run = lifecycle::submit(app, trimmed, lifecycle::Source::Keyboard(task_id))?;
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = run.await {
+            crate::agent::append_agent_log(&format!("=== END TASK (err): {e} ==="));
+        }
     });
     Ok(())
 }
@@ -589,29 +683,66 @@ fn steer_task(app: AppHandle, state: State<'_, AppState>, instruction: String) -
     if trimmed.is_empty() {
         return Ok(());
     }
-    state.push_steering(&app, trimmed);
-    Ok(())
+    let id = state
+        .runtime_snapshot()
+        .task_id
+        .ok_or("当前没有运行中的任务")?;
+    submit_task(app, trimmed, Some(id))
 }
 
 #[tauri::command]
-fn set_user_typing_pause(app: AppHandle, state: State<'_, AppState>, paused: bool) {
-    let was = state.user_typing_pause.swap(paused, Ordering::SeqCst);
-    if was != paused {
-        if let Some(job)=state.runs.current.lock().unwrap().as_ref(){job.changed();}
-        let is_active = state.runtime.lock().unwrap().active;
-        if is_active {
-            {
-                let mut rt = state.runtime.lock().unwrap();
-                rt.status_message = if paused {
-                    "已暂停操作 — 等待你打完字按回车继续...".to_string()
-                } else {
-                    "已恢复执行...".to_string()
-                };
-            }
-            let rt = state.runtime.lock().unwrap().clone();
-            let _ = app.emit("runtime-state", &rt);
+fn set_user_typing_pause(app: AppHandle, state: State<'_, AppState>, task_id: u64, paused: bool) {
+    state.update_job(&app, task_id, |job| {
+        if paused {
+            job.pause(lifecycle::Pause::Typing)
+        } else {
+            job.unpause(lifecycle::Pause::Typing)
         }
-    }
+    });
+}
+
+#[tauri::command]
+fn resume_task(app: AppHandle, state: State<'_, AppState>, task_id: u64) {
+    state.update_job(&app, task_id, |job| {
+        if !matches!(job.pause_reason(), Some("mouse" | "manual")) {
+            return false;
+        }
+        job.resume_manual();
+        true
+    });
+}
+
+fn handle_mouse_motion(app: AppHandle, id: u64) {
+    tauri::async_runtime::spawn(async move {
+        // The hook already blocks native input. Give a motion toward the pill a
+        // short landing window without delaying Esc on the dispatcher thread.
+        let mut distance = win_native::distance_to_pill();
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            if !win_native::mouse_pending(id) || win_native::reached_pill(id) {
+                break;
+            }
+            // Extend only while approaching the live pill. Input stays blocked
+            // throughout, even on long trajectories across a high-DPI desktop.
+            let next = win_native::distance_to_pill();
+            if !distance.zip(next).is_some_and(|(a, b)| a.saturating_sub(b) >= 12) {
+                break;
+            }
+            distance = next;
+        }
+        app.state::<AppState>().update_job(&app, id, |job| {
+            if !win_native::mouse_pending(id) {
+                return false;
+            }
+            let takeover = !win_native::reached_pill(id);
+            if takeover {
+                job.pause(lifecycle::Pause::Mouse);
+            }
+            win_native::finish_mouse_gesture(id);
+            job.mouse_settled();
+            takeover
+        });
+    });
 }
 
 #[tauri::command]
@@ -659,7 +790,7 @@ fn test_capture_screen(state: State<'_, AppState>) -> Result<CaptureResult, Stri
 }
 
 #[tauri::command]
-fn test_send_input(
+async fn test_send_input(
     action: String,
     x: Option<i32>,
     y: Option<i32>,
@@ -670,19 +801,21 @@ fn test_send_input(
             let (sw, sh) = get_primary_screen_size();
             let tx = x.unwrap_or(sw / 2);
             let ty = y.unwrap_or(sh / 2);
-            send_mouse_move(tx, ty)?;
-            Ok(format!("已通过 Win32 SendInput 移动鼠标到 ({tx}, {ty})"))
+            tokio::task::spawn_blocking(move || send_mouse_move(tx, ty))
+                .await
+                .map_err(|_| "鼠标自检线程异常")??;
+            Ok(format!("已确认光标到达 ({tx}, {ty})"))
         }
         "click" => {
             let (sw, sh) = get_primary_screen_size();
             let tx = x.unwrap_or(sw / 2);
             let ty = y.unwrap_or(sh / 2);
             send_mouse_click(tx, ty, false, false)?;
-            Ok(format!("已通过 Win32 SendInput 点击 ({tx}, {ty})"))
+            Ok(format!("已检测到 ({tx}, {ty}) 处的点击事件，请核对目标窗口的响应"))
         }
         "type" => {
             let content = text.unwrap_or_else(|| "LiteSkydive OK".to_string());
-            send_unicode_text(&content)?;
+            send_unicode_text(&content, None)?;
             Ok(format!("已通过 Win32 SendInput 注入文本: {content}"))
         }
         _ => Err(format!("未知测试动作: {action}")),
@@ -692,7 +825,7 @@ fn test_send_input(
 #[tauri::command]
 fn trigger_demo_confirmation(app: AppHandle, state: State<'_, AppState>) {
     let _rx = state.request_confirmation(
-        &app,None,
+        &app, None,
         ActionConfirmation {
             id: "demo-confirm-1".to_string(),
             title: "高危操作确认：发送邮件".to_string(),
@@ -873,8 +1006,9 @@ pub fn run() {
     }
     if let Some(wv2_dir) = win_native::configure_isolated_webview2_user_data_folder() {
         agent::append_agent_log(&format!(
-            "[startup] elevated={} webview2_udf={}",
+            "[startup] elevated={} integrity_rid={:?} webview2_udf={}",
             is_current_process_elevated(),
+            win_native::current_integrity(),
             wv2_dir.display()
         ));
     }
@@ -907,10 +1041,13 @@ pub fn run() {
             }
 
             #[cfg(windows)]
-            start_global_hooks(handle.clone(), |app_h, sig: HookSignal| match sig.kind.as_str() {
-                "double_esc" => trigger_emergency_stop(app_h, "检测到双击 Esc"),
-                "wake_shortcut" => toggle_command_bar(app_h),
-                _ => {}
+            start_global_hooks(handle.clone(), |app_h, sig: HookSignal| {
+                match sig.kind.as_str() {
+                    "double_esc" => stop_runtime(app_h, "检测到双击 Esc", StopSource::Hook(sig.job_id)),
+                    "wake_shortcut" => toggle_command_bar(app_h),
+                    "physical_mouse_override" => handle_mouse_motion(app_h.clone(), sig.job_id),
+                    _ => {}
+                }
             });
 
             Ok(())
@@ -921,6 +1058,8 @@ pub fn run() {
             save_config,
             import_bailian_csv,
             get_runtime_state,
+            get_hook_status,
+            window_escape_stop,
             set_active,
             start_pill_drag,
             hide_command_bar,
@@ -928,6 +1067,7 @@ pub fn run() {
             submit_task,
             steer_task,
             set_user_typing_pause,
+            resume_task,
             restart_as_admin,
             toggle_voice,
             emergency_stop,
