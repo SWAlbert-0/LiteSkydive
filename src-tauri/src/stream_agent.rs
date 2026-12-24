@@ -5,8 +5,8 @@ use crate::agent::{
 };
 use crate::config::AppConfig;
 use crate::playbook::{
-    consult_vision_supervisor, get_or_generate_tactical_briefing, record_user_tip,
-    spawn_distill_successful_trajectory,
+    consult_vision_supervisor, get_or_generate_tactical_briefing, learn_verified_anchor,
+    record_memory_outcome, record_user_tip, spawn_distill_successful_trajectory, MemoryOutcome,
 };
 use crate::usage::{
     extract_realtime_usage_detail, record_task_summary, Stage, TurnGuard, UsageDetail,
@@ -601,7 +601,7 @@ pub async fn run_realtime_stream_task(
     let mode = state.runtime.lock().unwrap().mode.clone();
 
     let mut launches = crate::app_launch::LaunchState::for_task(&task, mode == "agent");
-    let (playbook_key, tactical_briefing) = if launches.active() {
+    let (playbook_key, mut tactical_briefing) = if launches.active() {
         (None, crate::app_launch::GUIDANCE.to_owned())
     } else {
         job.until_change(
@@ -611,6 +611,11 @@ pub async fn run_realtime_stream_task(
         .await
         .unwrap_or_default()
     };
+    if let Some((_wf_title, wf_prompt)) =
+        crate::workflow_memory::build_workflow_prompt_for_task(&task)
+    {
+        tactical_briefing.push_str(&wf_prompt);
+    }
 
     let rt_ep = cfg.resolve_role("realtime");
     let t_conn = Instant::now();
@@ -2374,6 +2379,9 @@ pub async fn run_realtime_stream_task(
             history_summary.push("已核实的界面规律：悬停导航项读取名称，核对同一项选中框后启动。不要用宣传图判断当前选项。".into());
         }
         if let Some(pk) = playbook_key {
+            record_memory_outcome(&pk, MemoryOutcome::VerifiedSuccess);
+            let fg_exe = crate::win_native::foreground_process_exe();
+            learn_verified_anchor(&pk, None, fg_exe.as_deref());
             spawn_distill_successful_trajectory(
                 cfg.clone(),
                 pk,
@@ -2382,6 +2390,21 @@ pub async fn run_realtime_stream_task(
                 final_summary.clone(),
             );
         }
+    } else if let Some(pk) = playbook_key {
+        let outcome = if job.cancel.load(Ordering::SeqCst) {
+            MemoryOutcome::TransientIgnored
+        } else if final_summary.contains("停止重复")
+            || final_summary.contains("卡住")
+            || final_summary.contains("没有足够的新证据")
+            || final_summary.contains("连续等待加载超过")
+        {
+            MemoryOutcome::ClickGuardOrNoProgress
+        } else if !steering_notes.is_empty() && !ended_by_done {
+            MemoryOutcome::UserRejectedPath
+        } else {
+            MemoryOutcome::TransientIgnored
+        };
+        record_memory_outcome(&pk, outcome);
     }
     Ok(final_summary)
 }

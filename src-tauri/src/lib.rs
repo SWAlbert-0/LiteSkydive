@@ -19,6 +19,7 @@ mod usage;
 mod vision;
 mod video_stream;
 mod win_native;
+mod workflow_memory;
 
 use agent::TaskStepLog;
 use config::{load_config, parse_bailian_csv, save_config_to_disk, AppConfig};
@@ -1093,6 +1094,10 @@ pub fn run() {
             test_bailian_connection,
             playbook::list_playbooks,
             playbook::update_playbook,
+            playbook::reset_playbook_health,
+            workflow_memory::list_workflows,
+            workflow_memory::save_workflow,
+            workflow_memory::delete_workflow,
             get_usage_stats,
             reset_usage_stats,
         ])

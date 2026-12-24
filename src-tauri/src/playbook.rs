@@ -5,17 +5,339 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) const ROUTE_SOFT_DECAY_SECS: u64 = 90 * 86_400;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryHealth {
+    #[default]
+    Active,
+    Demoted,
+    Quarantined,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOutcome {
+    VerifiedSuccess,
+    ClickGuardOrNoProgress,
+    UserRejectedPath,
+    #[allow(dead_code)]
+    EntryInvalid,
+    TransientIgnored,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteStats {
+    #[serde(default)]
+    pub success_count: u32,
+    #[serde(default)]
+    pub fail_count: u32,
+    #[serde(default)]
+    pub consecutive_fails: u32,
+    #[serde(default)]
+    pub last_used_at: u64,
+    #[serde(default)]
+    pub status: MemoryHealth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryMeta {
+    #[serde(default)]
+    pub success_count: u32,
+    #[serde(default)]
+    pub fail_count: u32,
+    #[serde(default)]
+    pub consecutive_fails: u32,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
+    #[serde(default)]
+    pub status: MemoryHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_briefing: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybookEntry {
     pub app_key: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub exe_names: Vec<String>,
     pub briefing: String,
     #[serde(default)]
     pub verified_routes: Vec<String>,
     #[serde(default)]
     pub user_tips: Vec<String>,
+    #[serde(default)]
+    pub route_stats: HashMap<String, RouteStats>,
+    #[serde(default)]
+    pub briefing_meta: MemoryMeta,
+}
+
+/// Generic multi-purpose host processes that must NEVER be bound as a unique app anchor,
+/// preventing cross-app contamination across different web pages, folders, or scripts.
+pub(crate) fn is_generic_host_exe(exe: &str) -> bool {
+    let lower = exe.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "msedge.exe"
+            | "chrome.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "iexplore.exe"
+            | "explorer.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "wt.exe"
+            | "conhost.exe"
+            | "javaw.exe"
+            | "java.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "node.exe"
+            | "electron.exe"
+            | "applicationframehost.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "liteskydive.exe"
+    )
+}
+
+pub(crate) fn sanitize_exe_names(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let base = item
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if base.len() < 5
+            || !base.ends_with(".exe")
+            || base.contains([' ', '"', '\'', '*', '?', ';'])
+            || is_generic_host_exe(&base)
+        {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x == &base) {
+            out.push(base);
+        }
+    }
+    out
+}
+
+pub(crate) fn sanitize_aliases(app_key: &str, raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let s = item.trim();
+        let len = s.chars().count();
+        if !(2..=48).contains(&len)
+            || s.eq_ignore_ascii_case(app_key.trim())
+            || is_non_app_noun(s)
+            || out.iter().any(|x: &String| x.eq_ignore_ascii_case(s))
+        {
+            continue;
+        }
+        out.push(s.to_string());
+    }
+    out
+}
+
+/// Deterministic two-tier lookup:
+/// 1. Exact case-insensitive `app_key` match on `candidate_name`.
+/// 2. Exact case-insensitive `aliases` match OR non-host `exe_names` match.
+/// If Tier 2 matches >= 2 distinct playbooks, abstains (`None`) to prevent cross-app leaks.
+pub(crate) fn resolve_playbook_key(
+    books: &Books,
+    candidate_name: Option<&str>,
+    foreground_exe: Option<&str>,
+) -> Option<String> {
+    if let Some(name) = candidate_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((k, _)) = books.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            return Some(k.clone());
+        }
+    }
+
+    let valid_exe = foreground_exe
+        .map(|s| s.trim().to_lowercase())
+        .filter(|e| e.ends_with(".exe") && !is_generic_host_exe(e));
+    let mut hits: Vec<&String> = Vec::new();
+    for (k, entry) in books {
+        let alias_hit = candidate_name.map(str::trim).is_some_and(|name| {
+            !name.is_empty() && entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+        });
+        let exe_hit = valid_exe
+            .as_deref()
+            .is_some_and(|exe| entry.exe_names.iter().any(|e| e.eq_ignore_ascii_case(exe)));
+        if alias_hit || exe_hit {
+            hits.push(k);
+        }
+    }
+    if hits.len() == 1 {
+        Some(hits[0].clone())
+    } else {
+        if hits.len() > 1 {
+            append_agent_log(&format!(
+                "[memory] alias/exe conflict abstained (matches={})",
+                hits.len()
+            ));
+        }
+        None
+    }
+}
+
+fn effective_route_health(stats: Option<&RouteStats>, now_secs: u64) -> MemoryHealth {
+    let Some(st) = stats else {
+        return MemoryHealth::Active;
+    };
+    if st.status != MemoryHealth::Active {
+        return st.status;
+    }
+    if st.last_used_at > 0 && now_secs.saturating_sub(st.last_used_at) > ROUTE_SOFT_DECAY_SECS {
+        return MemoryHealth::Demoted;
+    }
+    MemoryHealth::Active
+}
+
+/// Applies strict outcome attribution to an entry's briefing and active routes.
+/// Transient failures (API timeouts, network errors, user cancel, privacy shield) NEVER penalize.
+pub(crate) fn apply_memory_outcome(entry: &mut PlaybookEntry, outcome: MemoryOutcome, now_secs: u64) {
+    if outcome == MemoryOutcome::TransientIgnored {
+        return;
+    }
+    let meta = &mut entry.briefing_meta;
+    meta.last_used_at = now_secs;
+    match outcome {
+        MemoryOutcome::VerifiedSuccess => {
+            meta.success_count = meta.success_count.saturating_add(1);
+            meta.consecutive_fails = 0;
+            if meta.status != MemoryHealth::Quarantined {
+                meta.status = MemoryHealth::Active;
+            }
+            for route in &entry.verified_routes {
+                if usable_route(route) && !launch_memory::local_route(route) {
+                    let rs = entry.route_stats.entry(route.clone()).or_default();
+                    if rs.status != MemoryHealth::Quarantined {
+                        rs.success_count = rs.success_count.saturating_add(1);
+                        rs.consecutive_fails = 0;
+                        rs.last_used_at = now_secs;
+                        rs.status = MemoryHealth::Active;
+                    }
+                }
+            }
+        }
+        MemoryOutcome::ClickGuardOrNoProgress | MemoryOutcome::UserRejectedPath => {
+            meta.fail_count = meta.fail_count.saturating_add(1);
+            meta.consecutive_fails = meta.consecutive_fails.saturating_add(1);
+            if meta.consecutive_fails >= 3 {
+                meta.status = MemoryHealth::Quarantined;
+            } else if meta.consecutive_fails >= 2 {
+                meta.status = MemoryHealth::Demoted;
+            }
+            for route in &entry.verified_routes {
+                if usable_route(route) && !launch_memory::local_route(route) {
+                    let rs = entry.route_stats.entry(route.clone()).or_default();
+                    if rs.status == MemoryHealth::Quarantined {
+                        continue;
+                    }
+                    rs.fail_count = rs.fail_count.saturating_add(1);
+                    rs.consecutive_fails = rs.consecutive_fails.saturating_add(1);
+                    rs.last_used_at = now_secs;
+                    if rs.consecutive_fails >= 3 {
+                        rs.status = MemoryHealth::Quarantined;
+                    } else if rs.consecutive_fails >= 2 {
+                        rs.status = MemoryHealth::Demoted;
+                    }
+                }
+            }
+        }
+        MemoryOutcome::EntryInvalid => {
+            meta.fail_count = meta.fail_count.saturating_add(1);
+            meta.consecutive_fails = meta.consecutive_fails.saturating_add(1).max(3);
+            meta.status = MemoryHealth::Quarantined;
+            for route in &entry.verified_routes {
+                let rs = entry.route_stats.entry(route.clone()).or_default();
+                rs.fail_count = rs.fail_count.saturating_add(1);
+                rs.consecutive_fails = rs.consecutive_fails.saturating_add(1).max(3);
+                rs.last_used_at = now_secs;
+                rs.status = MemoryHealth::Quarantined;
+            }
+        }
+        MemoryOutcome::TransientIgnored => {}
+    }
+}
+
+pub fn record_memory_outcome(app_key: &str, outcome: MemoryOutcome) {
+    if app_key.is_empty() || outcome == MemoryOutcome::TransientIgnored {
+        return;
+    }
+    let _guard = BOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut map) = read_books() else { return };
+    let Some(entry) = map.get_mut(app_key) else {
+        return;
+    };
+    apply_memory_outcome(entry, outcome, now_unix_secs());
+    let status = entry.briefing_meta.status;
+    let fails = entry.briefing_meta.consecutive_fails;
+    if let Err(e) = save_playbooks(&map) {
+        append_agent_log(&format!("[memory] outcome save failed: {e}"));
+    } else {
+        append_agent_log(&format!(
+            "[memory] outcome={outcome:?} app={app_key} health={status:?} consecutive_fails={fails}"
+        ));
+    }
+}
+
+pub fn learn_verified_anchor(app_key: &str, alias_opt: Option<&str>, exe_opt: Option<&str>) {
+    if app_key.is_empty() {
+        return;
+    }
+    let _guard = BOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut map) = read_books() else { return };
+    let Some(entry) = map.get_mut(app_key) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(alias) = alias_opt {
+        let mut next = entry.aliases.clone();
+        next.push(alias.to_string());
+        let cleaned = sanitize_aliases(app_key, &next);
+        if cleaned != entry.aliases {
+            entry.aliases = cleaned;
+            changed = true;
+        }
+    }
+    if let Some(exe) = exe_opt {
+        let mut next = entry.exe_names.clone();
+        next.push(exe.to_string());
+        let cleaned = sanitize_exe_names(&next);
+        if cleaned != entry.exe_names {
+            entry.exe_names = cleaned;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_playbooks(&map);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +405,25 @@ pub fn update_playbook(
     Ok(map)
 }
 
+#[tauri::command]
+pub fn reset_playbook_health(key: String) -> Result<Books, String> {
+    let _guard = BOOK_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut map = read_books()?;
+    let Some(entry) = map.get_mut(&key) else {
+        return Err("未找到对应的应用记忆".into());
+    };
+    entry.briefing_meta.consecutive_fails = 0;
+    entry.briefing_meta.status = MemoryHealth::Active;
+    entry.briefing_meta.last_used_at = now_unix_secs();
+    for rs in entry.route_stats.values_mut() {
+        rs.consecutive_fails = 0;
+        rs.status = MemoryHealth::Active;
+        rs.last_used_at = now_unix_secs();
+    }
+    save_playbooks(&map)?;
+    Ok(map)
+}
+
 fn change_entry(
     map: &mut Books,
     key: String,
@@ -94,6 +435,16 @@ fn change_entry(
     }
     if let Some(mut entry) = replacement {
         entry.app_key = key.clone();
+        entry.aliases = sanitize_aliases(&key, &entry.aliases);
+        entry.exe_names = sanitize_exe_names(&entry.exe_names);
+        if entry.briefing != original.briefing {
+            entry.briefing_meta.updated_at = now_unix_secs();
+            entry.briefing_meta.consecutive_fails = 0;
+            entry.briefing_meta.status = MemoryHealth::Active;
+        }
+        entry
+            .route_stats
+            .retain(|route, _| entry.verified_routes.iter().any(|r| r == route));
         map.insert(key, entry);
     } else {
         map.remove(&key);
@@ -729,9 +1080,7 @@ pub fn record_user_tip(app_key: &str, tip: &str) {
         .entry(app_key.to_string())
         .or_insert_with(|| PlaybookEntry {
             app_key: app_key.to_string(),
-            briefing: String::new(),
-            verified_routes: Vec::new(),
-            user_tips: Vec::new(),
+            ..Default::default()
         });
     if !entry.user_tips.iter().any(|x| x == &cleaned) {
         entry.user_tips.push(cleaned.clone());
@@ -747,28 +1096,55 @@ pub fn record_user_tip(app_key: &str, tip: &str) {
     }
 }
 
-fn format_playbook_block(key: &str, entry: &PlaybookEntry, cached: bool) -> String {
+pub(crate) fn format_playbook_block(key: &str, entry: &PlaybookEntry, cached: bool) -> String {
+    format_playbook_block_at(key, entry, cached, now_unix_secs())
+}
+
+fn format_playbook_block_at(
+    key: &str,
+    entry: &PlaybookEntry,
+    cached: bool,
+    now_secs: u64,
+) -> String {
+    let active_routes: Vec<_> = entry
+        .verified_routes
+        .iter()
+        .filter(|r| {
+            usable_route(r)
+                && !launch_memory::local_route(r)
+                && effective_route_health(entry.route_stats.get(r.as_str()), now_secs)
+                    == MemoryHealth::Active
+        })
+        .cloned()
+        .collect();
+    let show_briefing = !entry.briefing.trim().is_empty()
+        && entry.briefing_meta.status != MemoryHealth::Quarantined;
+    let general_tips: Vec<_> = entry
+        .user_tips
+        .iter()
+        .filter(|s| !is_route_correction(s))
+        .cloned()
+        .collect();
+    if active_routes.is_empty() && !show_briefing && general_tips.is_empty() {
+        return String::new();
+    }
     let tag = if cached { "已缓存" } else { "新生成" };
     let mut block =
         format!("\n【应用操作指南（{key}，{tag}）—— 以实时画面与本机OCR为准，勿盲信记忆】");
-    let routes: Vec<_> = entry
-        .verified_routes
-        .iter()
-        .filter(|r| usable_route(r) && !launch_memory::local_route(r))
-        .cloned()
-        .collect();
-    if !routes.is_empty() {
+    if !active_routes.is_empty() {
         block.push_str(&format!(
             "\n★【候选路径（仅当前提与画面相符时参考）】：\n- {}",
-            routes.join("\n- ")
+            active_routes.join("\n- ")
         ));
     }
-    if !entry.briefing.trim().is_empty() {
+    if show_briefing {
+        if entry.briefing_meta.status == MemoryHealth::Demoted {
+            block.push_str("\n（以下指南近期曾失败，仅作弱参考）");
+        }
         block.push_str(&format!("\n{}", entry.briefing.trim()));
     }
-    let general_tips:Vec<_>=entry.user_tips.iter().filter(|s| !is_route_correction(s)).cloned().collect();
     if !general_tips.is_empty() {
-        block.push_str(&format!("\n【历史用户纠偏经验】：{}",general_tips.join("；")));
+        block.push_str(&format!("\n【历史用户纠偏经验】：{}", general_tips.join("；")));
     }
     block
 }
@@ -782,12 +1158,23 @@ pub async fn get_or_generate_tactical_briefing(
     if !should_generate_briefing(task) {
         return (None, String::new());
     }
-    let app_key = extract_app_key(task, win_summary);
+    let raw_key = extract_app_key(task, win_summary);
     let map = list_playbooks().unwrap_or_default();
+    let fg_exe = crate::win_native::foreground_process_exe();
+    let app_key = resolve_playbook_key(&map, raw_key.as_deref(), fg_exe.as_deref()).or(raw_key);
 
     if let Some(ref key) = app_key {
         if let Some(existing) = map.get(key) {
-            if !existing.briefing.trim().is_empty() {
+            if existing.briefing_meta.status == MemoryHealth::Quarantined {
+                append_agent_log(&format!(
+                    "  -> playbook for [{key}] is quarantined (consecutive_fails={}); skipping stale briefing injection",
+                    existing.briefing_meta.consecutive_fails
+                ));
+                return (app_key.clone(), format_playbook_block(key, existing, true));
+            }
+            if !existing.briefing.trim().is_empty()
+                && existing.briefing_meta.status == MemoryHealth::Active
+            {
                 append_agent_log(&format!(
                     "  -> loaded cached tactical playbook for [{key}] (0ms, verified_routes={})",
                     existing.verified_routes.len()
@@ -896,11 +1283,15 @@ pub async fn get_or_generate_tactical_briefing(
         let mut map = latest;
         let entry = map.entry(key.clone()).or_insert_with(|| PlaybookEntry {
             app_key: key.clone(),
-            briefing: String::new(),
-            verified_routes: Vec::new(),
-            user_tips: Vec::new(),
+            ..Default::default()
         });
+        if !entry.briefing.trim().is_empty() && entry.briefing != briefing {
+            entry.briefing_meta.previous_briefing = Some(entry.briefing.clone());
+        }
         entry.briefing = briefing.clone();
+        entry.briefing_meta.updated_at = now_unix_secs();
+        entry.briefing_meta.consecutive_fails = 0;
+        entry.briefing_meta.status = MemoryHealth::Active;
         let formatted = format_playbook_block(key, entry, false);
         if is_complete {
             if let Err(e) = save_playbooks(&map) {
@@ -913,8 +1304,7 @@ pub async fn get_or_generate_tactical_briefing(
     let fallback_entry = PlaybookEntry {
         app_key: "当前任务".to_string(),
         briefing,
-        verified_routes: Vec::new(),
-        user_tips: Vec::new(),
+        ..Default::default()
     };
     (
         None,
@@ -1003,15 +1393,24 @@ pub fn spawn_distill_successful_trajectory(
         }
         let entry = map.entry(app_key.clone()).or_insert_with(|| PlaybookEntry {
             app_key: app_key.clone(),
-            briefing: String::new(),
-            verified_routes: Vec::new(),
-            user_tips: Vec::new(),
+            ..Default::default()
         });
         // Replace older route for similar task or keep up to 4 verified routes
         entry.verified_routes.retain(|r| r != &recipe);
         entry.verified_routes.push(recipe.clone());
+        entry.route_stats.insert(
+            recipe.clone(),
+            RouteStats {
+                success_count: 1,
+                fail_count: 0,
+                consecutive_fails: 0,
+                last_used_at: now_unix_secs(),
+                status: MemoryHealth::Active,
+            },
+        );
         if entry.verified_routes.len() > 4 {
-            entry.verified_routes.remove(0);
+            let dropped = entry.verified_routes.remove(0);
+            entry.route_stats.remove(&dropped);
         }
         if let Err(e) = save_playbooks(&map) {
             append_agent_log(&format!("playbook save failed: {e}"));
@@ -1342,6 +1741,7 @@ mod tests {
             briefing: String::new(),
             verified_routes: vec!["点击保存(120,40)".into()],
             user_tips: vec![],
+            ..Default::default()
         };
         let mut init_books = super::Books::new();
         init_books.insert("编辑器".into(), legacy_entry.clone());
@@ -1405,5 +1805,146 @@ mod tests {
         assert!(!store.needs_briefing_generation("编辑器"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round23a_memory_health_attribution_demotes_quarantines_and_ignores_transients() {
+        // 1. Legacy playbooks.json without new fields deserializes cleanly
+        let legacy_json = r#"{
+            "应用甲": {
+                "appKey": "应用甲",
+                "briefing": "快捷键 Ctrl+K 打开命令面板",
+                "verifiedRoutes": ["前提：主界面打开；操作：按 Ctrl+K 搜索命令"],
+                "userTips": []
+            }
+        }"#;
+        let mut books: super::Books = serde_json::from_str(legacy_json).unwrap();
+        let entry = books.get_mut("应用甲").unwrap();
+        assert_eq!(entry.briefing_meta.status, super::MemoryHealth::Active);
+        assert!(entry.aliases.is_empty() && entry.exe_names.is_empty());
+
+        let t0 = 1_700_000_000u64;
+        // Transient failures (API timeout / user cancel / network) must NEVER penalize
+        for _ in 0..5 {
+            super::apply_memory_outcome(entry, super::MemoryOutcome::TransientIgnored, t0);
+        }
+        assert_eq!(entry.briefing_meta.consecutive_fails, 0);
+        assert_eq!(entry.briefing_meta.status, super::MemoryHealth::Active);
+
+        // 1 failure -> stays Active
+        super::apply_memory_outcome(entry, super::MemoryOutcome::ClickGuardOrNoProgress, t0 + 10);
+        assert_eq!(entry.briefing_meta.status, super::MemoryHealth::Active);
+        assert!(super::format_playbook_block_at("应用甲", entry, true, t0 + 10).contains("Ctrl+K"));
+
+        // 2 consecutive failures -> Demoted (route dropped from ★ highlight; briefing demoted)
+        super::apply_memory_outcome(entry, super::MemoryOutcome::UserRejectedPath, t0 + 20);
+        assert_eq!(entry.briefing_meta.status, super::MemoryHealth::Demoted);
+        let demoted_prompt = super::format_playbook_block_at("应用甲", entry, true, t0 + 20);
+        assert!(!demoted_prompt.contains("★【候选路径"));
+        assert!(demoted_prompt.contains("弱参考"));
+
+        // 3 consecutive failures -> Quarantined (not physically deleted, stops injecting)
+        super::apply_memory_outcome(entry, super::MemoryOutcome::ClickGuardOrNoProgress, t0 + 30);
+        assert_eq!(entry.briefing_meta.status, super::MemoryHealth::Quarantined);
+        assert_eq!(entry.verified_routes.len(), 1);
+        assert!(super::format_playbook_block_at("应用甲", entry, true, t0 + 30).is_empty());
+
+        // 90-day soft decay demotes an untouched active route until re-verified
+        let mut fresh = super::PlaybookEntry {
+            app_key: "应用乙".into(),
+            briefing: String::new(),
+            verified_routes: vec!["前提：主页；操作：点新建".into()],
+            ..Default::default()
+        };
+        super::apply_memory_outcome(&mut fresh, super::MemoryOutcome::VerifiedSuccess, t0);
+        assert!(super::format_playbook_block_at("应用乙", &fresh, true, t0 + 100).contains("点新建"));
+        assert!(super::format_playbook_block_at(
+            "应用乙",
+            &fresh,
+            true,
+            t0 + super::ROUTE_SOFT_DECAY_SECS + 10
+        )
+        .is_empty());
+        super::apply_memory_outcome(
+            &mut fresh,
+            super::MemoryOutcome::VerifiedSuccess,
+            t0 + super::ROUTE_SOFT_DECAY_SECS + 20,
+        );
+        assert!(super::format_playbook_block_at(
+            "应用乙",
+            &fresh,
+            true,
+            t0 + super::ROUTE_SOFT_DECAY_SECS + 30
+        )
+        .contains("点新建"));
+    }
+
+    #[test]
+    fn round23b_dual_anchor_recall_handles_aliases_non_host_exes_and_conflicts() {
+        // Generic host processes must always be rejected
+        assert!(super::is_generic_host_exe("msedge.exe"));
+        assert!(super::is_generic_host_exe("Explorer.EXE"));
+        assert!(super::is_generic_host_exe("powershell.exe"));
+        assert!(!super::is_generic_host_exe("wechat.exe"));
+        let cleaned = super::sanitize_exe_names(&[
+            r"C:\Program Files\WeChat\WeChat.exe".into(),
+            "msedge.exe".into(),
+            "explorer.exe".into(),
+            "wechat.exe".into(),
+        ]);
+        assert_eq!(cleaned, vec!["wechat.exe".to_string()]);
+
+        let mut books = super::Books::new();
+        books.insert(
+            "微信".into(),
+            super::PlaybookEntry {
+                app_key: "微信".into(),
+                aliases: vec!["WeChat".into()],
+                exe_names: vec!["wechat.exe".into()],
+                briefing: "Ctrl+F 搜索联系人".into(),
+                ..Default::default()
+            },
+        );
+        books.insert(
+            "代码编辑器".into(),
+            super::PlaybookEntry {
+                app_key: "代码编辑器".into(),
+                aliases: vec!["VS Code".into(), "SharedAlias".into()],
+                exe_names: vec!["code.exe".into()],
+                briefing: "Ctrl+P 打开文件".into(),
+                ..Default::default()
+            },
+        );
+        books.insert(
+            "笔记工具".into(),
+            super::PlaybookEntry {
+                app_key: "笔记工具".into(),
+                aliases: vec!["SharedAlias".into()],
+                exe_names: vec!["notes.exe".into()],
+                briefing: "Ctrl+N 新建笔记".into(),
+                ..Default::default()
+            },
+        );
+
+        // Exact alias recall
+        assert_eq!(
+            super::resolve_playbook_key(&books, Some("wechat"), None).as_deref(),
+            Some("微信")
+        );
+        // Non-host exe recall when task has no explicit app name
+        assert_eq!(
+            super::resolve_playbook_key(&books, None, Some("Code.exe")).as_deref(),
+            Some("代码编辑器")
+        );
+        // Generic host exe never recalls anything
+        assert_eq!(
+            super::resolve_playbook_key(&books, None, Some("msedge.exe")),
+            None
+        );
+        // Ambiguous alias shared across two apps abstains (None)
+        assert_eq!(
+            super::resolve_playbook_key(&books, Some("SharedAlias"), None),
+            None
+        );
     }
 }

@@ -1125,6 +1125,57 @@ fn list_running_process_names() -> Vec<String> {
 }
 
 #[cfg(windows)]
+pub(crate) fn foreground_process_exe() -> Option<String> {
+    unsafe {
+        let hwnd = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return None;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == pid {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end])
+                        .trim()
+                        .to_lowercase();
+                    if !name.is_empty() {
+                        found = Some(name);
+                    }
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn foreground_process_exe() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
 pub(crate) fn find_running_target_process(query: &str) -> Option<String> {
     // Generic duplicate-start guard: match running `<normalized_stem>.exe` without
     // hardcoding any application or game executable names.
