@@ -94,10 +94,7 @@ impl Selection {
         let (x, y) = plan.x.zip(plan.y).ok_or("悬停缺少位置")?;
         let id = window.0;
         let _probe = turn.stage(Stage::Probe);
-        let point = (
-            (x * cap.screen_width as f64 / 1000.).round() as i32,
-            (y * cap.screen_height as f64 / 1000.).round() as i32,
-        );
+        let point = cap.monitor_rect().norm_to_physical(x, y);
         let untouched = |expected: (i32, i32)| {
             let actual = get_cursor_pos();
             actual.0.abs_diff(expected.0) <= 3 && actual.1.abs_diff(expected.1) <= 3

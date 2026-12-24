@@ -1,5 +1,8 @@
+use crate::config::AppConfig;
 use crate::ocr_engine::{extract_ocr_anchors_from_rgb, format_ocr_summary};
-use crate::win_native::{capture_primary_screen, CaptureResult};
+use crate::win_native::{
+    capture_screen_for_monitor, resolve_target_monitor, CaptureResult, MonitorRect,
+};
 use base64::Engine;
 use image::{codecs::jpeg::JpegEncoder, ColorType};
 use std::sync::{
@@ -11,6 +14,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 struct RawStreamFrame {
     seq: u64,
+    screen_x: i32,
+    screen_y: i32,
     screen_width: u32,
     screen_height: u32,
     out_width: u32,
@@ -23,6 +28,61 @@ struct RawStreamFrame {
     captured_at_ms: u64,
     confirmed_static_at_ms: u64,
     backend: &'static str,
+}
+
+impl RawStreamFrame {
+    fn monitor_rect(&self) -> MonitorRect {
+        MonitorRect {
+            x: self.screen_x,
+            y: self.screen_y,
+            width: self.screen_width.max(1),
+            height: self.screen_height.max(1),
+        }
+    }
+}
+
+/// High-resolution local region-of-interest JPEG patch cropped around a target point.
+#[derive(Debug, Clone)]
+pub(crate) struct RoiPatch {
+    pub(crate) data_url: String,
+    pub(crate) left_norm: f64,
+    pub(crate) top_norm: f64,
+    pub(crate) width_norm: f64,
+    pub(crate) height_norm: f64,
+    pub(crate) pixel_width: u32,
+    pub(crate) pixel_height: u32,
+    pub(crate) jpeg_bytes: usize,
+}
+
+impl RoiPatch {
+    /// Maps 0..1000 local coordinates returned on this ROI patch back to full-monitor 0..1000 coordinates.
+    pub(crate) fn map_local_to_screen(&self, local_nx: f64, local_ny: f64) -> (f64, f64) {
+        let sx = (self.left_norm + (local_nx.clamp(0.0, 1000.0) / 1000.0) * self.width_norm)
+            .clamp(0.0, 1000.0);
+        let sy = (self.top_norm + (local_ny.clamp(0.0, 1000.0) / 1000.0) * self.height_norm)
+            .clamp(0.0, 1000.0);
+        (sx, sy)
+    }
+}
+
+/// Computes adaptive DXGI polling `(acquire_timeout_ms, post_frame_sleep_ms)` from desktop
+/// idle duration and configured FPS. Strictly keeps total wait below `MAX_STATIC_CONFIRM_AGE_MS`
+/// (500ms) so static frames remain certifiably fresh while cutting idle CPU/GPU wakeups.
+pub(crate) fn adaptive_capture_cadence_ms(
+    idle_ms: u64,
+    active_fps: f32,
+    idle_fps: f32,
+) -> (u32, u64) {
+    let active_period = (1000.0 / active_fps.clamp(1.0, 15.0)).round() as u64;
+    if idle_ms < 1500 {
+        let sleep_ms = active_period.clamp(55, 220);
+        (110, sleep_ms)
+    } else {
+        let idle_period = (1000.0 / idle_fps.clamp(0.5, 5.0)).round() as u64;
+        // Cap timeout at 280ms so confirmed_static_at refreshes well within the 500ms freshness window.
+        let timeout_ms = idle_period.clamp(160, 280) as u32;
+        (timeout_ms, 80)
+    }
 }
 
 pub(crate) const MAX_STATIC_CONFIRM_AGE_MS: u64 = 500;
@@ -48,6 +108,8 @@ pub(crate) fn signature_is_fresh(
 struct CachedJpeg {
     seq: u64,
     max_width: u32,
+    quality: u8,
+    max_bytes: usize,
     result: CaptureResult,
 }
 
@@ -56,7 +118,8 @@ pub struct VideoStreamHub {
     worker_started: AtomicBool,
     latest: Mutex<Option<RawStreamFrame>>,
     cached_jpeg: Mutex<Option<CachedJpeg>>,
-
+    monitor_mode: Mutex<String>,
+    cadence_fps: Mutex<(f32, f32)>,
     dxgi_healthy: AtomicBool,
 }
 
@@ -70,7 +133,8 @@ pub fn global_video_hub() -> Arc<VideoStreamHub> {
                 worker_started: AtomicBool::new(false),
                 latest: Mutex::new(None),
                 cached_jpeg: Mutex::new(None),
-
+                monitor_mode: Mutex::new("primary".to_string()),
+                cadence_fps: Mutex::new((5.0, 1.0)),
                 dxgi_healthy: AtomicBool::new(false),
             })
         })
@@ -93,9 +157,128 @@ impl CaptureResult {
         let (anchors, ms) = extract_ocr_anchors_from_rgb(rgb, *w, *h, 36);
         (format_ocr_summary(&anchors), anchors.len(), ms)
     }
+
+    /// Crops a crisp high-detail local ROI JPEG around `(norm_x, norm_y)` (in 0..1000 screen space)
+    /// from the already-captured RGB buffer (zero extra OS capture cost) and enforces `max_jpeg_bytes`.
+    pub(crate) fn crop_roi_jpeg(
+        &self,
+        norm_x: f64,
+        norm_y: f64,
+        half_span_norm: f64,
+        max_jpeg_bytes: usize,
+    ) -> Option<RoiPatch> {
+        let (ref rgb, src_w, src_h) = self.source;
+        if src_w < 64 || src_h < 64 || rgb.len() != (src_w as usize) * (src_h as usize) * 3 {
+            return None;
+        }
+        let span = half_span_norm.clamp(80.0, 350.0);
+        let cx = ((norm_x.clamp(0.0, 1000.0) / 1000.0) * (src_w as f64)).round() as i32;
+        let cy = ((norm_y.clamp(0.0, 1000.0) / 1000.0) * (src_h as f64)).round() as i32;
+        let half_w = (((span / 1000.0) * (src_w as f64)).round() as i32).max(120);
+        let half_h = (((span / 1000.0) * (src_h as f64)).round() as i32).max(90);
+
+        let mut x0 = (cx - half_w).max(0);
+        let mut y0 = (cy - half_h).max(0);
+        let mut x1 = (cx + half_w).min(src_w as i32);
+        let mut y1 = (cy + half_h).min(src_h as i32);
+        // Keep full span width/height when clamped against a screen edge.
+        let desired_w = (half_w * 2).min(src_w as i32);
+        let desired_h = (half_h * 2).min(src_h as i32);
+        if x1 - x0 < desired_w {
+            if x0 == 0 {
+                x1 = desired_w;
+            } else {
+                x0 = (src_w as i32 - desired_w).max(0);
+            }
+        }
+        if y1 - y0 < desired_h {
+            if y0 == 0 {
+                y1 = desired_h;
+            } else {
+                y0 = (src_h as i32 - desired_h).max(0);
+            }
+        }
+        let crop_w = (x1 - x0).max(1) as u32;
+        let crop_h = (y1 - y0).max(1) as u32;
+
+        let mut patch_rgb = Vec::with_capacity((crop_w * crop_h * 3) as usize);
+        for y in y0..y1 {
+            let row_start = ((y as usize) * (src_w as usize) + (x0 as usize)) * 3;
+            let row_end = row_start + (crop_w as usize) * 3;
+            patch_rgb.extend_from_slice(&rgb[row_start..row_end]);
+        }
+
+        let mut try_q = 86u8;
+        let mut jpeg_buf = Vec::new();
+        for attempt in 0..3 {
+            jpeg_buf.clear();
+            let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, try_q);
+            encoder
+                .encode(&patch_rgb, crop_w, crop_h, ColorType::Rgb8.into())
+                .ok()?;
+            if jpeg_buf.len() <= max_jpeg_bytes || attempt == 2 {
+                break;
+            }
+            try_q = try_q.saturating_sub(14).max(58);
+        }
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
+        Some(RoiPatch {
+            data_url: format!("data:image/jpeg;base64,{b64}"),
+            left_norm: (x0 as f64) * 1000.0 / (src_w as f64),
+            top_norm: (y0 as f64) * 1000.0 / (src_h as f64),
+            width_norm: (crop_w as f64) * 1000.0 / (src_w as f64),
+            height_norm: (crop_h as f64) * 1000.0 / (src_h as f64),
+            pixel_width: crop_w,
+            pixel_height: crop_h,
+            jpeg_bytes: jpeg_buf.len(),
+        })
+    }
 }
 
 impl VideoStreamHub {
+    pub fn configure(&self, cfg: &AppConfig) {
+        let mode = if cfg.capture_monitor.trim().is_empty() {
+            "primary".to_string()
+        } else {
+            cfg.capture_monitor.trim().to_string()
+        };
+        let changed = if let Ok(mut guard) = self.monitor_mode.lock() {
+            if *guard != mode {
+                *guard = mode;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Ok(mut fps) = self.cadence_fps.lock() {
+            *fps = (cfg.active_fps.clamp(1.0, 15.0), cfg.idle_fps.clamp(0.5, 5.0));
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn current_monitor_mode(&self) -> String {
+        self.monitor_mode
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "primary".to_string())
+    }
+
+    pub fn resolved_target_monitor(&self) -> MonitorRect {
+        let mode = self.current_monitor_mode();
+        let fg = if mode == "active_window" {
+            let hwnd = crate::selection::foreground().0;
+            (hwnd != 0).then_some(hwnd)
+        } else {
+            None
+        };
+        resolve_target_monitor(&mode, fg)
+    }
+
     pub fn acquire_lease(self: &Arc<Self>) -> VideoStreamLease {
         self.active_consumers.fetch_add(1, Ordering::SeqCst);
         if !self.worker_started.swap(true, Ordering::SeqCst) {
@@ -139,15 +322,14 @@ impl VideoStreamHub {
         Some((frame.seq, frame.fingerprint.clone()))
     }
 
-    pub fn fresh_signature(&self) -> Option<(u64, u32, u32, Vec<u8>, u64, u64)> {
+    pub fn fresh_signature(&self) -> Option<(u64, MonitorRect, Vec<u8>, u64, u64)> {
         let frames = self.latest.lock().ok()?;
         let frame = frames.as_ref()?;
         let now = crate::lifecycle::now_ms();
         signature_is_fresh(frame.captured_at_ms, frame.confirmed_static_at_ms, 0, now).then(|| {
             (
                 frame.seq,
-                frame.screen_width,
-                frame.screen_height,
+                frame.monitor_rect(),
                 frame.fingerprint.clone(),
                 frame.captured_at_ms,
                 frame.confirmed_static_at_ms,
@@ -174,13 +356,15 @@ impl VideoStreamHub {
         max_jpeg_bytes: usize,
     ) -> Result<CaptureResult, String> {
         let target_max_w = if max_width == 0 { 1280 } else { max_width };
+        let target_mon = self.resolved_target_monitor();
 
-        // Wait up to 450ms for DXGI worker to produce its initial frame after wake-up
+        // Wait up to 450ms for DXGI worker to produce its initial frame on the target monitor
         let wait_start = Instant::now();
         let raw_opt = loop {
             if let Ok(guard) = self.latest.lock() {
                 if let Some(ref f) = *guard {
-                    if f.confirmed_static_at.elapsed() < Duration::from_millis(500)
+                    if f.monitor_rect() == target_mon
+                        && f.confirmed_static_at.elapsed() < Duration::from_millis(500)
                         && f.captured_at.elapsed() < Duration::from_millis(MAX_ACTUAL_CAPTURE_AGE_MS)
                     {
                         break Some(f.clone());
@@ -194,17 +378,19 @@ impl VideoStreamHub {
         };
 
         let Some(raw) = raw_opt else {
-            // Seamless fallback to GDI BitBlt if DXGI is temporarily unavailable (e.g. UAC / RDP)
-            return capture_primary_screen(target_max_w);
+            // Seamless fallback to GDI BitBlt on the target monitor if DXGI is temporarily unavailable
+            return capture_screen_for_monitor(target_mon, target_max_w);
         };
 
-        // Check cached JPEG for the exact same frame sequence + max_width (only when uncapped)
-        if max_jpeg_bytes == usize::MAX {
-            if let Ok(c_guard) = self.cached_jpeg.lock() {
-                if let Some(ref c) = *c_guard {
-                    if c.seq == raw.seq && c.max_width == target_max_w {
-                        return Ok(c.result.clone());
-                    }
+        // Check cached JPEG for the exact same frame sequence + encoding parameters (0ms on static screen)
+        if let Ok(c_guard) = self.cached_jpeg.lock() {
+            if let Some(ref c) = *c_guard {
+                if c.seq == raw.seq
+                    && c.max_width == target_max_w
+                    && c.quality == jpeg_quality
+                    && c.max_bytes == max_jpeg_bytes
+                {
+                    return Ok(c.result.clone());
                 }
             }
         }
@@ -245,6 +431,8 @@ impl VideoStreamHub {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
 
         let res = CaptureResult {
+            screen_x: raw.screen_x,
+            screen_y: raw.screen_y,
             screen_width: raw.screen_width,
             screen_height: raw.screen_height,
             output_width: final_w,
@@ -258,14 +446,14 @@ impl VideoStreamHub {
             source: (raw.rgb, raw.out_width, raw.out_height),
         };
 
-        if max_jpeg_bytes == usize::MAX {
-            if let Ok(mut c_guard) = self.cached_jpeg.lock() {
-                *c_guard = Some(CachedJpeg {
-                    seq: raw.seq,
-                    max_width: target_max_w,
-                    result: res.clone(),
-                });
-            }
+        if let Ok(mut c_guard) = self.cached_jpeg.lock() {
+            *c_guard = Some(CachedJpeg {
+                seq: raw.seq,
+                max_width: target_max_w,
+                quality: jpeg_quality,
+                max_bytes: max_jpeg_bytes,
+                result: res.clone(),
+            });
         }
 
         Ok(res)
@@ -359,16 +547,15 @@ struct DxgiDuplicator {
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
     staging: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-    width: u32,
-    height: u32,
+    rect: MonitorRect,
 }
 
 #[cfg(windows)]
 impl DxgiDuplicator {
-    fn new() -> Result<Self, String> {
+    fn new_for_rect(target: MonitorRect) -> Result<Self, String> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D::{
-            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+            D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
         };
         use windows::Win32::Graphics::Direct3D11::{
             D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -378,37 +565,96 @@ impl DxgiDuplicator {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
-        use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIOutput1};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput,
+            IDXGIOutput1,
+        };
 
         unsafe {
+            // Search all DXGI adapters and outputs for the monitor matching `target`.
+            let mut matched: Option<(IDXGIAdapter, IDXGIOutput, MonitorRect)> = None;
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                let mut adapter_idx = 0u32;
+                while let Ok(adapter1) = factory.EnumAdapters1(adapter_idx) {
+                    let mut output_idx = 0u32;
+                    while let Ok(output) = adapter1.EnumOutputs(output_idx) {
+                        if let Ok(desc) = output.GetDesc() {
+                            let rc = desc.DesktopCoordinates;
+                            let out_rect = MonitorRect {
+                                x: rc.left,
+                                y: rc.top,
+                                width: (rc.right - rc.left).max(1) as u32,
+                                height: (rc.bottom - rc.top).max(1) as u32,
+                            };
+                            if out_rect == target {
+                                if let Ok(adapter_base) = adapter1.cast::<IDXGIAdapter>() {
+                                    matched = Some((adapter_base, output, out_rect));
+                                    break;
+                                }
+                            }
+                        }
+                        output_idx += 1;
+                    }
+                    if matched.is_some() {
+                        break;
+                    }
+                    adapter_idx += 1;
+                }
+            }
+
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(|e| format!("D3D11CreateDevice 失败: {e}"))?;
+            let (output, rect) = if let Some((adapter_base, out, out_rect)) = matched {
+                D3D11CreateDevice(
+                    &adapter_base,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| format!("D3D11CreateDevice(adapter) 失败: {e}"))?;
+                (out, out_rect)
+            } else {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| format!("D3D11CreateDevice 失败: {e}"))?;
+                let dev_ref = device.as_ref().ok_or("D3D11Device 为空")?;
+                let dxgi_device: IDXGIDevice = dev_ref
+                    .cast()
+                    .map_err(|e| format!("获取 IDXGIDevice 失败: {e}"))?;
+                let adapter = dxgi_device
+                    .GetAdapter()
+                    .map_err(|e| format!("获取 IDXGIAdapter 失败: {e}"))?;
+                let out = adapter
+                    .EnumOutputs(0)
+                    .map_err(|e| format!("EnumOutputs(0) 失败: {e}"))?;
+                let desc = out.GetDesc().map_err(|e| format!("GetDesc 失败: {e}"))?;
+                let rc = desc.DesktopCoordinates;
+                let out_rect = MonitorRect {
+                    x: rc.left,
+                    y: rc.top,
+                    width: (rc.right - rc.left).max(1) as u32,
+                    height: (rc.bottom - rc.top).max(1) as u32,
+                };
+                (out, out_rect)
+            };
 
             let device = device.ok_or("D3D11Device 为空")?;
             let context = context.ok_or("D3D11DeviceContext 为空")?;
-
-            let dxgi_device: IDXGIDevice = device
-                .cast()
-                .map_err(|e| format!("获取 IDXGIDevice 失败: {e}"))?;
-            let adapter = dxgi_device
-                .GetAdapter()
-                .map_err(|e| format!("获取 IDXGIAdapter 失败: {e}"))?;
-            let output = adapter
-                .EnumOutputs(0)
-                .map_err(|e| format!("EnumOutputs(0) 失败: {e}"))?;
             let output1: IDXGIOutput1 = output
                 .cast()
                 .map_err(|e| format!("获取 IDXGIOutput1 失败: {e}"))?;
@@ -421,19 +667,23 @@ impl DxgiDuplicator {
             let width = if dupl_desc.ModeDesc.Width > 0 {
                 dupl_desc.ModeDesc.Width
             } else {
-                let desc = output.GetDesc().map_err(|e| format!("GetDesc 失败: {e}"))?;
-                (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32
+                rect.width
             };
             let height = if dupl_desc.ModeDesc.Height > 0 {
                 dupl_desc.ModeDesc.Height
             } else {
-                let desc = output.GetDesc().map_err(|e| format!("GetDesc 失败: {e}"))?;
-                (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32
+                rect.height
+            };
+            let final_rect = MonitorRect {
+                x: rect.x,
+                y: rect.y,
+                width: width.max(1),
+                height: height.max(1),
             };
 
             let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
+                Width: final_rect.width,
+                Height: final_rect.height,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -457,8 +707,7 @@ impl DxgiDuplicator {
                 context,
                 duplication,
                 staging,
-                width,
-                height,
+                rect: final_rect,
             })
         }
     }
@@ -503,8 +752,8 @@ impl DxgiDuplicator {
                 let (out_w, out_h, rgb, fp) = bgra_surface_to_rgb_and_fp(
                     mapped.pData as *const u8,
                     mapped.RowPitch as usize,
-                    self.width,
-                    self.height,
+                    self.rect.width,
+                    self.rect.height,
                     target_max_w,
                 );
                 self.context.Unmap(&self.staging, 0);
@@ -513,8 +762,10 @@ impl DxgiDuplicator {
                 let now_ms = crate::lifecycle::now_ms();
                 Ok(RawStreamFrame {
                     seq: 0,
-                    screen_width: self.width,
-                    screen_height: self.height,
+                    screen_x: self.rect.x,
+                    screen_y: self.rect.y,
+                    screen_width: self.rect.width,
+                    screen_height: self.rect.height,
                     out_width: out_w,
                     out_height: out_h,
                     rgb: Arc::new(rgb),
@@ -561,8 +812,14 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
             continue;
         }
 
+        let target_mon = hub.resolved_target_monitor();
+        if dup.as_ref().is_some_and(|d| d.rect != target_mon) {
+            dup = None;
+            hub.invalidate();
+        }
+
         if dup.is_none() {
-            match DxgiDuplicator::new() {
+            match DxgiDuplicator::new_for_rect(target_mon) {
                 Ok(d) => {
                     first = true;
                     dup = Some(d);
@@ -576,8 +833,15 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
             }
         }
 
+        let (active_fps, idle_fps) = hub.cadence_fps.lock().map(|g| *g).unwrap_or((5.0, 1.0));
+        let (timeout_ms, post_sleep_ms) = adaptive_capture_cadence_ms(
+            last_frame_at.elapsed().as_millis() as u64,
+            active_fps,
+            idle_fps,
+        );
+
         if let Some(ref mut d) = dup {
-            match d.acquire_frame(110, 1280) {
+            match d.acquire_frame(timeout_ms, 1280) {
                 Ok(Some(frame)) => {
                     if defer_initial_black(&mut first, &frame.fingerprint, &frame.rgb) {
                         crate::agent::append_agent_log("[capture] deferred_initial_black");
@@ -585,8 +849,7 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
                     }
                     last_frame_at = Instant::now();
                     hub.store_frame(frame);
-                    // Cap background capture at ~12 FPS (~80ms cadence) to stay super lightweight
-                    std::thread::sleep(Duration::from_millis(55));
+                    std::thread::sleep(Duration::from_millis(post_sleep_ms));
                 }
                 Ok(None) => {
                     // Screen static (no GPU dirty rects): update ONLY confirmed_static_at,
@@ -597,38 +860,30 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
                             f.confirmed_static_at_ms = crate::lifecycle::now_ms();
                         } else if last_frame_at.elapsed() > Duration::from_millis(350) {
                             // First frame never arrived because screen was static since DuplicateOutput;
-                            // seed once from GDI so caller never waits blindly on a static desktop!
+                            // seed once from GDI on the exact target monitor!
                             drop(guard);
-                            if let Ok(gdi) = capture_primary_screen(1280) {
-                                if let Some(b64) =
-                                    gdi.data_url.strip_prefix("data:image/jpeg;base64,")
-                                {
-                                    if let Ok(bytes) =
-                                        base64::engine::general_purpose::STANDARD.decode(b64)
-                                    {
-                                        if let Ok(img) = image::load_from_memory(&bytes) {
-                                            let rgb_img = img.to_rgb8();
-                                            let now_inst = Instant::now();
-                                            let now_ms = crate::lifecycle::now_ms();
-                                            hub.store_frame(RawStreamFrame {
-                                                seq: 0,
-                                                screen_width: gdi.screen_width,
-                                                screen_height: gdi.screen_height,
-                                                out_width: rgb_img.width(),
-                                                out_height: rgb_img.height(),
-                                                rgb: Arc::new(rgb_img.into_raw()),
-                                                fingerprint: gdi.fingerprint,
-                                                capture_ms: gdi.capture_ms,
-                                                captured_at: now_inst,
-                                                confirmed_static_at: now_inst,
-                                                captured_at_ms: now_ms,
-                                                confirmed_static_at_ms: now_ms,
-                                                backend: "dxgi",
-                                            });
-                                            last_frame_at = Instant::now();
-                                        }
-                                    }
-                                }
+                            if let Ok(gdi) = capture_screen_for_monitor(target_mon, 1280) {
+                                let (rgb_arc, ow, oh) = gdi.source;
+                                let now_inst = Instant::now();
+                                let now_ms = crate::lifecycle::now_ms();
+                                hub.store_frame(RawStreamFrame {
+                                    seq: 0,
+                                    screen_x: gdi.screen_x,
+                                    screen_y: gdi.screen_y,
+                                    screen_width: gdi.screen_width,
+                                    screen_height: gdi.screen_height,
+                                    out_width: ow,
+                                    out_height: oh,
+                                    rgb: rgb_arc,
+                                    fingerprint: gdi.fingerprint,
+                                    capture_ms: gdi.capture_ms,
+                                    captured_at: now_inst,
+                                    confirmed_static_at: now_inst,
+                                    captured_at_ms: now_ms,
+                                    confirmed_static_at_ms: now_ms,
+                                    backend: "dxgi",
+                                });
+                                last_frame_at = Instant::now();
                             }
                         }
                     }
@@ -679,6 +934,65 @@ mod tests {
             );
             assert_eq!(fp, expected);
         }
+    }
+
+    #[test]
+    fn adaptive_cadence_backs_off_when_idle_while_preserving_freshness_window() {
+        let (active_to, active_sleep) = super::adaptive_capture_cadence_ms(200, 10.0, 1.0);
+        let (idle_to, idle_sleep) = super::adaptive_capture_cadence_ms(5000, 10.0, 1.0);
+        assert!(idle_to > active_to, "idle polling should lengthen AcquireNextFrame timeout");
+        assert!(
+            (idle_to as u64) + idle_sleep < super::MAX_STATIC_CONFIRM_AGE_MS,
+            "idle cadence must stay strictly below MAX_STATIC_CONFIRM_AGE_MS"
+        );
+        assert!(active_sleep >= 55 && active_sleep <= 220);
+    }
+
+    #[test]
+    fn local_roi_crop_clamps_edges_enforces_budget_and_maps_coordinates_back() {
+        let (w, h) = (1280u32, 800u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = ((x * 255) / w) as u8;
+                rgb[i + 1] = ((y * 255) / h) as u8;
+                rgb[i + 2] = ((x ^ y) & 0xff) as u8;
+            }
+        }
+        let cap = crate::win_native::CaptureResult {
+            screen_x: -1920,
+            screen_y: 0,
+            screen_width: 1920,
+            screen_height: 1080,
+            output_width: w,
+            output_height: h,
+            capture_ms: 8,
+            encode_ms: 12,
+            data_url: String::new(),
+            fingerprint: vec![0; 2560],
+            frame_id: 1,
+            captured_at_ms: 1000,
+            source: (std::sync::Arc::new(rgb), w, h),
+        };
+
+        // Center ROI maps local (500, 500) right back to target (500, 500)
+        let center = cap.crop_roi_jpeg(500.0, 500.0, 180.0, 48 * 1024).unwrap();
+        assert!(center.data_url.starts_with("data:image/jpeg;base64,"));
+        assert!(center.jpeg_bytes <= 48 * 1024);
+        let (mx, my) = center.map_local_to_screen(500.0, 500.0);
+        assert!((mx - 500.0).abs() <= 1.5 && (my - 500.0).abs() <= 1.5);
+
+        // Top-left corner ROI clamps cleanly at (0, 0) without shrinking span
+        let corner = cap.crop_roi_jpeg(25.0, 30.0, 180.0, 48 * 1024).unwrap();
+        assert_eq!(corner.left_norm, 0.0);
+        assert_eq!(corner.top_norm, 0.0);
+        assert!(corner.pixel_width >= 240 && corner.pixel_height >= 180);
+        let (cx, cy) = corner.map_local_to_screen(0.0, 0.0);
+        assert_eq!((cx, cy), (0.0, 0.0));
+        // Maps cleanly to physical coordinates on negative-X monitor (-1920..0)
+        let (px, py) = cap.monitor_rect().norm_to_physical(mx, my);
+        assert!((-965..=-955).contains(&px) && (535..=545).contains(&py));
     }
 
     #[test]

@@ -29,6 +29,7 @@ export interface AppConfig {
   activeFps: number;
   captureMaxWidth: number;
   excludeOverlayFromCapture: boolean;
+  captureMonitor?: string;
 
   wakeShortcut: string;
   doubleEscEmergencyStop: boolean;
@@ -112,7 +113,19 @@ export interface ConnectionTestResult {
   message: string;
 }
 
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  isPrimary: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface CaptureResult {
+  screenX?: number;
+  screenY?: number;
   screenWidth: number;
   screenHeight: number;
   outputWidth: number;

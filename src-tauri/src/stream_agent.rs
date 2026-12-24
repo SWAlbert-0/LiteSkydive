@@ -1297,11 +1297,14 @@ pub async fn run_realtime_stream_task(
         }
 
         idle_turns = 0;
-        let norm_to_px_x = |v: f64| -> i32 {
-            ((v.clamp(0.0, 1000.0) / 1000.0) * (cap.screen_width as f64)).round() as i32
+        let mon = cap.monitor_rect();
+        let norm_to_px_x = |v: f64| -> i32 { mon.norm_to_physical(v, 0.0).0 };
+        let norm_to_px_y = |v: f64| -> i32 { mon.norm_to_physical(0.0, v).1 };
+        let norm_to_size_x = |v: f64| -> i32 {
+            ((v.clamp(0.0, 1000.0) / 1000.0) * (mon.width as f64)).round() as i32
         };
-        let norm_to_px_y = |v: f64| -> i32 {
-            ((v.clamp(0.0, 1000.0) / 1000.0) * (cap.screen_height as f64)).round() as i32
+        let norm_to_size_y = |v: f64| -> i32 {
+            ((v.clamp(0.0, 1000.0) / 1000.0) * (mon.height as f64)).round() as i32
         };
 
         let mut should_terminate_task = false;
@@ -1346,14 +1349,7 @@ pub async fn run_realtime_stream_task(
                 decision.trace(job, cap.frame_id, "probe_before_click");
             }
             let review_timer = turn.stage(Stage::Review);
-            if let Some(msg) = launches
-                .guard(
-                    &plan,
-                    &observed_window,
-                    (cap.screen_width, cap.screen_height),
-                )
-                .await
-            {
+            if let Some(msg) = launches.guard(&plan, &observed_window, mon).await {
                 turn.outcome = "blocked";
                 decision.trace(job, cap.frame_id, "entry_rejected");
                 results[batch_idx] = Some(msg.into());
@@ -1591,7 +1587,7 @@ pub async fn run_realtime_stream_task(
                     && !is_intentional_stepper
                 {
                     if let Some((rx, ry)) =
-                        refine_click_with_27b(&cfg, &cap.data_url, &reason).await
+                        refine_click_with_27b(&cfg, &cap, Some((x, y)), &reason).await
                     {
                         x = rx;
                         y = ry;
@@ -1862,10 +1858,11 @@ pub async fn run_realtime_stream_task(
                     }
                 }
                 "highlight" => {
-                    let hx = px.unwrap_or(cap.screen_width as i32 / 2);
-                    let hy = py.unwrap_or(cap.screen_height as i32 / 2);
-                    let hw = plan.width.map(norm_to_px_x).unwrap_or(140).max(40);
-                    let hh = plan.height.map(norm_to_px_y).unwrap_or(56).max(30);
+                    let (def_x, def_y) = mon.norm_to_physical(500.0, 500.0);
+                    let hx = px.unwrap_or(def_x);
+                    let hy = py.unwrap_or(def_y);
+                    let hw = plan.width.map(norm_to_size_x).unwrap_or(140).max(40);
+                    let hh = plan.height.map(norm_to_size_y).unwrap_or(56).max(30);
                     emit_overlay(
                         &app,
                         &cfg,
@@ -2100,8 +2097,9 @@ pub async fn run_realtime_stream_task(
                     }
                 }
                 "scroll" => {
-                    let cx = px.unwrap_or(cap.screen_width as i32 / 2);
-                    let cy = py.unwrap_or(cap.screen_height as i32 / 2);
+                    let (def_x, def_y) = mon.norm_to_physical(500.0, 500.0);
+                    let cx = px.unwrap_or(def_x);
+                    let cy = py.unwrap_or(def_y);
                     let delta = plan.delta.unwrap_or(-3);
                     emit_overlay(
                         &app,

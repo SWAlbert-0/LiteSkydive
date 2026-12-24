@@ -5,7 +5,7 @@ use crate::{
     lifecycle::{scene_change, Decision, Job},
     playbook::{consult_vision_supervisor, known_app},
     selection::{classify_window, effective_goal, CompletionGoal, WindowRole},
-    win_native::{capture_primary_screen, CaptureResult},
+    win_native::{capture_screen_for_monitor, CaptureResult},
 };
 
 pub(crate) enum Verdict {
@@ -130,7 +130,18 @@ pub(crate) fn launch_button(anchors: &str) -> Option<(i32, i32)> {
     found
 }
 
+#[cfg(test)]
 fn launcher_still_ready(old: &str, new: &str, old_fp: &[u8], new_fp: &[u8]) -> Option<(i32, i32)> {
+    launcher_still_ready_with_options(old, new, old_fp, new_fp, false)
+}
+
+fn launcher_still_ready_with_options(
+    old: &str,
+    new: &str,
+    old_fp: &[u8],
+    new_fp: &[u8],
+    mask_overlay_rim: bool,
+) -> Option<(i32, i32)> {
     let (x, y) = launch_button(old)?;
     let (nx, ny) = launch_button(new)?;
     if x.abs_diff(nx) > 8 || y.abs_diff(ny) > 8 || labels(old) != labels(new) {
@@ -144,14 +155,21 @@ fn launcher_still_ready(old: &str, new: &str, old_fp: &[u8], new_fp: &[u8]) -> O
     {
         return None;
     }
-    match scene_change(old_fp, new_fp, Some((nx as f64, ny as f64)), &[]) {
+    let masked;
+    let cmp_fp = if mask_overlay_rim {
+        masked = crate::lifecycle::mask_overlay_edge_rim(old_fp, new_fp);
+        masked.as_slice()
+    } else {
+        new_fp
+    };
+    match scene_change(old_fp, cmp_fp, Some((nx as f64, ny as f64)), &[]) {
         None => Some((nx, ny)),
         // Only tolerate a broad background change. A compact central modal is ambiguous.
         Some("center_changed")
-            if crate::win_native::frame_diff_ratio(old_fp, new_fp) > 0.18
+            if crate::win_native::frame_diff_ratio(old_fp, cmp_fp) > 0.18
                 && crate::lifecycle::classify_change(
                     old_fp,
-                    new_fp,
+                    cmp_fp,
                     Some((nx as f64, ny as f64)),
                     &[],
                     false,
@@ -164,18 +182,43 @@ fn launcher_still_ready(old: &str, new: &str, old_fp: &[u8], new_fp: &[u8]) -> O
     }
 }
 
+#[cfg(test)]
 fn same_outcome(old: &str, new: &str, old_fp: &[u8], new_fp: &[u8]) -> bool {
-    let delta = scene_change(old_fp, new_fp, None, &[]);
-    if delta.is_some() {
-        return false;
+    same_outcome_with_options(old, new, old_fp, new_fp, false).is_ok()
+}
+
+fn same_outcome_with_options(
+    old: &str,
+    new: &str,
+    old_fp: &[u8],
+    new_fp: &[u8],
+    mask_overlay_rim: bool,
+) -> Result<(), &'static str> {
+    let masked;
+    let cmp_fp = if mask_overlay_rim {
+        masked = crate::lifecycle::mask_overlay_edge_rim(old_fp, new_fp);
+        masked.as_slice()
+    } else {
+        new_fp
+    };
+    if let Some(delta) = scene_change(old_fp, cmp_fp, None, &[]) {
+        return Err(delta);
     }
     // Reject small but semantically significant page changes missed by the coarse fingerprint.
     let (a, b) = (labels(old), labels(new));
     if a.is_empty() || b.is_empty() {
-        return old_fp == new_fp && a == b;
+        return if old_fp == cmp_fp && a == b {
+            Ok(())
+        } else {
+            Err("empty_ocr_fp_changed")
+        };
     }
     let same = a.iter().filter(|label| b.contains(label)).count();
-    same * 4 >= a.len().max(b.len()) * 3
+    if same * 4 >= a.len().max(b.len()) * 3 {
+        Ok(())
+    } else {
+        Err("ocr_labels_changed")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -217,10 +260,11 @@ pub(crate) async fn verify(
             None => return Verdict::Unverified("视觉复核不可用".into()),
         }
     }
-    // Read live pixels, even if the stream has only a stale static frame after a long review.
+    // Read live pixels on the same monitor, even if the stream has only a stale static frame after a long review.
     let width = cfg.capture_max_width;
+    let mon = cap.monitor_rect();
     let Ok(Ok((live, text))) = tokio::task::spawn_blocking(move || {
-        let live = capture_primary_screen(width)?;
+        let live = capture_screen_for_monitor(mon, width)?;
         let text = live.ocr_summary().0;
         Ok::<_, String>((live, text))
     })
@@ -228,31 +272,41 @@ pub(crate) async fn verify(
     else {
         return Verdict::Unverified("无法重新读取终态画面".into());
     };
-    if !decision.current(job)
-        || (live.screen_width, live.screen_height) != (cap.screen_width, cap.screen_height)
-    {
+    if !decision.current(job) || live.monitor_rect() != cap.monitor_rect() {
         return Verdict::Reobserve;
     }
     if incompatible(task, notes, title, &text) {
         return Verdict::Unverified("复核期间出现错误或目标界面发生变化".into());
     }
-    let still_valid = if local {
+    let mask_overlay_rim = !cfg.exclude_overlay_from_capture && cfg.show_edge_glow;
+    let outcome_check: Result<(), &'static str> = if local {
         let hwnd = crate::selection::foreground().0;
-        named_launcher(task, notes, title, &text)
-            && launcher_still_ready(ocr, &text, &cap.fingerprint, &live.fingerprint).is_some_and(
-                |(x, y)| {
-                    crate::win_native::point_in_window(
-                        hwnd,
-                        x * live.screen_width as i32 / 1000,
-                        y * live.screen_height as i32 / 1000,
-                    )
-                },
+        let ok = named_launcher(task, notes, title, &text)
+            && launcher_still_ready_with_options(
+                ocr,
+                &text,
+                &cap.fingerprint,
+                &live.fingerprint,
+                mask_overlay_rim,
             )
+            .is_some_and(|(x, y)| {
+                let (px, py) = live.monitor_rect().norm_to_physical(x as f64, y as f64);
+                crate::win_native::point_in_window(hwnd, px, py)
+            });
+        if ok { Ok(()) } else { Err("launcher_not_ready") }
     } else {
-        same_outcome(ocr, &text, &cap.fingerprint, &live.fingerprint)
+        same_outcome_with_options(ocr, &text, &cap.fingerprint, &live.fingerprint, mask_overlay_rim)
     };
-    if !still_valid || !decision.current(job) {
-        decision.trace(job, cap.frame_id, "discard=terminal_evidence_changed");
+    if let Err(why) = outcome_check {
+        decision.trace(
+            job,
+            cap.frame_id,
+            &format!("discard=terminal_evidence_changed reason={why}"),
+        );
+        return Verdict::Reobserve;
+    }
+    if !decision.current(job) {
+        decision.trace(job, cap.frame_id, "discard=terminal_evidence_changed reason=context");
         return Verdict::Reobserve;
     }
     Verdict::Verified
@@ -317,5 +371,46 @@ mod tests {
             b[y * 64 + 25..y * 64 + 41].fill(200);
         }
         assert!(!same_outcome(ok, ok, &a, &b));
+    }
+
+    #[test]
+    fn visible_overlay_edge_glow_does_not_invalidate_stable_terminal_outcome() {
+        let a = vec![24u8; 2560];
+        let mut rim_pulsed = a.clone();
+        // Simulate OverlayApp breathing blue glow along the 1-cell outer border
+        for y in 0..40 {
+            for x in 0..64 {
+                if x == 0 || x == 63 || y == 0 || y == 39 {
+                    rim_pulsed[y * 64 + x] = 140;
+                }
+            }
+        }
+        // Empty-OCR case: strict mode rejects rim diff; masked mode accepts stable interior
+        assert!(same_outcome_with_options("", "", &a, &rim_pulsed, false).is_err());
+        assert!(same_outcome_with_options("", "", &a, &rim_pulsed, true).is_ok());
+        // Labeled page case: pulsing rim passes with mask enabled
+        let ok = "「Issues」(180,190) 「New issue」(820,250)";
+        assert!(same_outcome_with_options(ok, ok, &a, &rim_pulsed, true).is_ok());
+
+        // Real corner toast/popup touching the edge MUST still fail even with rim mask enabled
+        let mut corner_toast = rim_pulsed.clone();
+        for y in 30..39 {
+            for x in 48..63 {
+                corner_toast[y * 64 + x] = 220;
+            }
+        }
+        assert!(same_outcome_with_options(ok, ok, &a, &corner_toast, true).is_err());
+
+        // Real center dialog MUST still fail even with rim mask enabled
+        let mut center_dialog = rim_pulsed.clone();
+        for y in 15..25 {
+            for x in 24..40 {
+                center_dialog[y * 64 + x] = 220;
+            }
+        }
+        assert!(same_outcome_with_options(ok, ok, &a, &center_dialog, true).is_err());
+
+        // OCR drift MUST still fail even with rim mask enabled
+        assert!(same_outcome_with_options(ok, "「404 Not Found」(400,300)", &a, &rim_pulsed, true).is_err());
     }
 }

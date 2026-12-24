@@ -60,9 +60,101 @@ use windows::{
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MonitorRect {
+    pub fn primary_fallback(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: width.max(1),
+            height: height.max(1),
+        }
+    }
+
+    pub fn right(&self) -> i32 {
+        self.x.saturating_add(self.width as i32)
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.height as i32)
+    }
+
+    pub fn contains_point(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    /// Maps 0..1000 monitor-normalized coordinates into physical virtual-desktop pixels.
+    pub fn norm_to_physical(&self, nx: f64, ny: f64) -> (i32, i32) {
+        let px = self.x + ((nx.clamp(0.0, 1000.0) / 1000.0) * (self.width as f64)).round() as i32;
+        let py = self.y + ((ny.clamp(0.0, 1000.0) / 1000.0) * (self.height as f64)).round() as i32;
+        (
+            px.clamp(self.x, self.right().saturating_sub(1)),
+            py.clamp(self.y, self.bottom().saturating_sub(1)),
+        )
+    }
+
+    /// Maps physical virtual-desktop pixels into 0..1000 monitor-normalized coordinates.
+    #[allow(dead_code)]
+    pub fn physical_to_norm(&self, px: i32, py: i32) -> (i32, i32) {
+        let rx = (px - self.x).clamp(0, self.width as i32);
+        let ry = (py - self.y).clamp(0, self.height as i32);
+        (
+            ((rx as i64 * 1000) / (self.width.max(1) as i64)).clamp(0, 1000) as i32,
+            ((ry as i64 * 1000) / (self.height.max(1) as i64)).clamp(0, 1000) as i32,
+        )
+    }
+
+    /// Clips a virtual-desktop window rect into monitor-local [0..width, 0..height] bounds.
+    pub fn clip_window_local(&self, rect: (i32, i32, i32, i32)) -> Option<(u32, u32, u32, u32)> {
+        let l = (rect.0 - self.x).max(0);
+        let t = (rect.1 - self.y).max(0);
+        let r = (rect.2 - self.x).min(self.width as i32);
+        let b = (rect.3 - self.y).min(self.height as i32);
+        if r <= l || b <= t {
+            return None;
+        }
+        Some((l as u32, t as u32, r as u32, b as u32))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub is_primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MonitorInfo {
+    pub fn rect(&self) -> MonitorRect {
+        MonitorRect {
+            x: self.x,
+            y: self.y,
+            width: self.width.max(1),
+            height: self.height.max(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureResult {
+    #[serde(default)]
+    pub screen_x: i32,
+    #[serde(default)]
+    pub screen_y: i32,
     pub screen_width: u32,
     pub screen_height: u32,
     pub output_width: u32,
@@ -78,6 +170,17 @@ pub struct CaptureResult {
     pub captured_at_ms: u64,
     #[serde(skip)]
     pub source: (std::sync::Arc<Vec<u8>>, u32, u32),
+}
+
+impl CaptureResult {
+    pub fn monitor_rect(&self) -> MonitorRect {
+        MonitorRect {
+            x: self.screen_x,
+            y: self.screen_y,
+            width: self.screen_width.max(1),
+            height: self.screen_height.max(1),
+        }
+    }
 }
 
 pub fn frame_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
@@ -378,6 +481,159 @@ pub fn get_primary_screen_size() -> (i32, i32) {
 }
 
 #[cfg(windows)]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    };
+
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<MonitorInfo>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+            let r = info.monitorInfo.rcMonitor;
+            let w = (r.right - r.left).max(1) as u32;
+            let h = (r.bottom - r.top).max(1) as u32;
+            let end = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let dev = String::from_utf16_lossy(&info.szDevice[..end]);
+            let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+            out.push(MonitorInfo {
+                index: out.len(),
+                name: if dev.is_empty() {
+                    format!("Display {}", out.len() + 1)
+                } else {
+                    dev
+                },
+                is_primary,
+                x: r.left,
+                y: r.top,
+                width: w,
+                height: h,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+        );
+    }
+    if monitors.is_empty() {
+        let (sw, sh) = get_primary_screen_size();
+        monitors.push(MonitorInfo {
+            index: 0,
+            name: "Primary".to_string(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: sw.max(1) as u32,
+            height: sh.max(1) as u32,
+        });
+    } else {
+        // Stable deterministic ordering: primary first, then left-to-right, top-to-bottom.
+        monitors.sort_by_key(|m| (!m.is_primary, m.x, m.y));
+        for (i, m) in monitors.iter_mut().enumerate() {
+            m.index = i;
+        }
+    }
+    monitors
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    vec![MonitorInfo {
+        index: 0,
+        name: "Primary".to_string(),
+        is_primary: true,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    }]
+}
+
+pub(crate) fn resolve_target_monitor_from(
+    monitors: &[MonitorInfo],
+    mode: &str,
+    focus_rect: Option<(i32, i32, i32, i32)>,
+    cursor_pos: (i32, i32),
+) -> MonitorRect {
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .map(MonitorInfo::rect)
+        .unwrap_or_else(|| {
+            let (sw, sh) = get_primary_screen_size();
+            MonitorRect::primary_fallback(sw.max(1) as u32, sh.max(1) as u32)
+        });
+
+    let trimmed = mode.trim();
+    if let Some(idx_str) = trimmed.strip_prefix("monitor:") {
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            if let Some(found) = monitors.iter().find(|m| m.index == idx).or_else(|| monitors.get(idx)) {
+                return found.rect();
+            }
+        }
+        return primary;
+    }
+
+    if trimmed == "active_window" {
+        if let Some((l, t, r, b)) = focus_rect {
+            if r > l && b > t {
+                // Pick the monitor with the largest overlap area with the foreground window.
+                let mut best: Option<(i64, MonitorRect)> = None;
+                for m in monitors {
+                    let rect = m.rect();
+                    let ox = (r.min(rect.right()) - l.max(rect.x)).max(0) as i64;
+                    let oy = (b.min(rect.bottom()) - t.max(rect.y)).max(0) as i64;
+                    let area = ox * oy;
+                    if area > 0 && best.is_none_or(|(best_area, _)| area > best_area) {
+                        best = Some((area, rect));
+                    }
+                }
+                if let Some((_, rect)) = best {
+                    return rect;
+                }
+            }
+        }
+        if let Some(m) = monitors.iter().find(|m| m.rect().contains_point(cursor_pos.0, cursor_pos.1)) {
+            return m.rect();
+        }
+    }
+
+    primary
+}
+
+pub fn resolve_target_monitor(mode: &str, foreground_hwnd: Option<isize>) -> MonitorRect {
+    let monitors = list_monitors();
+    let focus_rect = foreground_hwnd.and_then(get_window_rect);
+    resolve_target_monitor_from(&monitors, mode, focus_rect, get_cursor_pos())
+}
+
+pub fn resolve_window_monitor(hwnd: isize) -> MonitorRect {
+    let monitors = list_monitors();
+    resolve_target_monitor_from(&monitors, "active_window", get_window_rect(hwnd), get_cursor_pos())
+}
+
+#[cfg(windows)]
 pub fn configure_overlay_hwnd(hwnd_raw: isize, exclude_from_capture: bool) -> Result<(), String> {
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -490,13 +746,22 @@ pub fn begin_native_drag(hwnd_raw: isize) {
 
 #[cfg(windows)]
 pub(crate) fn primary_pixels() -> Result<(u32, u32, Vec<u8>), String> {
-    let (w, h, rgba) = unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
-        if width <= 0 || height <= 0 {
-            return Err("无法获取主显示器分辨率".to_string());
-        }
+    let (sw, sh) = get_primary_screen_size();
+    if sw <= 0 || sh <= 0 {
+        return Err("无法获取主显示器分辨率".to_string());
+    }
+    capture_monitor_pixels(MonitorRect::primary_fallback(sw as u32, sh as u32))
+}
 
+#[cfg(windows)]
+pub(crate) fn capture_monitor_pixels(mon: MonitorRect) -> Result<(u32, u32, Vec<u8>), String> {
+    let width = mon.width as i32;
+    let height = mon.height as i32;
+    if width <= 0 || height <= 0 {
+        return Err("无法获取目标显示器分辨率".to_string());
+    }
+
+    let (w, h, rgba) = unsafe {
         let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
             return Err("GetDC 失败".to_string());
@@ -512,8 +777,8 @@ pub(crate) fn primary_pixels() -> Result<(u32, u32, Vec<u8>), String> {
             width,
             height,
             screen_dc,
-            0,
-            0,
+            mon.x,
+            mon.y,
             SRCCOPY | CAPTUREBLT,
         );
 
@@ -594,9 +859,22 @@ pub fn hud_ocr() -> String {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn capture_primary_screen(max_width: u32) -> Result<CaptureResult, String> {
+    let (sw, sh) = get_primary_screen_size();
+    if sw <= 0 || sh <= 0 {
+        return Err("无法获取主显示器分辨率".to_string());
+    }
+    capture_screen_for_monitor(MonitorRect::primary_fallback(sw as u32, sh as u32), max_width)
+}
+
+#[cfg(windows)]
+pub fn capture_screen_for_monitor(
+    mon: MonitorRect,
+    max_width: u32,
+) -> Result<CaptureResult, String> {
     let t0 = Instant::now();
-    let (w, h, rgba) = primary_pixels()?;
+    let (w, h, rgba) = capture_monitor_pixels(mon)?;
     let capture_ms = t0.elapsed().as_millis() as u64;
     let t1 = Instant::now();
 
@@ -618,6 +896,8 @@ pub fn capture_primary_screen(max_width: u32) -> Result<CaptureResult, String> {
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes.into_inner());
     Ok(CaptureResult {
+        screen_x: mon.x,
+        screen_y: mon.y,
         screen_width: w,
         screen_height: h,
         output_width: out_w,
@@ -641,6 +921,18 @@ pub fn capture_fingerprint_only() -> Result<Vec<u8>, String> {
 pub fn capture_signature() -> Result<(u32, u32, Vec<u8>), String> {
     let (w, h, rgba) = primary_pixels()?;
     Ok((w, h, rgba_signature(&rgba, w, h)))
+}
+
+#[cfg(windows)]
+pub fn capture_signature_for_monitor(mon: MonitorRect) -> Result<(MonitorRect, Vec<u8>), String> {
+    let (w, h, rgba) = capture_monitor_pixels(mon)?;
+    let actual = MonitorRect {
+        x: mon.x,
+        y: mon.y,
+        width: w,
+        height: h,
+    };
+    Ok((actual, rgba_signature(&rgba, w, h)))
 }
 
 // Sample identical physical pixel centres across GDI, DXGI and JPEG sizes.
@@ -1056,6 +1348,19 @@ pub fn send_key_hold(key: &str, duration_ms: u64, permit: &InputPermit) -> Resul
     Ok(())
 }
 
+pub(crate) fn map_virtual_desktop_to_abs(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let nx = (((x - vx) as f64) * 65535.0 / ((vw.max(1) - 1).max(1) as f64)).round() as i32;
+    let ny = (((y - vy) as f64) * 65535.0 / ((vh.max(1) - 1).max(1) as f64)).round() as i32;
+    (nx.clamp(0, 65535), ny.clamp(0, 65535))
+}
+
 #[cfg(windows)]
 fn to_abs_virtual_coords(x: i32, y: i32) -> (i32, i32) {
     unsafe {
@@ -1063,9 +1368,7 @@ fn to_abs_virtual_coords(x: i32, y: i32) -> (i32, i32) {
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        let nx = (((x - vx) as f64) * 65535.0 / ((vw - 1).max(1) as f64)).round() as i32;
-        let ny = (((y - vy) as f64) * 65535.0 / ((vh - 1).max(1) as f64)).round() as i32;
-        (nx.clamp(0, 65535), ny.clamp(0, 65535))
+        map_virtual_desktop_to_abs(x, y, vx, vy, vw, vh)
     }
 }
 
@@ -2148,5 +2451,87 @@ mod tests {
                 ..a.clone()
             }
         ));
+    }
+
+    #[test]
+    fn multi_monitor_negative_offsets_map_and_resolve_accurately() {
+        use super::{map_virtual_desktop_to_abs, resolve_target_monitor_from, MonitorInfo};
+        let monitors = vec![
+            MonitorInfo {
+                index: 0,
+                name: r"\\.\DISPLAY1".into(),
+                is_primary: true,
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1600,
+            },
+            MonitorInfo {
+                index: 1,
+                name: r"\\.\DISPLAY2".into(),
+                is_primary: false,
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorInfo {
+                index: 2,
+                name: r"\\.\DISPLAY3".into(),
+                is_primary: false,
+                x: 0,
+                y: -1080,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        // Primary fallback and explicit index
+        assert_eq!(
+            resolve_target_monitor_from(&monitors, "primary", None, (-500, 300)),
+            monitors[0].rect()
+        );
+        assert_eq!(
+            resolve_target_monitor_from(&monitors, "monitor:1", None, (100, 100)),
+            monitors[1].rect()
+        );
+        assert_eq!(
+            resolve_target_monitor_from(&monitors, "monitor:99", None, (100, 100)),
+            monitors[0].rect()
+        );
+
+        // Active window spanning mostly onto left negative-X monitor (-1920..0)
+        assert_eq!(
+            resolve_target_monitor_from(&monitors, "active_window", Some((-1600, 100, -200, 900)), (500, 500)),
+            monitors[1].rect()
+        );
+        // Active window on top negative-Y monitor (0..-1080)
+        assert_eq!(
+            resolve_target_monitor_from(&monitors, "active_window", Some((100, -900, 1400, -100)), (500, 500)),
+            monitors[2].rect()
+        );
+
+        // Norm <-> physical round-trip on negative-offset monitors
+        let left = monitors[1].rect();
+        assert_eq!(left.norm_to_physical(0.0, 0.0), (-1920, 0));
+        assert_eq!(left.norm_to_physical(500.0, 500.0), (-960, 540));
+        assert_eq!(left.norm_to_physical(1000.0, 1000.0), (-1, 1079));
+        assert_eq!(left.physical_to_norm(-960, 540), (500, 500));
+
+        // Window clipping on negative-X monitor produces valid monitor-local coords
+        assert_eq!(
+            left.clip_window_local((-1600, 100, -200, 900)),
+            Some((320, 100, 1720, 900))
+        );
+        assert_eq!(left.clip_window_local((100, 100, 800, 600)), None);
+
+        // Virtual desktop absolute coordinates with negative origin (-1920, -1080), size 4480 x 2680
+        let (ax0, ay0) = map_virtual_desktop_to_abs(-1920, -1080, -1920, -1080, 4480, 2680);
+        assert_eq!((ax0, ay0), (0, 0));
+        let (ax_mid, ay_mid) = map_virtual_desktop_to_abs(0, 0, -1920, -1080, 4480, 2680);
+        assert!((ax_mid - 28093).abs() <= 2);
+        assert!((ay_mid - 26419).abs() <= 2);
+        let (ax_max, ay_max) = map_virtual_desktop_to_abs(2559, 1599, -1920, -1080, 4480, 2680);
+        assert_eq!((ax_max, ay_max), (65535, 65535));
     }
 }

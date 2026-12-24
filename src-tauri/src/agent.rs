@@ -384,13 +384,26 @@ pub(crate) fn emit_overlay(
     highlight_box: Option<HighlightBox>,
     subtitle: String,
 ) {
+    // Convert virtual-desktop physical coordinates into overlay-local physical coordinates
+    // so AI cursor and highlight boxes align accurately on secondary / negative-offset monitors.
+    let (ox, oy) = app
+        .get_webview_window("overlay")
+        .and_then(|win| win.outer_position().ok())
+        .map(|p| (p.x, p.y))
+        .unwrap_or((0, 0));
+    let local_cursor = cursor.map(|(x, y)| (x - ox, y - oy));
+    let local_box = highlight_box.map(|mut hb| {
+        hb.x -= ox;
+        hb.y -= oy;
+        hb
+    });
     let d = OverlayDirective {
         active: true,
         mode: mode.to_string(),
-        cursor_x: cursor.map(|c| c.0),
-        cursor_y: cursor.map(|c| c.1),
+        cursor_x: local_cursor.map(|c| c.0),
+        cursor_y: local_cursor.map(|c| c.1),
         click_ripple,
-        highlight_box,
+        highlight_box: local_box,
         subtitle: Some(subtitle),
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
@@ -479,17 +492,25 @@ macro_rules! checked_input {
 }
 pub(crate) use checked_input;
 
-/// High-precision single-shot coordinate refinement via qwen3.8-27b (2.5px avg error)
-/// used automatically when the fast realtime stream misses or repeats a stalled click.
+/// High-precision single-shot coordinate refinement via `fast_eye`.
+/// When a coarse hint coordinate `(hx, hy)` is provided, crops a high-detail local ROI JPEG
+/// around the target (~70% fewer vision tokens, sharper small controls) and inverse-maps the
+/// refined local 0..1000 coordinate back into full-monitor 0..1000 coordinates.
 pub(crate) async fn refine_click_with_27b(
     cfg: &AppConfig,
-    frame_data_url: &str,
+    cap: &CaptureResult,
+    hint_norm: Option<(f64, f64)>,
     target_desc: &str,
 ) -> Option<(f64, f64)> {
     let ep = cfg.resolve_role("fast_eye");
     if !ep.has_credentials() || ep.api_base.is_empty() {
         return None;
     }
+    let roi = hint_norm.and_then(|(hx, hy)| cap.crop_roi_jpeg(hx, hy, 180.0, 48 * 1024));
+    let image_url = roi
+        .as_ref()
+        .map(|r| r.data_url.as_str())
+        .unwrap_or(&cap.data_url);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
@@ -499,6 +520,11 @@ pub(crate) async fn refine_click_with_27b(
         "qwen3.8-27b".to_string()
     } else {
         ep.model.clone()
+    };
+    let prompt_text = if roi.is_some() {
+        format!("这是一张目标区域的局部高清放大图。请精确定位以下目标中心点在当前局部图中的 0..1000 坐标：{target_desc}")
+    } else {
+        format!("请精确定位以下目标中心点的 0..1000 坐标：{target_desc}")
     };
     let mut payload = serde_json::json!({
         "model": model,
@@ -512,8 +538,8 @@ pub(crate) async fn refine_click_with_27b(
             {
                 "role": "user",
                 "content": [
-                    { "type": "image_url", "image_url": { "url": frame_data_url } },
-                    { "type": "text", "text": format!("请精确定位以下目标中心点的 0..1000 坐标：{target_desc}") }
+                    { "type": "image_url", "image_url": { "url": image_url } },
+                    { "type": "text", "text": prompt_text }
                 ]
             }
         ]
@@ -535,7 +561,17 @@ pub(crate) async fn refine_click_with_27b(
     let content = body.pointer("/choices/0/message/content")?.as_str()?;
     let plans = parse_actions_from_raw(content).ok()?;
     let first = plans.first()?;
-    Some((first.x?, first.y?))
+    let (rx, ry) = (first.x?, first.y?);
+    if let Some(patch) = roi {
+        let mapped = patch.map_local_to_screen(rx, ry);
+        append_agent_log(&format!(
+            "  -> ROI refine ({}x{}, {}B): local=({rx:.0},{ry:.0}) -> screen=({:.0},{:.0})",
+            patch.pixel_width, patch.pixel_height, patch.jpeg_bytes, mapped.0, mapped.1
+        ));
+        Some(mapped)
+    } else {
+        Some((rx, ry))
+    }
 }
 
 pub(crate) async fn capture_screen_resilient(
@@ -558,6 +594,7 @@ pub(crate) async fn capture_screen_resilient_capped(
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut logged_transient = false;
     let hub = global_video_hub();
+    hub.configure(cfg);
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err("任务已被用户中断".to_string());
@@ -1105,11 +1142,14 @@ pub async fn run_http_vlm_task(
         }
         let plans = parse_actions_from_raw(&raw_content)?;
         turn.first_action_ms = Some(t0.elapsed().as_millis() as u64);
-        let norm_to_px_x = |v: f64| -> i32 {
-            ((v.clamp(0.0, 1000.0) / 1000.0) * (cap.screen_width as f64)).round() as i32
+        let mon = cap.monitor_rect();
+        let norm_to_px_x = |v: f64| -> i32 { mon.norm_to_physical(v, 0.0).0 };
+        let norm_to_px_y = |v: f64| -> i32 { mon.norm_to_physical(0.0, v).1 };
+        let norm_to_size_x = |v: f64| -> i32 {
+            ((v.clamp(0.0, 1000.0) / 1000.0) * (mon.width as f64)).round() as i32
         };
-        let norm_to_px_y = |v: f64| -> i32 {
-            ((v.clamp(0.0, 1000.0) / 1000.0) * (cap.screen_height as f64)).round() as i32
+        let norm_to_size_y = |v: f64| -> i32 {
+            ((v.clamp(0.0, 1000.0) / 1000.0) * (mon.height as f64)).round() as i32
         };
 
         let mut should_terminate_task = false;
@@ -1133,14 +1173,7 @@ pub async fn run_http_vlm_task(
             }
             let review_timer = turn.stage(Stage::Review);
             turn.outcome = "blocked";
-            if let Some(msg) = launches
-                .guard(
-                    &plan,
-                    &observed_window,
-                    (cap.screen_width, cap.screen_height),
-                )
-                .await
-            {
+            if let Some(msg) = launches.guard(&plan, &observed_window, mon).await {
                 decision.trace(job, cap.frame_id, "entry_rejected");
                 blocked_hint = msg.into();
                 if msg.contains("已停止") {
@@ -1436,10 +1469,11 @@ pub async fn run_http_vlm_task(
                     break;
                 }
                 "highlight" => {
-                    let hx = px.unwrap_or(cap.screen_width as i32 / 2);
-                    let hy = py.unwrap_or(cap.screen_height as i32 / 2);
-                    let hw = plan.width.map(norm_to_px_x).unwrap_or(140).max(40);
-                    let hh = plan.height.map(norm_to_px_y).unwrap_or(56).max(30);
+                    let (def_x, def_y) = mon.norm_to_physical(500.0, 500.0);
+                    let hx = px.unwrap_or(def_x);
+                    let hy = py.unwrap_or(def_y);
+                    let hw = plan.width.map(norm_to_size_x).unwrap_or(140).max(40);
+                    let hh = plan.height.map(norm_to_size_y).unwrap_or(56).max(30);
                     emit_overlay(
                         &app,
                         &cfg,
@@ -1642,8 +1676,9 @@ pub async fn run_http_vlm_task(
                     }
                 }
                 "scroll" => {
-                    let cx = px.unwrap_or(cap.screen_width as i32 / 2);
-                    let cy = py.unwrap_or(cap.screen_height as i32 / 2);
+                    let (def_x, def_y) = mon.norm_to_physical(500.0, 500.0);
+                    let cx = px.unwrap_or(def_x);
+                    let cy = py.unwrap_or(def_y);
                     let delta = plan.delta.unwrap_or(-3);
                     emit_overlay(
                         &app,

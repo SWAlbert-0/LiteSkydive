@@ -649,11 +649,9 @@ impl Decision {
         cap: &crate::win_native::CaptureResult,
         target: Option<(f64, f64)>,
     ) -> bool {
-        let reason = match crate::win_native::capture_signature() {
-            Ok((w, h, _)) if (w, h) != (cap.screen_width, cap.screen_height) => {
-                "resolution_changed"
-            }
-            Ok((_, _, fp)) => match self.compare_scene(&cap.fingerprint, &fp, target) {
+        let reason = match crate::win_native::capture_signature_for_monitor(cap.monitor_rect()) {
+            Ok((mon, _)) if mon != cap.monitor_rect() => "resolution_changed",
+            Ok((_, fp)) => match self.compare_scene(&cap.fingerprint, &fp, target) {
                 Some(reason) => reason,
                 None => return true,
             },
@@ -677,10 +675,10 @@ impl Decision {
             "wait" | "open_app" | "open_launcher" | "inspect" | "done"
         ) {
             None
-        } else if let Some((id, w, h, fp, cap_ms, static_ms)) =
+        } else if let Some((id, mon, fp, cap_ms, static_ms)) =
             crate::video_stream::global_video_hub().fresh_signature()
         {
-            if w != cap.screen_width || h != cap.screen_height {
+            if mon != cap.monitor_rect() {
                 Some("resolution_changed")
             } else if id < cap.frame_id
                 || !crate::video_stream::signature_is_fresh(
@@ -742,6 +740,26 @@ pub(crate) fn scene_change(
     navigation: &[(i32, i32)],
 ) -> Option<&'static str> {
     classify_change(old, new, target, navigation, true)
+}
+
+/// Equalizes only the 1-cell outer border ring (x ∈ {0,63} or y ∈ {0,39}) of a 64x40
+/// luminance signature so the pulsing Overlay edge glow does not trigger false
+/// `terminal_evidence_changed` discards when `excludeOverlayFromCapture == false`.
+/// The interior 62x38 cells (all real popups, modals, controls, and rails) remain untouched.
+pub(crate) fn mask_overlay_edge_rim(old: &[u8], new: &[u8]) -> Vec<u8> {
+    if old.len() != 2560 || new.len() != 2560 {
+        return new.to_vec();
+    }
+    let mut masked = new.to_vec();
+    for y in 0..40usize {
+        for x in 0..64usize {
+            if x == 0 || x == 63 || y == 0 || y == 39 {
+                let i = y * 64 + x;
+                masked[i] = old[i];
+            }
+        }
+    }
+    masked
 }
 
 pub(crate) fn classify_change(

@@ -648,12 +648,8 @@ impl Selection {
                 return None;
             }
             let (x, y) = crate::completion::launch_button(&terminal_ocr)?;
-            crate::win_native::point_in_window(
-                *hwnd,
-                x * cap.screen_width as i32 / 1000,
-                y * cap.screen_height as i32 / 1000,
-            )
-            .then_some((x, y))
+            let (px, py) = cap.monitor_rect().norm_to_physical(x as f64, y as f64);
+            crate::win_native::point_in_window(*hwnd, px, py).then_some((x, y))
         });
         if ui.is_none()
             && ((!restricted && wants_controls(self)) || (restricted && (extra || count < 4)))
@@ -668,15 +664,7 @@ impl Selection {
         }
         anchors.push_str(&ui.summary);
         let mut hint = self
-            .enrich(
-                window,
-                cap.screen_width,
-                cap.screen_height,
-                &mut anchors,
-                task,
-                notes,
-                ui,
-            )
+            .enrich(window, cap.monitor_rect(), &mut anchors, task, notes, ui)
             .await;
         if self.pending || self.awaiting.is_some() {
             hint.push_str(GUIDE);
@@ -696,8 +684,7 @@ impl Selection {
     async fn enrich(
         &mut self,
         window: &(isize, String),
-        w: u32,
-        h: u32,
+        mon: crate::win_native::MonitorRect,
         anchors: &mut String,
         task: &str,
         notes: &[String],
@@ -711,7 +698,7 @@ impl Selection {
         if !self.pending && self.focus.is_none() && self.awaiting.is_none() {
             return ordering.to_owned();
         }
-        let mut msg = crate::observation::regions(window.0, w, h);
+        let mut msg = crate::observation::regions(window.0, mon);
         msg.push_str(ordering);
         let layout = crate::win_native::get_window_rect(window.0).map(|rect| (window.0, rect));
         if self.layout != layout {
@@ -719,7 +706,7 @@ impl Selection {
             self.hint.clear();
             self.layout = layout;
             if self.pending && layout.is_some() {
-                self.rail = crate::observation::navigation_candidates(window.0).await;
+                self.rail = crate::observation::navigation_candidates(window.0, mon).await;
                 if !self.rail.is_empty() && matches!(self.stage, SelectionStage::Idle) {
                     self.stage = SelectionStage::DiscoveredCandidates;
                 }

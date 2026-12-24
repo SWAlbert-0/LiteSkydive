@@ -10,6 +10,10 @@ fn default_bailian_id() -> String {
     "bailian".to_string()
 }
 
+fn default_capture_monitor() -> String {
+    "primary".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderProfile {
@@ -165,6 +169,8 @@ pub struct AppConfig {
     pub active_fps: f32,
     pub capture_max_width: u32,
     pub exclude_overlay_from_capture: bool,
+    #[serde(default = "default_capture_monitor")]
+    pub capture_monitor: String, // "primary" | "active_window" | "monitor:<index>"
 
     // 3. Voice & Shortcuts
     pub wake_shortcut: String,
@@ -210,6 +216,7 @@ impl Default for AppConfig {
             active_fps: 5.0,
             capture_max_width: 1280,
             exclude_overlay_from_capture: true,
+            capture_monitor: default_capture_monitor(),
 
             wake_shortcut: "Alt+Space".to_string(),
             double_esc_emergency_stop: true,

@@ -34,7 +34,7 @@ use tauri::{
 };
 use tokio::sync::oneshot;
 use win_native::{
-    begin_native_drag, capture_primary_screen, configure_overlay_hwnd, configure_pill_hwnd,
+    begin_native_drag, configure_overlay_hwnd, configure_pill_hwnd,
     get_primary_screen_size, is_current_process_elevated, relaunch_as_admin, send_mouse_click,
     send_mouse_move, send_unicode_text, show_window_no_activate, start_global_hooks,
     update_hook_flags, CaptureResult, HookSignal,
@@ -267,7 +267,8 @@ impl AppState {
 
         if let Some(overlay) = app.get_webview_window("overlay") {
             if rt.active && !rt.privacy_shield && rt.pause_reason.is_none() {
-                let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
+                let mon = video_stream::global_video_hub().resolved_target_monitor();
+                let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture, mon);
                 let _ = overlay.show();
             } else {
                 let _ = overlay.hide();
@@ -458,13 +459,18 @@ fn get_hook_status() -> win_native::HookStatus {
     win_native::hook_status()
 }
 
+#[tauri::command]
+fn list_monitors() -> Vec<win_native::MonitorInfo> {
+    win_native::list_monitors()
+}
+
 fn setup_overlay_geometry(
     overlay: &tauri::WebviewWindow,
     exclude_from_capture: bool,
+    mon: win_native::MonitorRect,
 ) -> Result<(), String> {
-    let (sw, sh) = get_primary_screen_size();
-    let _ = overlay.set_position(PhysicalPosition::new(0, 0));
-    let _ = overlay.set_size(PhysicalSize::new(sw.max(800) as u32, sh.max(600) as u32));
+    let _ = overlay.set_position(PhysicalPosition::new(mon.x, mon.y));
+    let _ = overlay.set_size(PhysicalSize::new(mon.width.max(640), mon.height.max(480)));
     let _ = overlay.set_ignore_cursor_events(true);
     #[cfg(windows)]
     if let Ok(hwnd) = overlay.hwnd() {
@@ -507,11 +513,12 @@ fn configure_pill_layout(
 }
 
 pub async fn run_overlay_demo(app: AppHandle) -> Result<(), String> {
-    let (sw, sh) = get_primary_screen_size();
     let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+    let mon = win_native::resolve_target_monitor(&cfg.capture_monitor, None);
+    let (sw, sh) = (mon.width as i32, mon.height as i32);
 
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
+        let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture, mon);
         let _ = overlay.show();
     }
 
@@ -596,8 +603,10 @@ fn save_config(
         let mut cfg = state.config.lock().unwrap();
         *cfg = new_config.clone();
     }
+    video_stream::global_video_hub().configure(&new_config);
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = setup_overlay_geometry(&overlay, new_config.exclude_overlay_from_capture);
+        let mon = win_native::resolve_target_monitor(&new_config.capture_monitor, None);
+        let _ = setup_overlay_geometry(&overlay, new_config.exclude_overlay_from_capture, mon);
     }
     if let Some(pill) = app.get_webview_window("pill") {
         let has_confirm = state.runtime.lock().unwrap().pending_confirmation.is_some();
@@ -785,8 +794,9 @@ async fn demo_overlay(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn test_capture_screen(state: State<'_, AppState>) -> Result<CaptureResult, String> {
-    let max_w = state.config.lock().unwrap().capture_max_width;
-    capture_primary_screen(max_w)
+    let cfg = state.config.lock().unwrap().clone();
+    let mon = win_native::resolve_target_monitor(&cfg.capture_monitor, None);
+    win_native::capture_screen_for_monitor(mon, cfg.capture_max_width)
 }
 
 #[tauri::command]
@@ -1021,8 +1031,10 @@ pub fn run() {
             tray::build_tray(&handle)?;
 
             let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+            video_stream::global_video_hub().configure(&cfg);
             if let Some(overlay) = app.get_webview_window("overlay") {
-                let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture);
+                let mon = win_native::resolve_target_monitor(&cfg.capture_monitor, None);
+                let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture, mon);
             }
             if let Some(pill) = app.get_webview_window("pill") {
                 app.state::<AppState>().pill_positioned.store(true, Ordering::SeqCst);
@@ -1059,6 +1071,7 @@ pub fn run() {
             import_bailian_csv,
             get_runtime_state,
             get_hook_status,
+            list_monitors,
             window_escape_stop,
             set_active,
             start_pill_drag,

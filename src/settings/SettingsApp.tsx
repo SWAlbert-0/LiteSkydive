@@ -21,6 +21,7 @@ import type {
   CaptureResult,
   ConnectionTestResult,
   HookSignal,
+  MonitorInfo,
   ProviderProfile,
   RuntimeState,
   UsageStatsSnapshot,
@@ -294,6 +295,7 @@ export default function SettingsApp() {
 
   const [capturing, setCapturing] = useState(false);
   const [captureRes, setCaptureRes] = useState<CaptureResult | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [sendMsg, setSendMsg] = useState("");
 
   const [hookLogs, setHookLogs] = useState<string[]>([]);
@@ -323,6 +325,7 @@ export default function SettingsApp() {
     invoke<AppConfig>("get_config").then(setConfig).catch(console.error);
     invoke<RuntimeState>("get_runtime_state").then(setRuntime).catch(console.error);
     invoke<UsageStatsSnapshot>("get_usage_stats").then(setUsage).catch(console.error);
+    invoke<MonitorInfo[]>("list_monitors").then(setMonitors).catch(() => {});
 
     const u1 = listen<RuntimeState>("runtime-state", (e) => setRuntime(e.payload));
     const u2 = listen<HookSignal>("hook-signal", (e) => {
@@ -1018,6 +1021,26 @@ export default function SettingsApp() {
                 <div className="group">
                   <div className="group-label">采集参数</div>
                   <div className="group-box">
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">采集显示器</div>
+                        <div className="row-sub">支持主屏、跟随当前前台窗口所在屏或指定扩展屏</div>
+                      </div>
+                      <select
+                        className="select compact"
+                        value={config.captureMonitor || "primary"}
+                        onChange={(e) => setField("captureMonitor", e.target.value)}
+                      >
+                        <option value="primary">主显示器（默认）</option>
+                        <option value="active_window">跟随前台窗口所在显示器</option>
+                        {monitors.map((m) => (
+                          <option key={m.index} value={`monitor:${m.index}`}>
+                            {`显示器 ${m.index + 1}${m.isPrimary ? "（主）" : ""} · ${m.width}×${m.height}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">画面缩放宽度</div>

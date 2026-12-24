@@ -13,11 +13,20 @@ struct Area {
 }
 
 impl Area {
+    #[cfg(test)]
     fn crop(w: u32, h: u32, rect: (i32, i32, i32, i32), x: f64, y: f64) -> Option<Self> {
-        let (l, t, r, b) = rect;
-        let (l, t, r, b) = (l.max(0), t.max(0), r.min(w as i32), b.min(h as i32));
-        let x = (x * w as f64 / 1000.).round() as i32;
-        let y = (y * h as f64 / 1000.).round() as i32;
+        Self::crop_on_monitor(crate::win_native::MonitorRect::primary_fallback(w, h), rect, x, y)
+    }
+    fn crop_on_monitor(
+        mon: crate::win_native::MonitorRect,
+        rect: (i32, i32, i32, i32),
+        x: f64,
+        y: f64,
+    ) -> Option<Self> {
+        let (l, t, r, b) = mon.clip_window_local(rect)?;
+        let (l, t, r, b) = (l as i32, t as i32, r as i32, b as i32);
+        let x = (x * mon.width as f64 / 1000.).round() as i32;
+        let y = (y * mon.height as f64 / 1000.).round() as i32;
         if !(l..r).contains(&x) || !(t..b).contains(&y) {
             return None;
         }
@@ -70,8 +79,9 @@ pub async fn inspect(hwnd: isize, x: f64, y: f64) -> Option<Patch> {
             return None;
         }
         let rect = crate::win_native::get_window_rect(hwnd)?;
-        let (w, h, pixels) = crate::win_native::primary_pixels().ok()?;
-        let area = Area::crop(w, h, rect, x, y)?;
+        let mon = crate::win_native::resolve_window_monitor(hwnd);
+        let (w, h, pixels) = crate::win_native::capture_monitor_pixels(mon).ok()?;
+        let area = Area::crop_on_monitor(mon, rect, x, y)?;
         let screen = RgbaImage::from_raw(w, h, pixels)?;
         let patch =
             imageops::crop_imm(&screen, area.left, area.top, area.width, area.height).to_image();
@@ -110,15 +120,15 @@ pub async fn inspect(_: isize, _: f64, _: f64) -> Option<Patch> {
     None
 }
 
-pub fn regions(hwnd: isize, w: u32, h: u32) -> String {
-    let Some((l, t, r, b)) = crate::win_native::get_window_rect(hwnd) else {
+pub fn regions(hwnd: isize, mon: crate::win_native::MonitorRect) -> String {
+    let Some(rect) = crate::win_native::get_window_rect(hwnd) else {
         return String::new();
     };
-    if w == 0 || h == 0 || r <= l || b <= t {
+    let Some((l, t, r, b)) = mon.clip_window_local(rect) else {
         return String::new();
-    }
-    let xx = |n: i32| (n * 1000 / w as i32).clamp(0, 1000);
-    let yy = |n: i32| (n * 1000 / h as i32).clamp(0, 1000);
+    };
+    let xx = |n: u32| (n * 1000 / mon.width.max(1)).clamp(0, 1000);
+    let yy = |n: u32| (n * 1000 / mon.height.max(1)).clamp(0, 1000);
     format!("\n前台窗口整屏坐标 ({},{}) 至 ({},{})。区分导航、展示、操作区；先从重复控件中定位选中框，再逐个悬停候选项。展示区文字只能辅助定位，勿当成当前对象。",xx(l),yy(t),xx(r),yy(b))
 }
 
@@ -134,6 +144,19 @@ mod tests {
         assert!(Area::crop(2560, 1600, rect, 23., 675.).is_none());
         let b = Area::crop(2560, 1600, rect, 870., 830.).unwrap();
         assert_eq!((b.left + b.width, b.top + b.height), (2240, 1340));
+
+        // Negative-X secondary monitor (-1920..0, 1920x1080) with window at (-1720, 100, -120, 980)
+        let left_mon = crate::win_native::MonitorRect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let sec_rect = (-1720, 100, -120, 980);
+        let c = Area::crop_on_monitor(left_mon, sec_rect, 500., 500.).unwrap();
+        assert_eq!(c.left, 660);
+        assert_eq!(c.top, 435);
+        assert_eq!(c.map(500, 500, left_mon.width, left_mon.height), (500, 500));
     }
     #[test]
     fn never_compare_different_windows() {
@@ -235,24 +258,19 @@ pub(crate) fn eval_patch(hwnd: isize, anchors: String) -> Patch {
     }
 }
 
-pub async fn navigation_candidates(hwnd: isize) -> Vec<(i32, i32)> {
+pub async fn navigation_candidates(hwnd: isize, mon: crate::win_native::MonitorRect) -> Vec<(i32, i32)> {
     tokio::task::spawn_blocking(move || {
-        let (l, t, r, b) = crate::win_native::get_window_rect(hwnd)?;
-        let (w, h, pixels) = crate::win_native::primary_pixels().ok()?;
-        if l < 0 || t < 0 || r <= l || b <= t || r as u32 > w || b as u32 > h {
+        let rect = crate::win_native::get_window_rect(hwnd)?;
+        let (l, t, r, b) = mon.clip_window_local(rect)?;
+        let (w, h, pixels) = crate::win_native::capture_monitor_pixels(mon).ok()?;
+        if r > w || b > h {
             return None;
         }
         let image = RgbaImage::from_raw(w, h, pixels)?;
-        let window = imageops::crop_imm(&image, l as u32, t as u32, (r - l) as u32, (b - t) as u32)
-            .to_image();
+        let window = imageops::crop_imm(&image, l, t, r - l, b - t).to_image();
         let points = rail(&window)
             .into_iter()
-            .map(|(x, y)| {
-                (
-                    ((x + l as u32) * 1000 / w) as i32,
-                    ((y + t as u32) * 1000 / h) as i32,
-                )
-            })
+            .map(|(x, y)| (((x + l) * 1000 / w) as i32, ((y + t) * 1000 / h) as i32))
             .collect();
         (crate::selection::foreground().0 == hwnd).then_some(points)
     })

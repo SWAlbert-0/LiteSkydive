@@ -464,7 +464,7 @@ impl LaunchState {
         &mut self,
         plan: &AgentActionPlan,
         window: &(isize, String),
-        size: (u32, u32),
+        mon: crate::win_native::MonitorRect,
     ) -> Option<&'static str> {
         if self.goal.is_none() && self.loading.is_none() && !self.progress.probing {
             return None;
@@ -478,10 +478,7 @@ impl LaunchState {
         {
             if let (Some(name), Some((x, y))) = (self.goal.clone(), plan.x.zip(plan.y)) {
                 let hwnd = window.0;
-                let point = (
-                    (x * size.0 as f64 / 1000.).round() as i32,
-                    (y * size.1 as f64 / 1000.).round() as i32,
-                );
+                let point = mon.norm_to_physical(x, y);
                 verified_result = matches!(
                     tokio::time::timeout(
                         Duration::from_millis(350),
