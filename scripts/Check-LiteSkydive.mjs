@@ -121,8 +121,8 @@ async function main(args) {
     return true
   }
   const checks = [frontend(), backend()]
-  if (full || files.some(file => file.startsWith('scripts/Check-LiteSkydive'))) {
-    checks.push(execute('Check runner tests', process.execPath, ['--test', '--test-reporter=dot', 'scripts/Check-LiteSkydive.test.mjs']))
+  if (full || files.some(file => file.startsWith('scripts/Check-LiteSkydive') || file.startsWith('scripts/Bench-LiteSkydive'))) {
+    checks.push(execute('Check runner & bench tests', process.execPath, ['--test', '--test-reporter=dot', 'scripts/Check-LiteSkydive.test.mjs', 'scripts/Bench-LiteSkydive.test.mjs']))
   }
   if (mode === '--changed' && !selected.rust && !selected.ui) {
     checks.push(execute('Documentation whitespace', 'git', ['diff', '--check', 'HEAD', '--']))
