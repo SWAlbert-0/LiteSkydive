@@ -671,6 +671,7 @@ pub async fn run_realtime_stream_task(
     let mut scroll_epochs = crate::interaction::ScrollEpochTracker::default();
     let mut idle_turns = 0;
     let mut discarded = 0u32;
+    let mut done_rejections: u8 = 0;
     'observe: while effective_step < max_effective_steps {
         if discarded >= 8 {
             final_summary = "连续多次画面或指令变化，已停止执行旧操作。".into();
@@ -728,6 +729,7 @@ pub async fn run_realtime_stream_task(
             consecutive_stuck_waits = 0;
             total_wait_ms = 0;
             same_spot_clicks = 0;
+            done_rejections = 0;
             guard = Default::default();
             failed_click_spots.clear();
             last_click_norm = None;
@@ -786,6 +788,7 @@ pub async fn run_realtime_stream_task(
                 consecutive_no_change = 0;
                 if diff >= 0.05 {
                     failed_click_spots.clear();
+                    guard.clear_hits();
                 }
             }
         }
@@ -1613,7 +1616,9 @@ pub async fn run_realtime_stream_task(
                         plan.y = Some(y);
                     }
                 }
-                if guard.reject(x, y, alt, same_spot_clicks >= repeat_threshold) {
+                let repeated_click = same_spot_clicks >= repeat_threshold
+                    || guard.spot_hits(x, y, alt) >= repeat_threshold;
+                if guard.reject(x, y, alt, repeated_click) {
                     append_agent_log(&format!("HARD-BLOCKED click ({x},{y}) alt={alt}"));
                     rejected = Some("点击已拦截，改用已知快捷键或其他交互方式，禁止再试相同操作");
                 }
@@ -1635,6 +1640,7 @@ pub async fn run_realtime_stream_task(
                         &history_summary,
                         &ocr_ctx,
                         &observed_window,
+                        mon,
                         batch_idx > 0,
                     )
                     .await
@@ -1663,6 +1669,40 @@ pub async fn run_realtime_stream_task(
                             verified_revision = Some(job.revision.load(Ordering::SeqCst))
                         }
                         crate::completion::Verdict::Reobserve => reobserve!(),
+                        crate::completion::Verdict::Rejected {
+                            diagnosis,
+                            next_action,
+                        } => {
+                            done_rejections = done_rejections.saturating_add(1);
+                            if crate::completion::should_continue_after_done_rejection(
+                                done_rejections,
+                            ) {
+                                let next_hint = next_action
+                                    .as_ref()
+                                    .map(|a| {
+                                        format!(
+                                            "；建议下一步：{}({:?},{:?})",
+                                            a.action, a.x, a.y
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                selection.rollback_input();
+                                extra_tactical_warning = format!(
+                                    "\n⚠【终态复核未通过，任务尚未完成（第{done_rejections}次驳回）】{diagnosis}{next_hint}。请立即继续操作完成用户目标，切勿重复调用 gui_done！"
+                                );
+                                results[batch_idx] = Some(format!("done_rejected: {diagnosis}"));
+                                turn.outcome = "blocked";
+                                append_agent_log(&format!(
+                                    "  -> done rejected (#{done_rejections}), continuing task: {diagnosis}"
+                                ));
+                                break;
+                            } else {
+                                final_summary = format!("完成情况未核实，已停止：{diagnosis}");
+                                turn.outcome = "unverified";
+                                should_terminate_task = true;
+                                break;
+                            }
+                        }
                         crate::completion::Verdict::Unverified(why) => {
                             final_summary = format!("完成情况未核实，已停止：{why}");
                             turn.outcome = "unverified";
@@ -1727,6 +1767,9 @@ pub async fn run_realtime_stream_task(
                 consecutive_animated_waits = 0;
                 total_wait_ms = 0;
                 did_non_wait_action = true;
+                if plan.action != "done" {
+                    done_rejections = 0;
+                }
             }
             if !matches!(
                 plan.action.as_str(),
@@ -2008,6 +2051,9 @@ pub async fn run_realtime_stream_task(
                             reobserve!();
                         }
                         turn.input_succeeded();
+                    }
+                    if mode == "agent" {
+                        guard.note_click(norm_x, norm_y, alt_hold);
                     }
                     emit_overlay(
                         &app,

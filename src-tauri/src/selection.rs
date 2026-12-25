@@ -1077,6 +1077,23 @@ impl Selection {
                 .is_some_and(|(x, y)| (x - bx as f64).hypot(y - by as f64) < 18.)
     }
 
+    pub(crate) fn is_os_taskbar_switch_click(
+        &self,
+        plan: &AgentActionPlan,
+        task: &str,
+        notes: &[String],
+        point_on_taskbar: bool,
+    ) -> bool {
+        point_on_taskbar
+            && self.awaiting.is_none()
+            && !crate::completion::launcher_only(task, notes)
+            && matches!(plan.action.as_str(), "click" | "left_click" | "leftclick")
+            && plan.button.as_deref().unwrap_or("left") == "left"
+            && !plan.double_click.unwrap_or(false)
+            && !plan.alt_click.unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn check(
         &mut self,
         plan: &AgentActionPlan,
@@ -1089,6 +1106,7 @@ impl Selection {
         history: &[String],
         anchors: &str,
         window: &(isize, String),
+        mon: crate::win_native::MonitorRect,
         stale: bool,
     ) -> bool {
         let navigation_probe = plan.action == "click"
@@ -1106,7 +1124,11 @@ impl Selection {
             // LaunchState already verified this is the one permitted system search.
             return !stale && decision.current(job);
         }
-        let check = self.check_with(
+        let point_on_taskbar = plan.x.zip(plan.y).is_some_and(|(x, y)| {
+            let (px, py) = mon.norm_to_physical(x, y);
+            crate::win_native::is_taskbar_point(px, py)
+        });
+        let check = self.check_with_taskbar(
             plan,
             task,
             notes,
@@ -1114,6 +1136,7 @@ impl Selection {
             anchors,
             window,
             stale,
+            point_on_taskbar,
             foreground,
             crate::observation::inspect,
             |action| {
@@ -1135,7 +1158,47 @@ impl Selection {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn check_with<Ffg, Finspect, FutInspect, Fvision, FutVision>(
+        &mut self,
+        plan: &AgentActionPlan,
+        task: &str,
+        notes: &[String],
+        history: &[String],
+        anchors: &str,
+        window: &(isize, String),
+        stale: bool,
+        foreground_fn: Ffg,
+        local_inspect_fn: Finspect,
+        vision_inspect_fn: Fvision,
+        emit_log: bool,
+    ) -> bool
+    where
+        Ffg: Fn() -> (isize, String),
+        Finspect: Fn(isize, f64, f64) -> FutInspect,
+        FutInspect: std::future::Future<Output = Option<crate::observation::Patch>>,
+        Fvision: Fn(&str) -> FutVision,
+        FutVision: std::future::Future<Output = Result<Value, String>>,
+    {
+        self.check_with_taskbar(
+            plan,
+            task,
+            notes,
+            history,
+            anchors,
+            window,
+            stale,
+            false,
+            foreground_fn,
+            local_inspect_fn,
+            vision_inspect_fn,
+            emit_log,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn check_with_taskbar<Ffg, Finspect, FutInspect, Fvision, FutVision>(
         &mut self,
         plan: &AgentActionPlan,
         task: &str,
@@ -1144,6 +1207,7 @@ impl Selection {
         anchors: &str,
         window: &(isize, String),
         stale: bool,
+        point_on_taskbar: bool,
         foreground_fn: Ffg,
         local_inspect_fn: Finspect,
         vision_inspect_fn: Fvision,
@@ -1304,6 +1368,15 @@ impl Selection {
             self.refusals += 1;
             self.hint = "\n已经发起启动，先验证实际窗口，不能重复点击。".into();
             return false;
+        }
+        if self.is_os_taskbar_switch_click(plan, task, notes, point_on_taskbar) {
+            if stale || foreground_fn() != *window {
+                self.hint = "\n画面已过期，重新观察后再点击任务栏。".into();
+                self.refusals += 1;
+                return false;
+            }
+            log("[selection] allowed OS taskbar click (bypassing in-app launcher verification)");
+            return true;
         }
         if !self.pending && !launch {
             return true;
@@ -2111,5 +2184,89 @@ mod tests {
         assert!(gate.candidate.is_some());
         gate.bind_context(1, 2);
         assert!(gate.candidate.is_none());
+    }
+
+    #[tokio::test]
+    async fn os_taskbar_click_bypasses_in_app_launcher_verification_unless_awaiting_or_launcher_only()
+    {
+        let mut gate = Selection::default();
+        let win = (7isize, "LiteSkydive - IDE".to_string());
+        let plan = crate::agent::parse_actions_from_raw(
+            r#"{"action":"click","x":594,"y":976,"reason":"点击任务栏上的Chrome图标，启动或切换到浏览器"}"#,
+        )
+        .unwrap()
+        .remove(0);
+
+        let vision_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vc = vision_called.clone();
+        let allowed = gate
+            .check_with_taskbar(
+                &plan,
+                "查看我的订阅额度还剩多少",
+                &[],
+                &[],
+                "",
+                &win,
+                false,
+                true,
+                || win.clone(),
+                |_, _, _| async { None },
+                move |_| {
+                    let vc = vc.clone();
+                    async move {
+                        vc.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(serde_json::json!({"kind":"unknown","evidence":"点击坐标位于底部任务栏"}))
+                    }
+                },
+                false,
+            )
+            .await;
+        assert!(allowed, "OS taskbar icon click must not be killed by in-app launcher verification");
+        assert!(
+            !vision_called.load(std::sync::atomic::Ordering::SeqCst),
+            "OS taskbar click should bypass in-app vision verification"
+        );
+
+        // When NOT on the OS taskbar, the same launch-intent click still goes through vision.
+        let non_taskbar_allowed = gate
+            .check_with_taskbar(
+                &plan,
+                "查看我的订阅额度还剩多少",
+                &[],
+                &[],
+                "",
+                &win,
+                false,
+                false,
+                || win.clone(),
+                |_, _, _| async { None },
+                |_| async {
+                    Ok(serde_json::json!({"kind":"unknown","evidence":"点击坐标位于非按钮区域"}))
+                },
+                false,
+            )
+            .await;
+        assert!(!non_taskbar_allowed);
+
+        // When launcher_only is requested, even a taskbar click must still obey launcher_only guard.
+        let mut launcher_gate = Selection::default();
+        launcher_gate.require_selection();
+        let blocked_for_launcher_only = launcher_gate
+            .check_with_taskbar(
+                &plan,
+                "只打开启动器",
+                &[],
+                &[],
+                "",
+                &win,
+                false,
+                true,
+                || win.clone(),
+                |_, _, _| async { None },
+                |_| async { Ok(serde_json::json!({"kind":"unknown"})) },
+                false,
+            )
+            .await;
+        assert!(!blocked_for_launcher_only);
     }
 }

@@ -16,7 +16,7 @@ pub(super) enum Discovery {
 impl Discovery {
     pub(super) fn from_target(target: &Target) -> Self {
         match target {
-            Target::Window(..) => Self::Window,
+            Target::Window(..) | Target::ProcessWindow(..) => Self::Window,
             Target::Loading => Self::Running,
             Target::Shortcut(..) => Self::Shortcut,
         }

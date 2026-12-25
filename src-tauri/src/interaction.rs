@@ -2,12 +2,43 @@
 #[derive(Default)]
 pub struct ClickGuard {
     blocked: Vec<(f64, f64, bool)>,
+    hits: Vec<(f64, f64, bool, usize)>,
     refusals: usize,
 }
 
 impl ClickGuard {
     pub fn switch_required(&self) -> bool {
         self.blocked.iter().filter(|p| !p.2).count() >= 2
+    }
+
+    /// Tracks total clicks per 32-unit neighborhood (catching A <-> B ping-pong loops
+    /// where consecutive clicks never hit the same spot twice in a row).
+    pub fn note_click(&mut self, x: f64, y: f64, alt: bool) {
+        if let Some(slot) = self
+            .hits
+            .iter_mut()
+            .find(|(a, b, m, _)| *m == alt && (x - *a).hypot(y - *b) < 32.)
+        {
+            slot.3 += 1;
+        } else {
+            if self.hits.len() >= 16 {
+                self.hits.remove(0);
+            }
+            self.hits.push((x, y, alt, 1));
+        }
+    }
+
+    pub fn spot_hits(&self, x: f64, y: f64, alt: bool) -> usize {
+        self.hits
+            .iter()
+            .filter(|(a, b, m, _)| *m == alt && (x - *a).hypot(y - *b) < 32.)
+            .map(|(_, _, _, c)| *c)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
     }
 
     pub fn reject(&mut self, x: f64, y: f64, alt: bool, repeated: bool) -> bool {
@@ -106,6 +137,30 @@ mod tests {
         assert!(!g.reject(789., 42., true, false));
         assert!(g.reject(789., 42., true, true));
         assert!(g.exhausted());
+    }
+
+    #[test]
+    fn ping_pong_alternating_clicks_are_caught_by_click_guard() {
+        let mut g = ClickGuard::default();
+        let a = (36., 915.);
+        let b = (104., 915.);
+        // Round 1: A -> B
+        assert!(!g.reject(a.0, a.1, false, g.spot_hits(a.0, a.1, false) >= 2));
+        g.note_click(a.0, a.1, false);
+        assert!(!g.reject(b.0, b.1, false, g.spot_hits(b.0, b.1, false) >= 2));
+        g.note_click(b.0, b.1, false);
+        // Round 2: A -> B (still allowed once more)
+        assert!(!g.reject(a.0, a.1, false, g.spot_hits(a.0, a.1, false) >= 2));
+        g.note_click(a.0, a.1, false);
+        assert!(!g.reject(b.0, b.1, false, g.spot_hits(b.0, b.1, false) >= 2));
+        g.note_click(b.0, b.1, false);
+        // Round 3: A and B are now both caught as repeated even though they alternated!
+        assert!(g.reject(a.0, a.1, false, g.spot_hits(a.0, a.1, false) >= 2));
+        assert!(g.reject(b.0, b.1, false, g.spot_hits(b.0, b.1, false) >= 2));
+        assert!(g.switch_required());
+        // Meaningful screen transition clears per-spot visit history
+        g.clear_hits();
+        assert_eq!(g.spot_hits(a.0, a.1, false), 0);
     }
 
     #[test]

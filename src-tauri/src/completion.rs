@@ -11,7 +11,15 @@ use crate::{
 pub(crate) enum Verdict {
     Verified,
     Reobserve,
+    Rejected {
+        diagnosis: String,
+        next_action: Option<crate::agent::AgentActionPlan>,
+    },
     Unverified(String),
+}
+
+pub(crate) fn should_continue_after_done_rejection(rejections: u8) -> bool {
+    rejections <= 2
 }
 
 pub(crate) fn launcher_only(task: &str, notes: &[String]) -> bool {
@@ -187,6 +195,50 @@ fn same_outcome(old: &str, new: &str, old_fp: &[u8], new_fp: &[u8]) -> bool {
     same_outcome_with_options(old, new, old_fp, new_fp, false).is_ok()
 }
 
+fn normalized_labels(ocr: &str) -> Vec<String> {
+    let mut out: Vec<String> = labels(ocr)
+        .into_iter()
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn char_bag_dice(a: &[String], b: &[String]) -> f64 {
+    let mut counts_a: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    let mut total_a = 0usize;
+    for s in a {
+        for c in s.chars() {
+            *counts_a.entry(c).or_insert(0) += 1;
+            total_a += 1;
+        }
+    }
+    let mut total_b = 0usize;
+    let mut overlap = 0usize;
+    for s in b {
+        for c in s.chars() {
+            total_b += 1;
+            if let Some(rem) = counts_a.get_mut(&c) {
+                if *rem > 0 {
+                    *rem -= 1;
+                    overlap += 1;
+                }
+            }
+        }
+    }
+    if total_a + total_b == 0 {
+        return 1.0;
+    }
+    (2.0 * overlap as f64) / ((total_a + total_b) as f64)
+}
+
 fn same_outcome_with_options(
     old: &str,
     new: &str,
@@ -205,7 +257,7 @@ fn same_outcome_with_options(
         return Err(delta);
     }
     // Reject small but semantically significant page changes missed by the coarse fingerprint.
-    let (a, b) = (labels(old), labels(new));
+    let (a, b) = (normalized_labels(old), normalized_labels(new));
     if a.is_empty() || b.is_empty() {
         return if old_fp == cmp_fp && a == b {
             Ok(())
@@ -214,11 +266,25 @@ fn same_outcome_with_options(
         };
     }
     let same = a.iter().filter(|label| b.contains(label)).count();
-    if same * 4 >= a.len().max(b.len()) * 3 {
-        Ok(())
-    } else {
-        Err("ocr_labels_changed")
+    let max_len = a.len().max(b.len());
+    if same * 4 >= max_len * 3 {
+        return Ok(());
     }
+    // WinRT OCR across DXGI vs GDI captures on HiDPI displays can introduce 1-char noise
+    // (e.g. "条款" -> "东款") or split/merge lines on an otherwise identical static screen.
+    // Once `scene_change` already confirmed no layout/modal transition, check character-bag
+    // Dice similarity on multi-label screens so single-character OCR jitter never deadlocks `done`,
+    // while genuine page switches or new dialogs still fail cleanly.
+    let min_len = a.len().min(b.len());
+    let total_chars: usize = a.iter().map(|s| s.chars().count()).sum::<usize>();
+    if min_len >= 3
+        && total_chars >= 12
+        && crate::win_native::frame_diff_ratio(old_fp, cmp_fp) < 0.025
+        && char_bag_dice(&a, &b) >= 0.78
+    {
+        return Ok(());
+    }
+    Err("ocr_labels_changed")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,12 +322,24 @@ pub(crate) async fn verify(
         }
         match review {
             Some(a) if a.completed && a.action.as_ref().is_some_and(|p| p.action == "done") => (),
-            Some(a) => return Verdict::Unverified(a.diagnosis),
+            Some(a) => {
+                return Verdict::Rejected {
+                    diagnosis: a.diagnosis,
+                    next_action: a.action,
+                }
+            }
             None => return Verdict::Unverified("视觉复核不可用".into()),
         }
     }
-    // Read live pixels on the same monitor, even if the stream has only a stale static frame after a long review.
-    let width = cfg.capture_max_width;
+    // Read live pixels on the same monitor at the exact same OCR source width as `cap`
+    // so DXGI and GDI downsampling stay bit-identical on static screens.
+    let width = if cap.source.1 > 0 {
+        cap.source.1
+    } else if cfg.capture_max_width == 0 {
+        1280
+    } else {
+        cfg.capture_max_width
+    };
     let mon = cap.monitor_rect();
     let Ok(Ok((live, text))) = tokio::task::spawn_blocking(move || {
         let live = capture_screen_for_monitor(mon, width)?;
@@ -298,10 +376,19 @@ pub(crate) async fn verify(
         same_outcome_with_options(ocr, &text, &cap.fingerprint, &live.fingerprint, mask_overlay_rim)
     };
     if let Err(why) = outcome_check {
+        let fp_diff = crate::win_native::frame_diff_ratio(&cap.fingerprint, &live.fingerprint);
+        let a = normalized_labels(ocr);
+        let b = normalized_labels(&text);
+        let line_same = a.iter().filter(|x| b.contains(x)).count();
+        let char_sim = char_bag_dice(&a, &b);
         decision.trace(
             job,
             cap.frame_id,
-            &format!("discard=terminal_evidence_changed reason={why}"),
+            &format!(
+                "discard=terminal_evidence_changed reason={why} fp_diff={fp_diff:.4} ocr_lines={line_same}/({},{}) char_sim={char_sim:.3}",
+                a.len(),
+                b.len()
+            ),
         );
         return Verdict::Reobserve;
     }
@@ -412,5 +499,33 @@ mod tests {
 
         // OCR drift MUST still fail even with rim mask enabled
         assert!(same_outcome_with_options(ok, "「404 Not Found」(400,300)", &a, &rim_pulsed, true).is_err());
+    }
+
+    #[test]
+    fn dense_static_page_tolerates_minor_ocr_whitespace_and_jitter_but_rejects_page_switch() {
+        let fp = vec![42u8; 2560];
+        let old = "「用量与模型」(100,100) 「5 小时额度」(120,200) 「周额度」(120,260) 「积分余额」(120,320) 「当前套餐」(120,380) 「MiniMax Code」(80,40) 「设置」(40,900) 「02:19」(960,980)";
+        // Same static screen: whitespace split ("5小时额度"), case diff ("Minimax Code"), clock tick ("02:20"), one extra line
+        let jitter = "「用量与模型」(100,100) 「5小时额度」(120,200) 「周额度」(120,260) 「积分余额」(120,320) 「当前套餐」(120,380) 「Minimax Code」(80,40) 「设置」(40,900) 「02:20」(960,980) 「刷新」(800,120)";
+        assert!(same_outcome_with_options(old, jitter, &fp, &fp, false).is_ok());
+
+        // Real page switch to unrelated content must STILL be rejected
+        let switched = "「登录账号」(400,200) 「手机号」(400,280) 「验证码」(400,340) 「立即登录」(400,420) 「注册」(400,480) 「隐私协议」(400,540)";
+        assert!(same_outcome_with_options(old, switched, &fp, &fp, false).is_err());
+
+        // Single-char DXGI vs GDI WinRT OCR noise across many lines (exact line overlap < 50%,
+        // fp_diff ~0.008) must pass via character-bag Dice similarity (>= 0.78)
+        let mut slight_fp = fp.clone();
+        for px in slight_fp.iter_mut() {
+            *px = px.saturating_add(2); // diff ~ 2/255 = 0.0078
+        }
+        let noisy_dxgi = "「用量与模型页面详情」(100,100) 「当前套餐M Plan」(120,200) 「5小时限额剩余100%」(120,260) 「周限额剩余100%」(120,320) 「积分余额明细」(120,380)";
+        let noisy_gdi = "「用量与模型页面详清」(100,100) 「当前套餮M Plan」(120,200) 「5小时限额刺余100%」(120,260) 「周限额剩余100%」(120,320) 「积分余额明绷」(120,380)";
+        assert!(same_outcome_with_options(noisy_dxgi, noisy_gdi, &fp, &slight_fp, false).is_ok());
+
+        // Premature done rejection allows up to 2 actionable retries, then stops
+        assert!(should_continue_after_done_rejection(1));
+        assert!(should_continue_after_done_rejection(2));
+        assert!(!should_continue_after_done_rejection(3));
     }
 }

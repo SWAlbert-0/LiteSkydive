@@ -1421,6 +1421,18 @@ pub fn spawn_distill_successful_trajectory(
     });
 }
 
+/// Prevents doomed supervisor retries when the first attempt consumed most of the budget
+/// (e.g., a 16.5s truncated thinking response inside a 20s total budget).
+pub(crate) fn has_supervisor_retry_budget(
+    total_budget: Duration,
+    total_elapsed: Duration,
+    last_attempt: Duration,
+) -> bool {
+    let remaining = total_budget.saturating_sub(total_elapsed);
+    let needed = last_attempt.max(Duration::from_secs(3));
+    remaining >= needed
+}
+
 /// Slow-Brain Visual Supervisor (Escalation):
 /// Called ONLY when the fast `omni-realtime` cerebellum loops, oscillates, or stalls.
 /// Uses high-precision `qwen3.8-27b` (2.5px avg error) + local OCR anchors to accurately identify
@@ -1535,11 +1547,13 @@ pub async fn consult_vision_supervisor(
     }
 
     let mut retried = false;
+    let total_budget = Duration::from_secs(20);
     let obj = loop {
-        let Some(remaining) = Duration::from_secs(20).checked_sub(t0.elapsed()) else {
+        let Some(remaining) = total_budget.checked_sub(t0.elapsed()) else {
             fail("review budget exhausted");
             return None;
         };
+        let attempt_start = Instant::now();
         let mut req = client.post(&url).timeout(remaining).json(&payload);
         if !ep.api_key.is_empty() {
             req = req.bearer_auth(&ep.api_key);
@@ -1575,7 +1589,19 @@ pub async fn consult_vision_supervisor(
             Ok(parsed) => break parsed,
             Err(why) => {
                 fail(why);
-                if retried || why == "内容受限" {
+                let attempt_elapsed = attempt_start.elapsed();
+                if retried
+                    || why == "内容受限"
+                    || !has_supervisor_retry_budget(total_budget, t0.elapsed(), attempt_elapsed)
+                {
+                    if !retried && why != "内容受限" {
+                        append_agent_log(&format!(
+                            "[supervisor] skipping doomed retry (elapsed={}ms, last_attempt={}ms, budget={}ms)",
+                            t0.elapsed().as_millis(),
+                            attempt_elapsed.as_millis(),
+                            total_budget.as_millis()
+                        ));
+                    }
                     return None;
                 }
                 retried = true;
@@ -1946,5 +1972,28 @@ mod tests {
             super::resolve_playbook_key(&books, Some("SharedAlias"), None),
             None
         );
+    }
+
+    #[test]
+    fn supervisor_skips_doomed_retry_when_remaining_budget_is_smaller_than_first_attempt() {
+        let budget = std::time::Duration::from_secs(20);
+        // 16.5s first attempt leaves only 3.5s -> doomed retry must be skipped
+        assert!(!super::has_supervisor_retry_budget(
+            budget,
+            std::time::Duration::from_millis(16_500),
+            std::time::Duration::from_millis(16_500),
+        ));
+        // 2.0s fast truncation leaves 18.0s (>= 3.0s) -> retry is worthwhile
+        assert!(super::has_supervisor_retry_budget(
+            budget,
+            std::time::Duration::from_millis(2_000),
+            std::time::Duration::from_millis(2_000),
+        ));
+        // Already near budget end -> skip even if last attempt was tiny
+        assert!(!super::has_supervisor_retry_budget(
+            budget,
+            std::time::Duration::from_millis(18_500),
+            std::time::Duration::from_millis(500),
+        ));
     }
 }

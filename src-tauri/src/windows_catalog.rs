@@ -6,14 +6,17 @@ use std::{
 use windows::{
     core::{Interface, PCWSTR},
     Win32::{
-        Foundation::{HWND, POINT},
+        Foundation::{BOOL, HWND, LPARAM, POINT, RECT},
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
             COINIT_MULTITHREADED, STGM_READ,
         },
         UI::{
             Shell::{IShellLinkW, ShellLink},
-            WindowsAndMessaging::{FindWindowExW, GetClassNameW, IsIconic, IsWindowVisible},
+            WindowsAndMessaging::{
+                EnumWindows, FindWindowExW, GetClassNameW, GetWindowRect, IsIconic,
+                IsWindowVisible,
+            },
         },
     },
 };
@@ -114,6 +117,59 @@ pub(super) fn exact_window(name: &str) -> Result<Option<(isize, bool)>, String> 
         found = Some((hwnd.0 as isize, unsafe { IsIconic(hwnd) }.as_bool()));
     }
     Ok(found)
+}
+
+pub(super) fn window_matches_process(id: isize, exe_name: &str) -> bool {
+    if id == 0
+        || is_shell_window(id)
+        || is_search(id)
+        || !unsafe { IsWindowVisible(HWND(id as *mut _)) }.as_bool()
+    {
+        return false;
+    }
+    image_path(id)
+        .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+        .is_some_and(|name| name.eq_ignore_ascii_case(exe_name))
+}
+
+/// Finds the top-most (most recently active in Z-order) visible or minimized main window
+/// belonging to an already-running process executable name (e.g. `chrome.exe`).
+/// Skips shell windows, search windows, and tiny hidden/helper windows.
+pub(super) fn window_for_process(exe_name: &str) -> Option<(isize, bool)> {
+    struct SearchCtx<'a> {
+        exe_name: &'a str,
+        found: Option<(isize, bool)>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx<'_>);
+        let id = hwnd.0 as isize;
+        if !window_matches_process(id, ctx.exe_name) {
+            return BOOL(1);
+        }
+        let iconic = IsIconic(hwnd).as_bool();
+        if !iconic {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return BOOL(1);
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width < 120 || height < 80 {
+                return BOOL(1);
+            }
+        }
+        ctx.found = Some((id, iconic));
+        BOOL(0)
+    }
+
+    let mut ctx = SearchCtx {
+        exe_name,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut SearchCtx<'_> as isize));
+    }
+    ctx.found
 }
 
 fn executable_target(path: &Path, args: &str) -> bool {

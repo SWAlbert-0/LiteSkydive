@@ -116,19 +116,11 @@ pub(crate) fn safe_foreground(hwnd: isize) -> bool {
 #[derive(Debug)]
 enum Target {
     Window(isize, bool),
+    ProcessWindow(isize, bool, String),
     Loading,
     Shortcut(PathBuf, PathBuf, String),
 }
-fn resolve(name: &str) -> Result<Target, Discovery> {
-    if !valid_name(name) {
-        return Err(Discovery::Unknown);
-    }
-    if let Some((id, min)) = catalog::exact_window(name).map_err(|_| Discovery::Ambiguous)? {
-        return Ok(Target::Window(id, min));
-    }
-    if find_running_target_process(name).is_some() {
-        return Ok(Target::Loading);
-    }
+fn resolve_shortcuts(name: &str) -> Result<Option<Target>, Discovery> {
     let mut result = None;
     for path in catalog::shortcut_paths(name) {
         let Some((exe, args)) = catalog::shortcut_target(&path) else {
@@ -142,7 +134,38 @@ fn resolve(name: &str) -> Result<Target, Discovery> {
             result = Some(Target::Shortcut(path, exe, args));
         }
     }
-    result.ok_or(Discovery::Missing)
+    Ok(result)
+}
+fn choose_running_target(
+    window: Option<(isize, bool)>,
+    exe: String,
+    shortcut: Option<Target>,
+) -> Target {
+    if let Some((id, min)) = window {
+        Target::ProcessWindow(id, min, exe)
+    } else if let Some(sc) = shortcut {
+        sc
+    } else {
+        Target::Loading
+    }
+}
+fn resolve(name: &str) -> Result<Target, Discovery> {
+    if !valid_name(name) {
+        return Err(Discovery::Unknown);
+    }
+    if let Some((id, min)) = catalog::exact_window(name).map_err(|_| Discovery::Ambiguous)? {
+        return Ok(Target::Window(id, min));
+    }
+    if let Some(exe) = find_running_target_process(name) {
+        let window = catalog::window_for_process(&exe);
+        let shortcut = if window.is_none() {
+            resolve_shortcuts(name)?
+        } else {
+            None
+        };
+        return Ok(choose_running_target(window, exe, shortcut));
+    }
+    resolve_shortcuts(name)?.ok_or(Discovery::Missing)
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -158,11 +181,13 @@ struct Loading {
     name: String,
     started: Instant,
     process_only: bool,
+    expected_exe: Option<String>,
 }
 #[derive(Default)]
 pub(crate) struct LaunchState {
     goal: Option<String>,
     tried: Vec<String>,
+    failed_names: Vec<String>,
     loading: Option<Loading>,
     opened: Option<(String, bool)>,
     confirmed_entry: Option<(String, bool)>,
@@ -345,6 +370,7 @@ impl LaunchState {
             .map(str::to_owned);
         self.memory.preferred = None;
         self.progress = TaskProgress::default();
+        self.failed_names.clear();
         self.misses = 0;
     }
     pub fn observe(
@@ -375,6 +401,11 @@ impl LaunchState {
                 }
             }
             self.observe_title(&window.1);
+            if self.loading.as_ref().and_then(|l| l.expected_exe.as_deref()).is_some_and(|e| {
+                catalog::window_matches_process(window.0, e)
+            }) {
+                self.confirm_loading_by_exe();
+            }
             if self
                 .confirmed_entry
                 .as_ref()
@@ -404,6 +435,24 @@ impl LaunchState {
                 self.loading = None;
             }
         }
+    }
+    fn confirm_loading_by_exe(&mut self) {
+        self.loading = None;
+        if let Some((name, via)) = &self.opened {
+            self.confirmed_entry = Some((name.clone(), *via));
+        }
+    }
+    #[cfg(test)]
+    fn clear_loading_if_exe_matches(&mut self, fg_exe: &str) -> bool {
+        let matched = self
+            .loading
+            .as_ref()
+            .and_then(|l| l.expected_exe.as_deref())
+            .is_some_and(|e| e.eq_ignore_ascii_case(fg_exe));
+        if matched {
+            self.confirm_loading_by_exe();
+        }
+        matched
     }
     pub fn remember(&self, navigation_verified: bool) {
         if !self.learn {
@@ -493,6 +542,16 @@ impl LaunchState {
         }
         if self.dedicated_hwnd.is_some_and(|hwnd| hwnd != window.0) {
             self.dedicated_hwnd = None;
+        }
+        if !shell
+            && !search
+            && self
+                .loading
+                .as_ref()
+                .and_then(|l| l.expected_exe.as_deref())
+                .is_some_and(|e| catalog::window_matches_process(window.0, e))
+        {
+            self.confirm_loading_by_exe();
         }
         if self.loading.is_none() && self.progress.rejects_probe(plan, window.0) {
             return Some("当前假设没有新的目标证据，该探查未执行。请重新评估入口与目标的关系。");
@@ -602,6 +661,15 @@ impl LaunchState {
         }
         None
     }
+    fn already_missed(&self, name: &str) -> bool {
+        self.failed_names.iter().any(|n| same(n, name))
+    }
+    fn record_miss(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !self.already_missed(trimmed) {
+            self.failed_names.push(trimmed.to_owned());
+        }
+    }
     pub async fn open(
         &mut self,
         name: &str,
@@ -610,9 +678,16 @@ impl LaunchState {
         job: &Job,
         turn: &mut TurnGuard,
     ) -> Result<String, String> {
-        let resolved = self.entry_name(name.trim(), launcher);
-        let query = resolved.clone();
         let requested = name.trim().to_owned();
+        if self.already_missed(&requested) {
+            self.progress.failed();
+            return Err(
+                "该应用名称刚已在本机核验未找到，请勿重复或仅改大小写重试 open_app，请改用其他名称或点击任务栏搜索框查找。"
+                    .into(),
+            );
+        }
+        let resolved = self.entry_name(&requested, launcher);
+        let query = resolved.clone();
         let reused = !same(&query, &requested);
         let lookup = tokio::task::spawn_blocking(move || {
             // A saved intermediate must not override an already running target.
@@ -620,8 +695,14 @@ impl LaunchState {
                 if let Some((id, min)) = catalog::exact_window(&requested)? {
                     return Ok((requested, Target::Window(id, min)));
                 }
-                if find_running_target_process(&requested).is_some() {
-                    return Ok((requested, Target::Loading));
+                if let Some(exe) = find_running_target_process(&requested) {
+                    let window = catalog::window_for_process(&exe);
+                    let shortcut = if window.is_none() {
+                        resolve_shortcuts(&requested).map_err(|s| s.describe().to_owned())?
+                    } else {
+                        None
+                    };
+                    return Ok((requested, choose_running_target(window, exe, shortcut)));
                 }
             }
             resolve(&query)
@@ -645,6 +726,7 @@ impl LaunchState {
         let (actual, target) = match resolved_target {
             Ok(pair) => pair,
             Err(e) => {
+                self.record_miss(name);
                 self.progress.failed();
                 return Err(e);
             }
@@ -660,6 +742,14 @@ impl LaunchState {
             }
             _ => None,
         };
+        let loading_exe = match &target {
+            Target::ProcessWindow(_, _, exe) => Some(exe.clone()),
+            Target::Shortcut(_, exe, _) => exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned),
+            _ => None,
+        };
         let kind = match target {
             Target::Window(id, min) => {
                 if catalog::exact_window(name)?.map(|w| w.0) != Some(id) || !decision.current(job) {
@@ -668,6 +758,14 @@ impl LaunchState {
                 focus_window(id, min)?;
                 turn.input_succeeded();
                 "window"
+            }
+            Target::ProcessWindow(id, min, exe) => {
+                if !catalog::window_matches_process(id, &exe) || !decision.current(job) {
+                    return Err("窗口身份已变化".into());
+                }
+                focus_window(id, min)?;
+                turn.input_succeeded();
+                "process_window"
             }
             Target::Shortcut(path, exe, args) => {
                 if catalog::shortcut_target(&path) != Some((exe, args)) || !decision.current(job) {
@@ -692,12 +790,22 @@ impl LaunchState {
             name: name.into(),
             started: start,
             process_only,
+            expected_exe: loading_exe.clone(),
         });
         let _wait = turn.stage(Stage::Wait);
         while start.elapsed() < Duration::from_millis(2300) && decision.valid_revision(job) {
             let (hwnd, title) = foreground();
-            if safe_foreground(hwnd) && self.block_at("done", &title, Instant::now()).is_none() {
-                self.observe_title(&title);
+            let fg_matches_exe = loading_exe
+                .as_deref()
+                .is_some_and(|e| catalog::window_matches_process(hwnd, e));
+            if safe_foreground(hwnd)
+                && (fg_matches_exe || self.block_at("done", &title, Instant::now()).is_none())
+            {
+                if fg_matches_exe {
+                    self.confirm_loading_by_exe();
+                } else {
+                    self.observe_title(&title);
+                }
                 return Ok(if via {
                     "中间应用已打开，核对导航和目标选中状态，尚未启动目标。"
                 } else {
@@ -908,6 +1016,7 @@ mod tests {
                 name: "应用".into(),
                 started: start,
                 process_only: false,
+                expected_exe: None,
             }),
             ..Default::default()
         };
@@ -1010,7 +1119,62 @@ mod tests {
             );
         }
         let target = resolve(&name).expect("no verified entry");
-        assert!(matches!(target, Target::Shortcut(..) | Target::Window(..)));
+        assert!(matches!(
+            target,
+            Target::Shortcut(..) | Target::Window(..) | Target::ProcessWindow(..)
+        ));
         eprintln!("verified one candidate, no launch dispatched");
+    }
+
+    #[test]
+    fn running_process_prefers_existing_window_or_shortcut_over_loading_deadlock() {
+        let win = choose_running_target(Some((42, true)), "chrome.exe".into(), None);
+        assert!(matches!(
+            win,
+            Target::ProcessWindow(42, true, ref exe) if exe == "chrome.exe"
+        ));
+        assert_eq!(Discovery::from_target(&win), Discovery::Window);
+
+        let sc = Target::Shortcut(
+            PathBuf::from(r"C:\Users\Public\Desktop\Chrome.lnk"),
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            String::new(),
+        );
+        let fallback_sc = choose_running_target(None, "chrome.exe".into(), Some(sc));
+        assert!(matches!(fallback_sc, Target::Shortcut(..)));
+
+        let loading_only = choose_running_target(None, "chrome.exe".into(), None);
+        assert!(matches!(loading_only, Target::Loading));
+    }
+
+    #[test]
+    fn loading_clears_when_expected_process_reaches_foreground() {
+        let mut s = LaunchState {
+            opened: Some(("Chrome".into(), false)),
+            loading: Some(Loading {
+                name: "Chrome".into(),
+                started: Instant::now(),
+                process_only: false,
+                expected_exe: Some("chrome.exe".into()),
+            }),
+            ..Default::default()
+        };
+        assert!(!s.clear_loading_if_exe_matches("notepad.exe"));
+        assert!(s.loading.is_some());
+        assert!(s.clear_loading_if_exe_matches("CHROME.EXE"));
+        assert!(s.loading.is_none());
+        assert_eq!(s.confirmed_entry, Some(("Chrome".into(), false)));
+    }
+
+    #[test]
+    fn failed_open_app_names_deduplicate_case_insensitively() {
+        let mut s = LaunchState::default();
+        assert!(!s.already_missed("Minimax"));
+        s.record_miss("Minimax");
+        assert!(s.already_missed("MiniMax"));
+        assert!(s.already_missed("minimax"));
+        assert!(s.already_missed("  MINIMAX "));
+        assert!(!s.already_missed("MiniMax Code"));
+        assert_eq!(s.failed_names.len(), 1);
     }
 }

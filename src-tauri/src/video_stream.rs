@@ -494,6 +494,82 @@ fn downsample_rgb_bilinear(src: &[u8], src_w: u32, src_h: u32, max_w: u32) -> (u
     (dst_w, dst_h, dst)
 }
 
+/// Area/box-averaged 4-channel (BGRA or RGBA) -> RGB downsampler so DXGI and GDI frames
+/// produce bit-identical RGB buffers on static screens (eliminating WinRT OCR drift between
+/// DXGI observation frames and GDI terminal-verification frames on HiDPI monitors).
+#[cfg(windows)]
+pub(crate) fn downsample_4ch_box_to_rgb(
+    src: &[u8],
+    row_pitch: usize,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    is_bgra: bool,
+) -> Vec<u8> {
+    let mut rgb = vec![0u8; (out_w as usize) * (out_h as usize) * 3];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    if ow == sw && oh == sh {
+        for y in 0..oh {
+            let src_row = y * row_pitch;
+            let dst_row = y * ow * 3;
+            for x in 0..ow {
+                let si = src_row + x * 4;
+                let di = dst_row + x * 3;
+                rgb[di] = src[si + r_off];
+                rgb[di + 1] = src[si + g_off];
+                rgb[di + 2] = src[si + b_off];
+            }
+        }
+        return rgb;
+    }
+    for y in 0..oh {
+        let sy0 = (y * sh) / oh;
+        let sy1 = (((y + 1) * sh) / oh).max(sy0 + 1).min(sh);
+        let dst_row = y * ow * 3;
+        for x in 0..ow {
+            let sx0 = (x * sw) / ow;
+            let sx1 = (((x + 1) * sw) / ow).max(sx0 + 1).min(sw);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row_off = sy * row_pitch;
+                for sx in sx0..sx1 {
+                    let si = row_off + sx * 4;
+                    r += src[si + r_off] as u32;
+                    g += src[si + g_off] as u32;
+                    b += src[si + b_off] as u32;
+                    count += 1;
+                }
+            }
+            let di = dst_row + x * 3;
+            let half = count / 2;
+            rgb[di] = ((r + half) / count) as u8;
+            rgb[di + 1] = ((g + half) / count) as u8;
+            rgb[di + 2] = ((b + half) / count) as u8;
+        }
+    }
+    rgb
+}
+
+#[cfg(windows)]
+fn downsample_bgra_box_to_rgb(
+    bgra: &[u8],
+    row_pitch: usize,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    downsample_4ch_box_to_rgb(bgra, row_pitch, src_w, src_h, out_w, out_h, true)
+}
+
 #[cfg(windows)]
 fn bgra_surface_to_rgb_and_fp(
     ptr: *const u8,
@@ -513,25 +589,8 @@ fn bgra_surface_to_rgb_and_fp(
         src_h
     };
 
-    let mut rgb = vec![0u8; (out_w * out_h * 3) as usize];
-    unsafe {
-        for y in 0..out_h {
-            let sy =
-                ((y as u64) * (src_h as u64) / (out_h as u64)).min((src_h - 1) as u64) as usize;
-            let src_row = ptr.add(sy * row_pitch);
-            let dst_row = (y as usize) * (out_w as usize) * 3;
-            for x in 0..out_w {
-                let sx =
-                    ((x as u64) * (src_w as u64) / (out_w as u64)).min((src_w - 1) as u64) as usize;
-                let px = src_row.add(sx * 4);
-                let di = dst_row + (x as usize) * 3;
-                // BGRA -> RGB
-                rgb[di] = *px.add(2);
-                rgb[di + 1] = *px.add(1);
-                rgb[di + 2] = *px;
-            }
-        }
-    }
+    let bgra = unsafe { std::slice::from_raw_parts(ptr, row_pitch * (src_h as usize)) };
+    let rgb = downsample_bgra_box_to_rgb(bgra, row_pitch, src_w, src_h, out_w, out_h);
 
     // The staging surface remains mapped until this call returns.
     let fp = crate::win_native::screen_signature(src_w, src_h, |x, y| unsafe {
@@ -995,6 +1054,32 @@ mod tests {
         assert!((-965..=-955).contains(&px) && (535..=545).contains(&py));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn box_downsampler_preserves_odd_column_thin_text_strokes() {
+        // 4x2 BGRA image with a 1px white vertical stroke on odd column x=1 (dropped by nearest-neighbor)
+        let mut bgra = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            let idx = (y * 4 + 1) * 4;
+            bgra[idx] = 200;     // B
+            bgra[idx + 1] = 200; // G
+            bgra[idx + 2] = 200; // R
+            bgra[idx + 3] = 255;
+        }
+        let rgb = super::downsample_bgra_box_to_rgb(&bgra, 4 * 4, 4, 2, 2, 1);
+        assert_eq!(rgb.len(), 2 * 3);
+        // Box average of (0,200,0,200) preserves the stroke at 100 instead of dropping to 0
+        assert_eq!(&rgb[0..3], &[100, 100, 100]);
+        assert_eq!(&rgb[3..6], &[0, 0, 0]);
+        // BGRA (DXGI) and RGBA (GDI) downsamplers must produce bit-identical RGB output
+        let mut rgba = bgra.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let rgb_from_rgba = super::downsample_4ch_box_to_rgb(&rgba, 4 * 4, 4, 2, 2, 1, false);
+        assert_eq!(rgb, rgb_from_rgba);
+    }
+
     #[test]
     fn dxgi_video_stream_captures_frame() {
         let hub = global_video_hub();
@@ -1023,6 +1108,46 @@ mod tests {
             ocr_cnt,
             ocr_ms,
             ocr_txt.chars().take(160).collect::<String>()
+        );
+        // Verify DXGI and GDI box-downsampled captures agree on OCR on the same monitor
+        let gdi = crate::win_native::capture_screen_for_monitor(cap.monitor_rect(), cap.source.1)
+            .expect("gdi parity capture");
+        let (gdi_txt, gdi_cnt, gdi_ms) = gdi.ocr_summary();
+        let fp_diff = crate::win_native::frame_diff_ratio(&cap.fingerprint, &gdi.fingerprint);
+        let exact_rgb_eq = cap.source.0 == gdi.source.0;
+        let diff_px = cap
+            .source
+            .0
+            .chunks_exact(3)
+            .zip(gdi.source.0.chunks_exact(3))
+            .filter(|(a, b)| a != b)
+            .count();
+        let max_ch_diff = cap
+            .source
+            .0
+            .iter()
+            .zip(gdi.source.0.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        let a_lbls = crate::interaction::labels(&ocr_txt);
+        let b_lbls = crate::interaction::labels(&gdi_txt);
+        let line_same = a_lbls.iter().filter(|x| b_lbls.contains(x)).count();
+        eprintln!(
+            "DXGI vs GDI PARITY: fp_diff={:.5} rgb_exact_eq={} diff_px={}/{} max_ch_diff={} dxgi_ocr={}({}ms) gdi_ocr={}({}ms) line_same={}/({},{}) ocr_exact_eq={}",
+            fp_diff,
+            exact_rgb_eq,
+            diff_px,
+            cap.source.0.len() / 3,
+            max_ch_diff,
+            ocr_cnt,
+            ocr_ms,
+            gdi_cnt,
+            gdi_ms,
+            line_same,
+            a_lbls.len(),
+            b_lbls.len(),
+            ocr_txt == gdi_txt
         );
     }
 }

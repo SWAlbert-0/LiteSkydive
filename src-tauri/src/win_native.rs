@@ -1,6 +1,6 @@
 use crate::lifecycle::InputPermit;
 use base64::Engine;
-use image::{imageops::FilterType, ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -880,15 +880,23 @@ pub fn capture_screen_for_monitor(
 
     let img = RgbaImage::from_raw(w, h, rgba).ok_or("构建 RgbaImage 失败")?;
     let fingerprint = rgba_signature(&img, w, h);
-    let resized = if max_width > 0 && w > max_width {
+    let (out_w, out_h) = if max_width > 0 && w > max_width {
         let target_h = ((h as f64) * (max_width as f64) / (w as f64)).round() as u32;
-        image::imageops::resize(&img, max_width, target_h.max(1), FilterType::Triangle)
+        (max_width, target_h.max(1))
     } else {
-        img
+        (w, h)
     };
-
-    let (out_w, out_h) = (resized.width(), resized.height());
-    let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
+    let raw_rgba = img.into_raw();
+    let rgb_raw = crate::video_stream::downsample_4ch_box_to_rgb(
+        &raw_rgba,
+        (w as usize) * 4,
+        w,
+        h,
+        out_w,
+        out_h,
+        false,
+    );
+    let rgb = image::RgbImage::from_raw(out_w, out_h, rgb_raw).ok_or("构建 RgbImage 失败")?;
     let mut jpeg_bytes = Cursor::new(Vec::new());
     rgb.write_to(&mut jpeg_bytes, ImageFormat::Jpeg)
         .map_err(|e| format!("JPEG 编码失败: {e}"))?;
@@ -1067,6 +1075,33 @@ pub(crate) fn point_in_window(id:isize,x:i32,y:i32) -> bool {
         let hwnd=WindowFromPoint(POINT{x,y});
         !hwnd.is_invalid() && GetAncestor(hwnd,GA_ROOT).0 as isize==id
     }
+}
+
+/// Returns true only when the physical screen point lies directly on the Windows OS taskbar
+/// (`Shell_TrayWnd` on primary display or `Shell_SecondaryTrayWnd` on secondary displays).
+#[cfg(windows)]
+pub(crate) fn is_taskbar_point(x: i32, y: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT};
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root.is_invalid() { hwnd } else { root };
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(target, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(cls.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_taskbar_point(_x: i32, _y: i32) -> bool {
+    false
 }
 
 #[cfg(windows)]

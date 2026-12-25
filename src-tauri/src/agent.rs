@@ -1147,6 +1147,7 @@ pub async fn run_http_vlm_task(
     let mut scroll_epochs = crate::interaction::ScrollEpochTracker::default();
     let mut turns = 0usize;
     let mut discarded = 0u32;
+    let mut done_rejections: u8 = 0;
     'observe: while effective_step < max_effective_steps {
         if discarded >= 8 {
             final_summary = "连续多次画面或指令变化，已停止执行旧操作。".into();
@@ -1179,6 +1180,7 @@ pub async fn run_http_vlm_task(
         if !fresh_steers.is_empty() {
             guard = Default::default();
             last_click = None;
+            done_rejections = 0;
             blocked_hint.clear();
             for s in fresh_steers {
                 append_agent_log(&format!("  [STEERING] {s}"));
@@ -1220,6 +1222,9 @@ pub async fn run_http_vlm_task(
                 );
             } else {
                 consecutive_no_change = 0;
+                if diff >= 0.05 {
+                    guard.clear_hits();
+                }
             }
         }
 
@@ -1553,7 +1558,10 @@ pub async fn run_http_vlm_task(
                             plan.y = Some(y);
                         }
                     }
-                    if guard.reject(x, y, alt, repeats >= if stepper { 6 } else { 2 }) {
+                    let threshold = if stepper { 6 } else { 2 };
+                    let repeated_click =
+                        repeats >= threshold || guard.spot_hits(x, y, alt) >= threshold;
+                    if guard.reject(x, y, alt, repeated_click) {
                         append_agent_log(&format!("HTTP HARD-BLOCKED click ({x},{y}) alt={alt}"));
                         blocked_hint = format!(
                             "\n点击 ({x},{y}) 已被拦截，改用已确认的快捷键或其他交互方式。"
@@ -1586,6 +1594,7 @@ pub async fn run_http_vlm_task(
                         &history_summary,
                         &ocr_ctx,
                         &observed_window,
+                        mon,
                         did_non_wait_action,
                     )
                     .await
@@ -1615,6 +1624,33 @@ pub async fn run_http_vlm_task(
                         verified_revision = Some(job.revision.load(Ordering::SeqCst));
                     }
                     crate::completion::Verdict::Reobserve => reobserve!(),
+                    crate::completion::Verdict::Rejected {
+                        diagnosis,
+                        next_action,
+                    } => {
+                        done_rejections = done_rejections.saturating_add(1);
+                        if crate::completion::should_continue_after_done_rejection(done_rejections)
+                        {
+                            let next_hint = next_action
+                                .as_ref()
+                                .map(|a| format!("；建议下一步：{}({:?},{:?})", a.action, a.x, a.y))
+                                .unwrap_or_default();
+                            selection.rollback_input();
+                            blocked_hint = format!(
+                                "\n⚠【终态复核未通过，任务尚未完成（第{done_rejections}次驳回）】{diagnosis}{next_hint}。请立即继续操作完成用户目标，切勿重复返回 done！"
+                            );
+                            turn.outcome = "blocked";
+                            append_agent_log(&format!(
+                                "  -> HTTP done rejected (#{done_rejections}), continuing task: {diagnosis}"
+                            ));
+                            break;
+                        } else {
+                            final_summary = format!("完成情况未核实，已停止：{diagnosis}");
+                            turn.outcome = "unverified";
+                            should_terminate_task = true;
+                            break;
+                        }
+                    }
                     crate::completion::Verdict::Unverified(why) => {
                         final_summary = format!("完成情况未核实，已停止：{why}");
                         turn.outcome = "unverified";
@@ -1694,6 +1730,9 @@ pub async fn run_http_vlm_task(
                 consecutive_stuck_waits = 0;
                 total_wait_ms = 0;
                 did_non_wait_action = true;
+                if plan.action != "done" {
+                    done_rejections = 0;
+                }
             }
 
             let _exec = (plan.action != "wait").then(|| turn.stage(Stage::Exec));
@@ -1920,6 +1959,9 @@ pub async fn run_http_vlm_task(
                         reobserve!();
                     }
                     turn.input_succeeded();
+                    if let (Some(nx), Some(ny)) = (plan.x, plan.y) {
+                        guard.note_click(nx, ny, plan.alt_click.unwrap_or(false));
+                    }
                     emit_overlay(
                         &app,
                         &cfg,

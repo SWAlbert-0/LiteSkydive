@@ -298,6 +298,32 @@ impl Source {
     }
 }
 
+/// Distinguishes genuinely completed tasks from unverified, stopped, interrupted,
+/// or limit-exhausted terminations when logging `[job] id=... end ok=...`.
+pub(crate) fn job_outcome_ok(result: &Result<String, String>) -> bool {
+    let Ok(summary) = result else {
+        return false;
+    };
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    ![
+        "未核实",
+        "已停止",
+        "已中断",
+        "已被用户中断",
+        "已达最大操作步数",
+        "已自动暂停",
+        "已拦截",
+        "未能推进",
+        "无法确认",
+        "未确认",
+    ]
+    .iter()
+    .any(|marker| trimmed.contains(marker))
+}
+
 // Reserve synchronously. A correction can never start a second job or steer a replacement.
 pub(crate) fn submit(
     app: AppHandle,
@@ -362,7 +388,11 @@ pub(crate) fn submit(
                 Err(e) => format!("执行失败：{e}"),
             };
         }
-        append_agent_log(&format!("[job] id={} end ok={}", job.id, result.is_ok()));
+        append_agent_log(&format!(
+            "[job] id={} end ok={}",
+            job.id,
+            job_outcome_ok(&result)
+        ));
         state.sync_runtime_and_ui(&app);
         result
     })
@@ -1178,5 +1208,26 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(50), job.stopped.notified())
             .await
             .unwrap();
+    }
+    #[test]
+    fn job_outcome_marks_unverified_aborted_and_exhausted_runs_not_ok() {
+        assert!(job_outcome_ok(&Ok("已打开页面并确认额度为 120 元".into())));
+        assert!(job_outcome_ok(&Ok("已在屏幕高亮目标：设置按钮".into())));
+        assert!(!job_outcome_ok(&Err("网络错误".into())));
+        assert!(!job_outcome_ok(&Ok("".into())));
+        for non_ok in [
+            "完成情况未核实，已停止：视觉复核不可用",
+            "未确认启动窗口，已停止重复操作",
+            "任务已被用户中断",
+            "已达最大操作步数",
+            "已连续等待加载超过 2 分钟仍未进入下一步，已自动暂停",
+            "隐私保护已停止操作：当前窗口命中黑名单「1Password」",
+            "多次尝试未能推进，已停止。请补充入口或当前界面信息。",
+        ] {
+            assert!(
+                !job_outcome_ok(&Ok(non_ok.into())),
+                "expected ok=false for: {non_ok}"
+            );
+        }
     }
 }
