@@ -92,7 +92,12 @@ fn incompatible(task: &str, notes: &[String], title: &str, anchors: &str) -> boo
     }
     let goal = effective_goal(task, notes);
     match goal {
-        CompletionGoal::ReachLogin => role != WindowRole::LoginScreen,
+        // LoginScreen is inferred from text inside the target window. With no
+        // OCR, defer that distinction to vision; the title must still match.
+        CompletionGoal::ReachLogin => {
+            role != WindowRole::LoginScreen
+                && !(role == WindowRole::TargetApp && anchors.trim().is_empty())
+        }
         CompletionGoal::ReachMainScreen => role != WindowRole::TargetApp,
         CompletionGoal::OpenWindow => {
             !matches!(role, WindowRole::TargetApp | WindowRole::LoginScreen)
@@ -259,10 +264,15 @@ fn same_outcome_with_options(
     // Reject small but semantically significant page changes missed by the coarse fingerprint.
     let (a, b) = (normalized_labels(old), normalized_labels(new));
     if a.is_empty() || b.is_empty() {
-        return if old_fp == cmp_fp && a == b {
+        // The supervisor already accepted the observed image. Missing text is
+        // not contradictory text. Allow low-amplitude capture noise, but don't
+        // average away a new high-contrast control on an otherwise static page.
+        let stable = crate::win_native::frame_diff_ratio(old_fp, cmp_fp) < 0.05
+            && old_fp.iter().zip(cmp_fp).all(|(x, y)| x.abs_diff(*y) <= 46);
+        return if stable {
             Ok(())
         } else {
-            Err("empty_ocr_fp_changed")
+            Err("visual_change_without_ocr")
         };
     }
     let same = a.iter().filter(|label| b.contains(label)).count();
@@ -315,6 +325,7 @@ pub(crate) async fn verify(
         ]
         .iter()
         .any(|s| ocr.contains(s));
+    let review_started = crate::lifecycle::now_ms();
     if !local {
         let verify_hint = if launcher_only(task, notes) {
             "仅核实任务要求的终态，必须有独立画面证据。用户只要求打开启动器，确认启动器就绪即可判完成，无需进入游戏。错误页或遮挡不得判完成。输出 completed 布尔值和 nextAction。"
@@ -339,8 +350,8 @@ pub(crate) async fn verify(
             None => return Verdict::Unverified("视觉复核不可用".into()),
         }
     }
-    // Read live pixels on the same monitor at the exact same OCR source width as `cap`
-    // so DXGI and GDI downsampling stay bit-identical on static screens.
+    // Prefer the observation stream after review. A direct capture is still
+    // required for the local launcher check or an unavailable/stale stream.
     let width = if cap.source.1 > 0 {
         cap.source.1
     } else if cfg.capture_max_width == 0 {
@@ -349,18 +360,34 @@ pub(crate) async fn verify(
         cfg.capture_max_width
     };
     let mon = cap.monitor_rect();
-    let Ok(Ok((live, text))) = tokio::task::spawn_blocking(move || {
+    let size = (cap.source.1, cap.source.2);
+    let Ok(Ok((live_fp, text, ocr_ms, source))) = tokio::task::spawn_blocking(move || {
+        if !local {
+            if let Some((fp, text, ms)) = crate::video_stream::global_video_hub()
+                .terminal_sample(mon, size, review_started)
+            {
+                return Ok((fp, text, ms, "stream"));
+            }
+        }
         let live = capture_screen_for_monitor(mon, width)?;
-        let text = live.ocr_summary().0;
-        Ok::<_, String>((live, text))
+        if live.monitor_rect() != mon {
+            return Err("monitor_changed".to_owned());
+        }
+        let (text, _, ms) = live.ocr_summary();
+        Ok::<_, String>((live.fingerprint, text, ms, "gdi"))
     })
     .await
     else {
         return Verdict::Unverified("无法重新读取终态画面".into());
     };
-    if !decision.current(job) || live.monitor_rect() != cap.monitor_rect() {
+    if !decision.current(job) {
         return Verdict::Reobserve;
     }
+    let fp_diff = crate::win_native::frame_diff_ratio(&cap.fingerprint, &live_fp);
+    decision.trace(job, cap.frame_id, &format!(
+        "terminal_sample source={source} ocr_ms={ocr_ms} fp_diff={fp_diff:.4} labels={}/{}",
+        labels(ocr).len(), labels(&text).len()
+    ));
     if incompatible(task, notes, title, &text) {
         return Verdict::Unverified("复核期间出现错误或目标界面发生变化".into());
     }
@@ -372,19 +399,18 @@ pub(crate) async fn verify(
                 ocr,
                 &text,
                 &cap.fingerprint,
-                &live.fingerprint,
+                &live_fp,
                 mask_overlay_rim,
             )
             .is_some_and(|(x, y)| {
-                let (px, py) = live.monitor_rect().norm_to_physical(x as f64, y as f64);
+                let (px, py) = mon.norm_to_physical(x as f64, y as f64);
                 crate::win_native::point_in_window(hwnd, px, py)
             });
         if ok { Ok(()) } else { Err("launcher_not_ready") }
     } else {
-        same_outcome_with_options(ocr, &text, &cap.fingerprint, &live.fingerprint, mask_overlay_rim)
+        same_outcome_with_options(ocr, &text, &cap.fingerprint, &live_fp, mask_overlay_rim)
     };
     if let Err(why) = outcome_check {
-        let fp_diff = crate::win_native::frame_diff_ratio(&cap.fingerprint, &live.fingerprint);
         let a = normalized_labels(ocr);
         let b = normalized_labels(&text);
         let line_same = a.iter().filter(|x| b.contains(x)).count();
@@ -466,6 +492,47 @@ mod tests {
             b[y * 64 + 25..y * 64 + 41].fill(200);
         }
         assert!(!same_outcome(ok, ok, &a, &b));
+    }
+
+    #[test]
+    fn empty_ocr_defers_login_to_vision_only_in_the_target_window() {
+        let task = "打开星穹铁道登录界面";
+        assert!(!incompatible(task, &[], "星穹铁道", ""));
+        assert!(incompatible(task, &[], "绝区零", ""));
+        assert!(incompatible(task, &[], "星穹铁道", "「连接失败」(22,88)"));
+        assert!(incompatible(task, &[], "星穹铁道", "「主界面」(22,88)"));
+    }
+
+    #[test]
+    fn reviewed_done_survives_ocr_dropout_and_capture_noise() {
+        let before = [100u8; 2560];
+        let mut after = [110u8; 2560];
+        after[..708].fill(111);
+        let done = "「完成」(22,88)";
+        // Synthetic replay of Bench #3's aggregate diff, not the original pixels.
+        assert!((crate::win_native::frame_diff_ratio(&before, &after) - 0.0403).abs() < 0.0001);
+        for frame in [&before, &after] {
+            for (old, new) in [(done, ""), ("", done), ("", ""), (done, done)] {
+                assert!(same_outcome(old, new, &before, frame));
+            }
+        }
+        assert!(!same_outcome(done, "「失败」(22,88)", &before, &before));
+    }
+
+    #[test]
+    fn missing_text_cannot_hide_visual_changes() {
+        let before = [100u8; 2560];
+        let done = "「完成」(22,88)";
+        let mut popup = before;
+        for y in 17..23 {
+            popup[y * 64 + 28..y * 64 + 37].fill(220);
+        }
+        assert!(!same_outcome(done, "", &before, &popup));
+        assert!(!same_outcome(done, "", &before, &[130; 2560]));
+        assert!(!same_outcome(done, "", &before, &[]));
+        let mut control = before;
+        control[128..131].fill(220);
+        assert!(!same_outcome(done, "", &before, &control));
     }
 
     #[test]

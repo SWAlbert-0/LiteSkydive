@@ -1,5 +1,13 @@
 # LiteSkydive Bench v2
 
+## 桌面工作台终态复测（LiteSkydiveBench #2、#3）
+
+六题工作台和三组消融使用独立的 [LiteSkydiveBench](https://github.com/SWAlbert-0/LiteSkydiveBench) 仓库。复测入口见 [终态复测手册](https://github.com/SWAlbert-0/LiteSkydiveBench/blob/bench/ocr-retest/docs/ABLATION.md)。下方的 12 题日志分析工具另行计分。
+
+- HTTP 和实时引擎共享完成判定。视觉复核确认完成后，优先取同屏、同尺寸且在复核开始后获得新确认的流画面。缺少新鲜帧时重新截图。仅缺少 OCR 文字且画面稳定时保留模型判断。窗口、弹窗和错误提示仍需检查。
+- 旧版 3fb0d39 上，C1 门槛与 C2 批跑首题曾在控件完成后反复丢弃判断。复测应同时核对独立判分、进程正常结束、复核次数与后续用例覆盖。日志中的 terminal_sample 记录来源、OCR 耗时、指纹差异和两次标签数。只汇报汇总值。
+- 4.03% 是历史平均指纹差。模拟回归不能证明原机像素分布相同。若再次超时，区分 visual_change_without_ocr、场景变化、文字冲突与 WS 建连错误。不要把未运行的题目计为通过。
+
 从项目根目录用 Node.js 运行。工具提供 12 个用例的判据及日志分析，实际执行和终态观察需另行完成。脚本只读输入日志和证据，不调用模型或操作桌面。`--template` 和 `--out` 会创建输出目录及新 JSON 文件，遇到同名文件会停止。
 
 ## 复跑

@@ -31,6 +31,19 @@ struct RawStreamFrame {
 }
 
 impl RawStreamFrame {
+    fn usable_for_review(
+        &self,
+        monitor: MonitorRect,
+        size: (u32, u32),
+        review_started: u64,
+        now: u64,
+    ) -> bool {
+        self.monitor_rect() == monitor
+            && (self.out_width, self.out_height) == size
+            && self.confirmed_static_at_ms > review_started
+            && signature_is_fresh(self.captured_at_ms, self.confirmed_static_at_ms, review_started, now)
+    }
+
     fn monitor_rect(&self) -> MonitorRect {
         MonitorRect {
             x: self.screen_x,
@@ -153,11 +166,15 @@ impl Drop for VideoStreamLease {
     }
 }
 
+fn summarize_rgb(rgb: &[u8], w: u32, h: u32) -> (String, usize, u64) {
+    let (anchors, ms) = extract_ocr_anchors_from_rgb(rgb, w, h, 36);
+    (format_ocr_summary(&anchors), anchors.len(), ms)
+}
+
 impl CaptureResult {
     pub fn ocr_summary(&self) -> (String, usize, u64) {
         let (rgb, w, h) = &self.source;
-        let (anchors, ms) = extract_ocr_anchors_from_rgb(rgb, *w, *h, 36);
-        (format_ocr_summary(&anchors), anchors.len(), ms)
+        summarize_rgb(rgb, *w, *h)
     }
 
     /// Crops a crisp high-detail local ROI JPEG around `(norm_x, norm_y)` (in 0..1000 screen space)
@@ -323,6 +340,22 @@ impl VideoStreamHub {
             return None;
         }
         Some((frame.seq, frame.fingerprint.clone()))
+    }
+
+    /// Read one coherent stream sample, without holding the capture lock during OCR.
+    /// A cached observation alone cannot corroborate its own completion.
+    pub(crate) fn terminal_sample(
+        &self,
+        monitor: MonitorRect,
+        size: (u32, u32),
+        review_started: u64,
+    ) -> Option<(Vec<u8>, String, u64)> {
+        let frame = self.latest.lock().ok()?.as_ref()?.clone();
+        if !frame.usable_for_review(monitor, size, review_started, crate::lifecycle::now_ms()) {
+            return None;
+        }
+        let (text, _, ms) = summarize_rgb(&frame.rgb, frame.out_width, frame.out_height);
+        Some((frame.fingerprint, text, ms))
     }
 
     pub fn fresh_signature(&self) -> Option<(u64, MonitorRect, Vec<u8>, u64, u64)> {
@@ -966,6 +999,25 @@ fn run_dxgi_capture_loop(hub: Arc<VideoStreamHub>) {
 #[cfg(test)]
 mod tests {
     use super::global_video_hub;
+
+    #[test]
+    fn terminal_sample_needs_new_confirmation_and_matching_geometry() {
+        let now = std::time::Instant::now();
+        let frame = super::RawStreamFrame {
+            seq: 1, screen_x: 0, screen_y: 0, screen_width: 3840, screen_height: 2160,
+            out_width: 1280, out_height: 720, rgb: Default::default(), fingerprint: vec![],
+            capture_ms: 1, captured_at: now, confirmed_static_at: now,
+            captured_at_ms: 1000, confirmed_static_at_ms: 2000, backend: "dxgi",
+        };
+        let mut mon = frame.monitor_rect();
+        let size = (1280, 720);
+        assert!(frame.usable_for_review(mon, size, 1800, 2100));
+        assert!(!frame.usable_for_review(mon, size, 2000, 2100));
+        assert!(!frame.usable_for_review(mon, size, 1800, 2600));
+        assert!(!frame.usable_for_review(mon, (640, 360), 1800, 2100));
+        mon.x = -3840;
+        assert!(!frame.usable_for_review(mon, size, 1800, 2100));
+    }
 
     #[test]
     fn skip_only_one_empty_startup_surface() {
