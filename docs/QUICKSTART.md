@@ -1,92 +1,49 @@
 # LiteSkydive 快速上手指南（Windows 10 / 11）
 
-本指南帮助你在 5 分钟内完成 LiteSkydive 的本地构建、模型配置与首次桌面任务体验。
+已有可执行文件可直接从第 2 节开始。首次使用先验证急停，再运行涉及桌面输入的任务。
 
----
+## 1. 从源码构建
 
-## 1. 环境准备
-
-- **操作系统**：Windows 10（2004+）或 Windows 11（64 位）
-- **WebView2 Runtime**：Windows 11 默认内置，Windows 10 如缺失可安装 Microsoft Edge WebView2 Runtime
-- **Rust 工具链**：`rustup` + `stable-x86_64-pc-windows-msvc`
-- **C++ 编译工具**：Visual Studio Build Tools 2022（勾选「使用 C++ 的桌面开发」与 Windows 10/11 SDK）
-- **前端工具链**：Node.js 20+ 与 pnpm
-
----
-
-## 2. 克隆与构建
+需要 64 位 Windows、WebView2 Runtime、Rust stable MSVC 工具链、Visual Studio C++ 桌面开发工具与 Windows SDK，以及 Node.js 和 pnpm。依赖安装和首次构建可能需要联网。
 
 ```powershell
-# 1. 克隆仓库
 git clone https://github.com/SWAlbert-0/LiteSkydive.git
 cd LiteSkydive
-
-# 2. 安装前端依赖并构建静态资源（dist/）
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
-
-# 3. 运行 Rust 单元测试验证环境
-cargo test --manifest-path src-tauri\Cargo.toml --lib
-
-# 4. 构建独立免 Node 服务的 Release 可执行文件（必须启用 custom-protocol）
-cargo build --manifest-path src-tauri\Cargo.toml --release --features custom-protocol
+cargo build --locked --manifest-path src-tauri/Cargo.toml --release --features custom-protocol
 ```
 
-构建完成后，独立可执行文件位于：
+启动 `src-tauri\target\release\liteskydive.exe`。如需创建或更新桌面快捷方式，在允许执行本地脚本的 PowerShell 中运行 `.\scripts\update-desktop-shortcut.ps1`。构建、签名和发布是三个独立步骤。
 
-```text
-src-tauri\target\release\liteskydive.exe
-```
+## 2. 选择执行引擎
 
-可选：创建或刷新桌面快捷方式 `LiteSkydive.lnk`：
+右键托盘图标，打开 **设置 → 模型与接口**。配置服务商后点击 **测试并拉取模型**，再选择主执行引擎、各角色使用的模型并保存。模型列表可用并不保证 WebSocket、视觉输入或工具调用可用。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\update-desktop-shortcut.ps1
-```
+| 使用场景 | 设置 |
+|---|---|
+| 实时操控或语音 | 第一角色可选百炼或 OpenAI。百炼使用配置的 WS 主机，OpenAI 实时入口固定为 `api.openai.com`。实时操控选择「实时视频流直驱」。 |
+| 仅有 HTTP 视觉模型 | 主执行引擎选「HTTP 视觉模型模式」，在第二个角色配置支持图像输入的模型。语音仍需单独配置 Realtime 角色。 |
+| 目标复核和视觉定位 | 第二个角色也负责视觉复核。界面里的视觉能力检测会发送两张合成图，可能计费。 |
+| 规划与反思 | 为第三个角色配置规划模型。各角色可使用不同服务商。 |
 
----
+HTTP API 地址与 WS 主机分别设置。若拉取列表成功但实时连接失败，检查所选角色、WS 主机、代理和服务端鉴权。详见[连接与回退规则](ARCHITECTURE.md#realtime-连接与回退)。
 
-## 3. 模型配置（8 家服务商自由混搭）
+## 3. 验证急停与首次任务
 
-启动 `liteskydive.exe` 后，右键系统托盘图标 → **设置** → **模型与接口**。
+1. 在 **设置 → 安全与隐私** 打开测试弹窗。切到空白窗口，快速按两次 Esc，每次按下后松开。确认卡应消失并提示已停止。
+2. 若没有停止，点击「拒绝」或使用托盘的「立即停止任务和语音」，到 **语音与快捷键 → 读取计数** 排查。在确认急停有效前暂停自动操作。
+3. 关闭敏感窗口和通知。使用云端模型时，画面、语音或任务内容可能发送到相应服务商并产生费用。先用引导模式，在顶部胶囊输入可逆任务。
+4. 任务运行中可在胶囊输入补充要求，检查是否暂停，按回车提交纠偏。操作被 Windows 权限隔离拦截时，先确认目标和程序是否处于同一普通用户权限级别。
 
-LiteSkydive 支持将 3 个角色自由分配给不同服务商，所有 API Key 仅保存在本机 `%APPDATA%\LiteSkydive\config.json`：
+## 4. 本机数据
 
-| 角色 | 职责 | 推荐搭配示例 |
-| :--- | :--- | :--- |
-| **实时视频流大脑（Realtime）** | 低延迟持续看屏、流式输出操控动作 | 阿里云百炼 `qwen3.8-omni-flash-realtime`（原生 WS 实时流）或任意视觉模型（自动走 HTTP 模式） |
-| **视觉定位慢大脑（Fast Eye / Supervisor）** | 关键目标独立复核、卡顿会诊破局、终态确认 | 高精度多模态视觉模型（如 Qwen 视觉系列、MiniMax、GLM-V、OpenAI GPT-4o 等） |
-| **任务规划与经验总结（Deep Planner）** | 复杂任务前置操作指南与成功路径蒸馏 | 高性价比通用/推理模型（如 DeepSeek、Qwen-Max、Kimi 等） |
+日常版使用 `%APPDATA%\LiteSkydive`。其中 `config.json` 可能包含密钥，`agent.log` 可能包含任务与窗口信息。分享问题时只提供脱敏片段。
 
-支持的 8 家服务商：
-- **阿里云百炼（DashScope）**
-- **火山引擎方舟（Doubao / UI-TARS）**
-- **智谱清言（GLM）**
-- **DeepSeek**
-- **月之暗面（Kimi）**
-- **MiniMax**
-- **OpenAI / OpenRouter（及任意 OpenAI 兼容接口）**
-- **本地 Ollama**
+| 文件 | 用途 |
+|---|---|
+| `playbooks.json` | 应用指南、别名及已验证路径 |
+| `workflows.json` | 跨应用流程、版本与步骤备份 |
+| `usage_stats.json` | 用量和费用估算 |
 
-> 填入任意服务商 API Key 后点击 **测试连通性并拉取模型**，即可自动更新对应下拉菜单中的可用模型列表。
-
----
-
-## 4. 首次运行与安全操作
-
-1. **下达任务**：点击屏幕顶部居中的悬浮胶囊（或使用全局唤醒快捷键），输入自然语言指令后按回车即可开始执行。
-2. **执行中随时纠偏**：任务运行期间直接在胶囊里打字，LiteSkydive 会立刻切换为**琥珀色暂停锁**并丢弃暂停前尚未发出的旧动作；输入补充要求并回车后继续执行。
-3. **先验证急停**。在「设置 → 安全与隐私」打开测试弹窗，切到一个空白的测试窗口，快速按两次 `Esc`，每次按下后松开。确认卡应消失并提示已停止。若测试卡没有消失，点击「拒绝」或使用托盘的「立即停止任务和语音」，然后在「设置 → 语音与快捷键 → 读取计数」检查全局事件。任务或语音运行时，指令条也会显示红色停止按钮。受限桌面可能允许钩子注册却无法传递按键，建议先用引导模式。
-4. **提权窗口操作**：如果需要操作以管理员权限运行的窗口（受 Windows UIPI 限制），可右键托盘图标选择 **以管理员身份重启**（LiteSkydive 会自动使用独立的管理员 WebView2 数据目录，互不冲突）。
-
----
-
-## 5. 本机运行期数据目录
-
-运行期数据全部保存在本机用户目录，不包含在代码仓库中：
-
-- `%APPDATA%\LiteSkydive\config.json`：服务商 API Key、模型角色与界面偏好
-- `%APPDATA%\LiteSkydive\playbooks.json`：按应用管理的操作指南与已验证路径（可在设置页编辑或删除）
-- `%APPDATA%\LiteSkydive\usage_stats.json`：Token 用量与估算费用统计
-- `%APPDATA%\LiteSkydive\agent.log`：完整运行日志（排障首选）
-- `%LOCALAPPDATA%\com.liteskydive.desktop\webview-standard` / `webview-admin`：按权限隔离的 WebView2 缓存目录
+WebView2 缓存位于 `%LOCALAPPDATA%\com.liteskydive.desktop` 下的 `webview-standard` 或 `webview-admin`。离线检查和手动输入验收见[验证说明](ARCHITECTURE.md#5-离线评测与回归工具)。

@@ -2,6 +2,8 @@ mod agent;
 mod app_launch;
 mod completion;
 mod config;
+#[cfg(feature = "desktop-bench")]
+mod desktop_bench;
 #[cfg(test)]
 mod desktop_domains_tests;
 #[cfg(test)]
@@ -13,6 +15,7 @@ mod selection;
 mod ocr_engine;
 mod playbook;
 mod realtime;
+mod realtime_ws;
 mod stream_agent;
 mod tray;
 mod usage;
@@ -71,11 +74,25 @@ pub struct ActionConfirmation {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CursorTrail {
+    pub id: u64,
+    pub from_x: i32,
+    pub from_y: i32,
+    pub ctrl_x: i32,
+    pub ctrl_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OverlayDirective {
     pub active: bool,
     pub mode: String,
     pub cursor_x: Option<i32>,
     pub cursor_y: Option<i32>,
+    pub cursor_trail: Option<CursorTrail>,
     pub click_ripple: bool,
     pub highlight_box: Option<HighlightBox>,
     pub subtitle: Option<String>,
@@ -309,6 +326,7 @@ impl AppState {
                 mode: rt.mode.clone(),
                 cursor_x: None,
                 cursor_y: None,
+                cursor_trail: None,
                 click_ripple: false,
                 highlight_box: None,
                 subtitle: None,
@@ -559,12 +577,28 @@ pub async fn run_overlay_demo(app: AppHandle) -> Result<(), String> {
         ),
     ];
 
+    let mut prev_pos: Option<(i32, i32)> = None;
     for (cx, cy, ripple, hbox, sub) in steps {
+        let cursor_trail = prev_pos.and_then(|(sx, sy)| {
+            let traj = win_native::compute_cursor_trajectory(sx, sy, cx, cy);
+            (traj.duration_ms > 0).then(|| CursorTrail {
+                id: lifecycle::next_id(),
+                from_x: traj.from_x,
+                from_y: traj.from_y,
+                ctrl_x: traj.ctrl_x,
+                ctrl_y: traj.ctrl_y,
+                to_x: traj.to_x,
+                to_y: traj.to_y,
+                duration_ms: traj.duration_ms,
+            })
+        });
+        prev_pos = Some((cx, cy));
         let d = OverlayDirective {
             active: true,
             mode: "guide".to_string(),
             cursor_x: Some(cx),
             cursor_y: Some(cy),
+            cursor_trail,
             click_ripple: ripple,
             highlight_box: hbox,
             subtitle: Some(sub.to_string()),
@@ -1009,6 +1043,10 @@ async fn test_bailian_connection(
 }
 
 pub fn run() {
+    #[cfg(feature = "desktop-bench")]
+    if !desktop_bench::prepare() {
+        return;
+    }
     if !win_native::acquire_single_instance_with_retry(1500) {
         agent::append_agent_log(
             "[startup] another LiteSkydive instance is already running; exiting cleanly",
@@ -1024,11 +1062,20 @@ pub fn run() {
         ));
     }
 
+    let context = tauri::generate_context!();
+    #[cfg(feature = "desktop-bench")]
+    let context = {
+        // The fixture owns the desktop. A new worker must not create WebView windows.
+        let mut context = context;
+        context.config_mut().app.windows.clear();
+        context
+    };
     tauri::Builder::default()
         .manage(AppState::new())
         .setup(|app| {
             let handle = app.handle().clone();
 
+            #[cfg(not(feature = "desktop-bench"))]
             tray::build_tray(&handle)?;
 
             let cfg = app.state::<AppState>().config.lock().unwrap().clone();
@@ -1037,6 +1084,7 @@ pub fn run() {
                 let mon = win_native::resolve_target_monitor(&cfg.capture_monitor, None);
                 let _ = setup_overlay_geometry(&overlay, cfg.exclude_overlay_from_capture, mon);
             }
+            #[cfg(not(feature = "desktop-bench"))]
             if let Some(pill) = app.get_webview_window("pill") {
                 app.state::<AppState>().pill_positioned.store(true, Ordering::SeqCst);
                 let _ = configure_pill_layout(&pill, cfg.exclude_overlay_from_capture, false, true);
@@ -1063,6 +1111,8 @@ pub fn run() {
                 }
             });
 
+            #[cfg(feature = "desktop-bench")]
+            desktop_bench::start(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1101,6 +1151,6 @@ pub fn run() {
             get_usage_stats,
             reset_usage_stats,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running LiteSkydive");
 }

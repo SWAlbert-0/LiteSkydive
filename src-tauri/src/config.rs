@@ -315,6 +315,14 @@ impl AppConfig {
 }
 
 pub fn config_path() -> PathBuf {
+    #[cfg(feature = "desktop-bench")]
+    if let Some(root) = crate::desktop_bench::directory() {
+        return root.join("config.json");
+    }
+    user_config_path()
+}
+
+fn user_config_path() -> PathBuf {
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
@@ -322,6 +330,7 @@ pub fn config_path() -> PathBuf {
 }
 
 /// One-time migration from legacy `%APPDATA%\SwiftDive` or `%APPDATA%\LocalSkydive` to `%APPDATA%\LiteSkydive`.
+#[cfg(not(feature = "desktop-bench"))]
 fn migrate_legacy_data_dir_if_needed() {
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
@@ -349,8 +358,9 @@ fn migrate_legacy_data_dir_if_needed() {
 }
 
 pub fn load_config() -> AppConfig {
+    #[cfg(not(feature = "desktop-bench"))]
     migrate_legacy_data_dir_if_needed();
-    let path = config_path();
+    let path = user_config_path();
     let mut cfg = if let Ok(raw) = fs::read_to_string(&path) {
         let clean = raw.trim_start_matches('\u{feff}');
         serde_json::from_str::<AppConfig>(clean).unwrap_or_default()
@@ -358,10 +368,20 @@ pub fn load_config() -> AppConfig {
         AppConfig::default()
     };
     cfg.normalize();
+    #[cfg(feature = "desktop-bench")]
+    {
+        cfg.double_esc_emergency_stop = true;
+        cfg.physical_mouse_override = true;
+        cfg.capture_monitor = "primary".into();
+    }
     cfg
 }
 
 pub fn save_config_to_disk(cfg: &AppConfig) -> Result<(), String> {
+    #[cfg(feature = "desktop-bench")]
+    if crate::desktop_bench::directory().is_some() {
+        return Err("评测进程不保存模型设置".into());
+    }
     let mut normalized = cfg.clone();
     normalized.normalize();
     let path = config_path();

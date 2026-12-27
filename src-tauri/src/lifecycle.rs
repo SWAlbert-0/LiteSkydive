@@ -166,7 +166,8 @@ impl Job {
     }
 
     pub(crate) fn paused(&self) -> bool {
-        self.pauses.load(SeqCst) != 0 || crate::win_native::mouse_pending(self.id)
+        self.pauses.load(SeqCst) != 0
+            || crate::win_native::mouse_pending(self.id)
             || crate::win_native::stop_pending()
     }
 
@@ -610,7 +611,7 @@ impl Decision {
         }
         if id > observed_frame_id {
             if let Some(reason) =
-                scene_change(observed_fp, fp, plan.x.zip(plan.y), &self.navigation)
+                input_change(observed_fp, fp, plan.x.zip(plan.y), &self.navigation)
             {
                 return Err(reason);
             }
@@ -646,13 +647,10 @@ impl Decision {
         new: &[u8],
         target: Option<(f64, f64)>,
     ) -> Option<&'static str> {
-        let reason = scene_change(old, new, target, &self.navigation);
-        // The coarse classifier stops at the first hit. Check every rail independently
-        // even when a centre animation or a dialog masks a simultaneous sidebar change.
+        let reason = input_change(old, new, target, &self.navigation);
         self.keep_navigation.store(
-            reason == Some("center_changed")
+            reason.is_none()
                 && !self.navigation.is_empty()
-                && classify_change(old, new, target, &self.navigation, false).is_none()
                 && navigation_stable(old, new, &self.navigation),
             SeqCst,
         );
@@ -761,6 +759,17 @@ pub(crate) fn navigation_stable(old: &[u8], new: &[u8], points: &[(i32, i32)]) -
             }
             changed < 2
         })
+}
+
+// Input freshness concerns the destination, not the application's business state.
+// Completion verification still uses the full scene classifier.
+pub(crate) fn input_change(
+    old: &[u8],
+    new: &[u8],
+    target: Option<(f64, f64)>,
+    navigation: &[(i32, i32)],
+) -> Option<&'static str> {
+    classify_change(old, new, target, navigation, false)
 }
 
 pub(crate) fn scene_change(
@@ -966,7 +975,7 @@ mod race_tests;
 mod tests {
     use super::*;
     #[test]
-    fn center_change_cannot_mask_simultaneous_navigation_change() {
+    fn input_freshness_and_navigation_identity_are_independent() {
         let job = Job::new();
         let win = (7, "launcher".to_string());
         let mut decision = Decision::begin_with(&job, &win, None);
@@ -978,7 +987,7 @@ mod tests {
         }
         assert_eq!(
             decision.compare_scene(&old, &live, Some((756., 706.))),
-            Some("center_changed")
+            Some("overlay_detected")
         );
         assert!(
             !decision.keep_navigation.load(SeqCst),
@@ -989,15 +998,44 @@ mod tests {
         }
         assert_eq!(
             decision.compare_scene(&old, &live, Some((756., 706.))),
-            Some("center_changed")
+            None
         );
         assert!(decision.keep_navigation.load(SeqCst));
         live[25 * 64 + 8..25 * 64 + 10].fill(255);
         assert_eq!(
             decision.compare_scene(&old, &live, Some((756., 706.))),
-            Some("center_changed")
+            None
         );
         assert!(!decision.keep_navigation.load(SeqCst));
+    }
+
+    #[test]
+    fn unrelated_motion_preserves_actions_but_moving_a_target_invalidates_old_coordinates() {
+        let old = vec![32; 2560];
+        let mut frame = old.clone();
+        for y in 12..24 {
+            frame[y * 64 + 9..y * 64 + 55].fill(220);
+        }
+        for point in [
+            Some((115., 850.)),
+            Some((745., 700.)),
+            Some((912., 80.)),
+            None,
+        ] {
+            assert_eq!(input_change(&old, &frame, point, &[]), None);
+        }
+        assert_eq!(
+            input_change(&old, &frame, Some((510., 450.)), &[]),
+            Some("target_changed")
+        );
+        assert_eq!(
+            input_change(&old, &frame, Some((1001., 450.)), &[]),
+            Some("invalid_target")
+        );
+        assert_eq!(
+            scene_change(&old, &frame, None, &[]),
+            Some("center_changed")
+        );
     }
 
     #[test]

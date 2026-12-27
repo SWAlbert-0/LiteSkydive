@@ -5,7 +5,7 @@ use crate::{
     lifecycle::{Decision, Job},
     selection::foreground,
     usage::{Stage, TurnGuard},
-    win_native::{find_running_target_process, focus_window, open_shortcut},
+    win_native::{find_running_target_process, focus_window, open_file_explorer, open_shortcut},
 };
 use std::{
     path::PathBuf,
@@ -109,8 +109,81 @@ fn ready(name: &str, title: &str) -> bool {
             .is_some_and(|n| same(n.trim_end_matches([' ', '-']), name))
 }
 
+/// Returns true when `actual_exe` is the exact same executable as `expected_exe`
+/// OR resides inside the same dedicated application install directory tree
+/// (e.g. a bootstrapper `D:\Games\AppLauncher\Launcher.exe` spawning a versioned
+/// child `D:\Games\AppLauncher\1.2.8\AppLauncher.exe`).
+/// Generic OS / shared container directories (`Windows`, `Program Files`, `Desktop`,
+/// `Downloads`, `Programs`, etc.) are never treated as a dedicated install tree.
+fn same_app_install_tree(expected_exe: &std::path::Path, actual_exe: &std::path::Path) -> bool {
+    if expected_exe
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&actual_exe.to_string_lossy())
+    {
+        return true;
+    }
+    let Some(expected_dir) = expected_exe.parent() else {
+        return false;
+    };
+    let expected_parts: Vec<String> = expected_dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Prefix(p) => {
+                Some(p.as_os_str().to_string_lossy().to_ascii_lowercase())
+            }
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    // Require at least drive + 2 folders (e.g. `D:\Games\AppName`), rejecting drive roots
+    // and shallow system/user directories like `C:\Windows` or `C:\Program Files`.
+    if expected_parts.len() < 3 {
+        return false;
+    }
+    let leaf = expected_parts.last().map(String::as_str).unwrap_or("");
+    if matches!(
+        leaf,
+        "windows"
+            | "system32"
+            | "syswow64"
+            | "program files"
+            | "program files (x86)"
+            | "programs"
+            | "desktop"
+            | "downloads"
+            | "documents"
+            | "temp"
+            | "tmp"
+            | "local"
+            | "roaming"
+            | "bin"
+    ) {
+        return false;
+    }
+    let actual_parts: Vec<String> = actual_exe
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Prefix(p) => {
+                Some(p.as_os_str().to_string_lossy().to_ascii_lowercase())
+            }
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    actual_parts.len() > expected_parts.len()
+        && actual_parts[..expected_parts.len()] == expected_parts[..]
+}
+
 pub(crate) fn safe_foreground(hwnd: isize) -> bool {
     !catalog::is_shell_window(hwnd)
+}
+
+fn is_file_explorer_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    matches!(
+        n.as_str(),
+        "文件资源管理器" | "资源管理器" | "file explorer" | "windows explorer" | "explorer"
+    )
 }
 
 #[derive(Debug)]
@@ -119,10 +192,11 @@ enum Target {
     ProcessWindow(isize, bool, String),
     Loading,
     Shortcut(PathBuf, PathBuf, String),
+    BuiltinExplorer,
 }
-fn resolve_shortcuts(name: &str) -> Result<Option<Target>, Discovery> {
+fn resolve_shortcuts_from(paths: Vec<PathBuf>) -> Result<Option<Target>, Discovery> {
     let mut result = None;
-    for path in catalog::shortcut_paths(name) {
+    for path in paths {
         let Some((exe, args)) = catalog::shortcut_target(&path) else {
             continue;
         };
@@ -135,6 +209,12 @@ fn resolve_shortcuts(name: &str) -> Result<Option<Target>, Discovery> {
         }
     }
     Ok(result)
+}
+fn resolve_shortcuts(name: &str) -> Result<Option<Target>, Discovery> {
+    if let Some(exact) = resolve_shortcuts_from(catalog::shortcut_paths(name))? {
+        return Ok(Some(exact));
+    }
+    resolve_shortcuts_from(catalog::fuzzy_shortcut_paths(name))
 }
 fn choose_running_target(
     window: Option<(isize, bool)>,
@@ -152,6 +232,9 @@ fn choose_running_target(
 fn resolve(name: &str) -> Result<Target, Discovery> {
     if !valid_name(name) {
         return Err(Discovery::Unknown);
+    }
+    if is_file_explorer_name(name) {
+        return Ok(Target::BuiltinExplorer);
     }
     if let Some((id, min)) = catalog::exact_window(name).map_err(|_| Discovery::Ambiguous)? {
         return Ok(Target::Window(id, min));
@@ -255,7 +338,7 @@ impl LaunchState {
         }
         let mut summary = self.progress.summary();
         if self.search == Search::Spent {
-            summary.push_str("本轮系统搜索已结束，没有新的搜索许可。");
+            summary.push_str("已尝试系统搜索，可根据当前画面继续。");
         }
         if self.dedicated_hwnd.is_some() {
             summary.push_str("同名快捷方式的程序路径与前台进程一致。请区分应用启动界面和最终目标窗口，按用户要求判断终态。");
@@ -276,9 +359,6 @@ impl LaunchState {
             self.progress
                 .sent(self.loading.is_some() || selection.awaiting_result());
         }
-    }
-    pub fn exhausted(&self) -> bool {
-        self.tracking() && self.progress.exhausted()
     }
     pub fn record_probe(&mut self, id: isize, x: f64, y: f64, label: Option<&str>, target: bool) {
         if self.tracking() {
@@ -304,10 +384,6 @@ impl LaunchState {
             decision.trace(job, 0, "application_query=cached");
             return Some(status.describe());
         }
-        if self.progress.query_count() >= 4 {
-            self.progress.duplicate_query();
-            return Some("本任务的只读查询预算已用完，请根据已有证据重新评估");
-        }
         let result = decision
             .while_current(job, Self::discover(name.into()))
             .await?;
@@ -317,28 +393,6 @@ impl LaunchState {
         self.progress.add_query(name.into(), result);
         decision.trace(job, 0, &format!("application_query={result:?}"));
         Some(result.describe())
-    }
-    pub fn search_click_current(&self, hwnd: isize, x: i32, y: i32) -> bool {
-        if self.search != Search::Typed {
-            return true;
-        }
-        let Some(name) = self.goal.clone() else {
-            return false;
-        };
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        if std::thread::Builder::new()
-            .name("search-row-check".into())
-            .spawn(move || {
-                let _ = send
-                    .send(catalog::is_search(hwnd) && catalog::search_app_at(hwnd, x, y, &name));
-            })
-            .is_err()
-        {
-            return false;
-        }
-        receive
-            .recv_timeout(Duration::from_millis(350))
-            .unwrap_or(false)
     }
     pub fn steer(&mut self, note: &str) {
         if !self.active() {
@@ -388,22 +442,34 @@ impl LaunchState {
             return;
         }
         if self.tracking() && safe_foreground(window.0) && !catalog::is_search(window.0) {
+            let actual_exe = catalog::image_path(window.0);
             if let (Some(goal), Some(expected)) = (&self.goal, &self.direct_exe) {
                 if (same(goal, &window.1)
                     || window
                         .1
                         .strip_suffix("启动器")
                         .is_some_and(|title| same(title.trim_end_matches([' ', '-']), goal)))
-                    && catalog::image_path(window.0).as_ref() == Some(expected)
+                    && actual_exe
+                        .as_deref()
+                        .is_some_and(|actual| same_app_install_tree(expected, actual))
                 {
                     self.dedicated_hwnd = Some(window.0);
                     selection.bind_direct_window(Some((window.0, goal.clone())));
                 }
             }
             self.observe_title(&window.1);
-            if self.loading.as_ref().and_then(|l| l.expected_exe.as_deref()).is_some_and(|e| {
-                catalog::window_matches_process(window.0, e)
-            }) {
+            let loading_matched = self
+                .loading
+                .as_ref()
+                .and_then(|l| l.expected_exe.as_deref())
+                .is_some_and(|e| catalog::window_matches_process(window.0, e))
+                || (self.loading.is_some()
+                    && self
+                        .direct_exe
+                        .as_deref()
+                        .zip(actual_exe.as_deref())
+                        .is_some_and(|(exp, act)| same_app_install_tree(exp, act)));
+            if loading_matched {
                 self.confirm_loading_by_exe();
             }
             if self
@@ -479,6 +545,7 @@ impl LaunchState {
         }
         Some("应用正在加载，请等待目标窗口，禁止重复操作")
     }
+    #[cfg(test)]
     fn reject(&mut self) -> Option<&'static str> {
         self.misses += 1;
         if self.misses >= 3 {
@@ -504,60 +571,26 @@ impl LaunchState {
             "type" if self.search == Search::Open => self.search = Search::Typed,
             "click" | "left_click" if self.search == Search::Typed => {
                 self.search = Search::Spent;
-                self.opened = self.goal.clone().map(|n| (n, false));
+                // A search click alone does not establish which application opened.
             }
             _ => (),
         }
     }
-    pub async fn guard(
+    // Count successful input, never inference requests, rejected proposals or waits.
+    pub fn record_input(
         &mut self,
-        plan: &AgentActionPlan,
-        window: &(isize, String),
-        mon: crate::win_native::MonitorRect,
-    ) -> Option<&'static str> {
-        if self.goal.is_none() && self.loading.is_none() && !self.progress.probing {
-            return None;
+        action: &str,
+        search_chord: bool,
+        selection: &crate::selection::Selection,
+    ) {
+        if !matches!(action, "open_app" | "open_launcher") {
+            self.requested(selection);
         }
-        let shell = !safe_foreground(window.0);
-        let search = catalog::is_search(window.0);
-        let mut verified_result = false;
-        if search
-            && self.search == Search::Typed
-            && matches!(plan.action.as_str(), "click" | "left_click")
-        {
-            if let (Some(name), Some((x, y))) = (self.goal.clone(), plan.x.zip(plan.y)) {
-                let hwnd = window.0;
-                let point = mon.norm_to_physical(x, y);
-                verified_result = matches!(
-                    tokio::time::timeout(
-                        Duration::from_millis(350),
-                        tokio::task::spawn_blocking(move || catalog::search_app_at(
-                            hwnd, point.0, point.1, &name
-                        ))
-                    )
-                    .await,
-                    Ok(Ok(true))
-                );
-            }
+        if action != "hotkey" || search_chord {
+            self.record(action);
         }
-        if self.dedicated_hwnd.is_some_and(|hwnd| hwnd != window.0) {
-            self.dedicated_hwnd = None;
-        }
-        if !shell
-            && !search
-            && self
-                .loading
-                .as_ref()
-                .and_then(|l| l.expected_exe.as_deref())
-                .is_some_and(|e| catalog::window_matches_process(window.0, e))
-        {
-            self.confirm_loading_by_exe();
-        }
-        if self.loading.is_none() && self.progress.rejects_probe(plan, window.0) {
-            return Some("当前假设没有新的目标证据，该探查未执行。请重新评估入口与目标的关系。");
-        }
-        self.guard_with(plan, &window.1, shell, search, verified_result)
     }
+    #[cfg(test)]
     fn guard_with(
         &mut self,
         plan: &AgentActionPlan,
@@ -644,13 +677,13 @@ impl LaunchState {
                     && plan.y.is_none()
             }
             "click" | "left_click" => {
-                (platform || (search && self.search == Search::Typed && verified_result))
+                (platform || target || (search && self.search == Search::Typed && verified_result))
                     && !plan.double_click.unwrap_or(false)
                     && plan.count.unwrap_or(1) == 1
                     && !plan.alt_click.unwrap_or(false)
                     && plan.button.as_deref().unwrap_or("left") == "left"
             }
-            "hover" | "scroll" => platform,
+            "hover" | "scroll" => platform || target,
             _ => false,
         };
         if !allowed {
@@ -740,14 +773,18 @@ impl LaunchState {
             Target::Shortcut(_, exe, _) if self.goal.as_deref().is_some_and(|g| same(g, name)) => {
                 Some(exe.clone())
             }
+            Target::Window(id, _) | Target::ProcessWindow(id, _, _)
+                if self.goal.as_deref().is_some_and(|g| same(g, name)) =>
+            {
+                catalog::image_path(*id)
+            }
             _ => None,
         };
         let loading_exe = match &target {
             Target::ProcessWindow(_, _, exe) => Some(exe.clone()),
-            Target::Shortcut(_, exe, _) => exe
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_owned),
+            Target::Shortcut(_, exe, _) => {
+                exe.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+            }
             _ => None,
         };
         let kind = match target {
@@ -775,6 +812,11 @@ impl LaunchState {
                 turn.input_succeeded();
                 "shortcut"
             }
+            Target::BuiltinExplorer => {
+                open_file_explorer()?;
+                turn.input_succeeded();
+                "builtin_explorer"
+            }
             Target::Loading => "running",
         };
         let via = launcher || self.goal.as_ref().is_some_and(|g| !same(g, name));
@@ -793,11 +835,19 @@ impl LaunchState {
             expected_exe: loading_exe.clone(),
         });
         let _wait = turn.stage(Stage::Wait);
-        while start.elapsed() < Duration::from_millis(2300) && decision.valid_revision(job) {
+        let fresh_launch = matches!(kind, "shortcut" | "builtin_explorer");
+        // Cold-starting desktop apps (Electron/IDEs/creative suites/launchers) often need
+        // 2.5–4.5s before presenting their main window; exit immediately on arrival.
+        while start.elapsed() < Duration::from_millis(4500) && decision.valid_revision(job) {
             let (hwnd, title) = foreground();
             let fg_matches_exe = loading_exe
                 .as_deref()
-                .is_some_and(|e| catalog::window_matches_process(hwnd, e));
+                .is_some_and(|e| catalog::window_matches_process(hwnd, e))
+                || self
+                    .direct_exe
+                    .as_deref()
+                    .zip(catalog::image_path(hwnd).as_deref())
+                    .is_some_and(|(exp, act)| same_app_install_tree(exp, act));
             if safe_foreground(hwnd)
                 && (fg_matches_exe || self.block_at("done", &title, Instant::now()).is_none())
             {
@@ -806,6 +856,11 @@ impl LaunchState {
                 } else {
                     self.observe_title(&title);
                 }
+                // Brief first-paint settle on fresh launches so GPU/Electron/WebView windows
+                // finish rendering their initial UI instead of returning a blank first frame.
+                if fresh_launch && decision.valid_revision(job) {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
                 return Ok(if via {
                     "中间应用已打开，核对导航和目标选中状态，尚未启动目标。"
                 } else {
@@ -813,7 +868,7 @@ impl LaunchState {
                 }
                 .into());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
         Ok("窗口尚未核实，请等待，不要重复启动".into())
     }
@@ -832,6 +887,26 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn only_executed_inputs_advance_exploration_and_hotkeys_keep_their_identity() {
+        let mut state = state();
+        let selection = crate::selection::Selection::default();
+        state.progress.opened(true);
+        for _ in 0..12 {
+            state.progress.prepare(false, false);
+        }
+        assert_eq!(state.progress.branch, 0);
+        state.record_input("hotkey", false, &selection);
+        assert!(state.search == Search::Fresh);
+        for _ in 0..10 {
+            state.record_input("hover", false, &selection);
+        }
+        assert_eq!(state.progress.branch, 11);
+        assert!(state.progress.replan());
+        state.record_input("hotkey", true, &selection);
+        assert!(state.search == Search::Open);
+    }
+
     #[test]
     fn mixed_search_rejects_folders_and_allows_new_model_entry() {
         let mut s = state();
@@ -1176,5 +1251,66 @@ mod tests {
         assert!(s.already_missed("  MINIMAX "));
         assert!(!s.already_missed("MiniMax Code"));
         assert_eq!(s.failed_names.len(), 1);
+    }
+
+    #[test]
+    fn same_app_install_tree_allows_versioned_bootstrapper_subdirectories_only() {
+        // Bootstrapper in dedicated app dir -> versioned child launcher exe
+        assert!(same_app_install_tree(
+            std::path::Path::new(r"D:\Games\DemoLauncher\Launcher.exe"),
+            std::path::Path::new(r"D:\Games\DemoLauncher\1.2.8.2416\DemoLauncherCN.exe"),
+        ));
+        assert!(same_app_install_tree(
+            std::path::Path::new(r"C:\Users\Dev\AppData\Local\ChatApp\Update.exe"),
+            std::path::Path::new(r"C:\Users\Dev\AppData\Local\ChatApp\app-1.0.9\ChatApp.exe"),
+        ));
+        // Unrelated app directory must NOT match
+        assert!(!same_app_install_tree(
+            std::path::Path::new(r"D:\Games\DemoLauncher\Launcher.exe"),
+            std::path::Path::new(r"D:\Games\OtherGame\Game.exe"),
+        ));
+        // Generic OS / shared roots must NEVER match sibling/child apps
+        assert!(!same_app_install_tree(
+            std::path::Path::new(r"C:\Windows\notepad.exe"),
+            std::path::Path::new(r"C:\Windows\System32\calc.exe"),
+        ));
+        assert!(!same_app_install_tree(
+            std::path::Path::new(r"C:\Program Files\foo.exe"),
+            std::path::Path::new(r"C:\Program Files\OtherApp\bar.exe"),
+        ));
+        assert!(!same_app_install_tree(
+            std::path::Path::new(r"C:\Users\Dev\Desktop\tool.exe"),
+            std::path::Path::new(r"C:\Users\Dev\Desktop\Sub\other.exe"),
+        ));
+    }
+
+    #[test]
+    fn verified_target_window_allows_in_window_clicks_while_shell_and_search_stay_blocked() {
+        let mut s = LaunchState {
+            goal: Some("星海纪元".into()),
+            ..Default::default()
+        };
+        let click = plan(r#"{"action":"click","x":785,"y":686,"reason":"点击开始游戏"}"#);
+        // Once the non-shell, non-search target window is foreground, clicking inside it is allowed
+        assert!(s
+            .guard_with(&click, "星海纪元", false, false, false)
+            .is_none());
+        // Explorer folder with same name or Start Menu search stays strictly blocked
+        assert!(s
+            .guard_with(&click, "星海纪元", true, false, false)
+            .is_some());
+        assert!(s.guard_with(&click, "搜索", false, true, false).is_some());
+    }
+
+    #[test]
+    fn builtin_file_explorer_names_resolve_without_requiring_shortcuts() {
+        assert!(is_file_explorer_name("文件资源管理器"));
+        assert!(is_file_explorer_name("资源管理器"));
+        assert!(is_file_explorer_name("File Explorer"));
+        assert!(!is_file_explorer_name("Visual Studio Code"));
+        assert!(matches!(
+            resolve("文件资源管理器"),
+            Ok(Target::BuiltinExplorer)
+        ));
     }
 }

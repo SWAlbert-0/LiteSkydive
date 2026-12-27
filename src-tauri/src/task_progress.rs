@@ -1,6 +1,7 @@
 //! Task-scoped observations, independent of pixel-bound input permissions.
 //! No paths, old user notes or replayable coordinates enter this summary.
 use super::{same, Target};
+#[cfg(test)]
 use crate::agent::AgentActionPlan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,9 +19,10 @@ impl Discovery {
         match target {
             Target::Window(..) | Target::ProcessWindow(..) => Self::Window,
             Target::Loading => Self::Running,
-            Target::Shortcut(..) => Self::Shortcut,
+            Target::Shortcut(..) | Target::BuiltinExplorer => Self::Shortcut,
         }
     }
+    #[cfg(test)]
     pub(super) fn found(self) -> bool {
         matches!(self, Self::Window | Self::Running | Self::Shortcut)
     }
@@ -60,12 +62,9 @@ impl TaskProgress {
             .find(|(n, _)| same(n, name))
             .map(|(_, d)| *d)
     }
-    pub fn query_count(&self) -> usize {
-        self.queries.len()
-    }
     pub fn duplicate_query(&mut self) {
         self.repeated_queries += 1;
-        self.last_result = Some("该查询已执行或超过预算，没有新增信息");
+        self.last_result = Some("该名称已查询，返回上次结果");
         if self.repeated_queries >= 2 {
             self.rejected += 1;
         }
@@ -138,9 +137,11 @@ impl TaskProgress {
     pub fn replan(&self) -> bool {
         !self.confirmed && ((self.probing && self.branch >= 3) || self.rejected > 0)
     }
+    #[cfg(test)]
     pub fn exhausted(&self) -> bool {
         self.rejected >= 3 || (self.attempts >= 24 && !self.confirmed)
     }
+    #[cfg(test)]
     pub fn rejects_probe(&mut self, plan: &AgentActionPlan, hwnd: isize) -> bool {
         if !matches!(
             plan.action.as_str(),
@@ -184,10 +185,10 @@ impl TaskProgress {
         }
         if self.probing && !self.confirmed {
             let named = self.probes.iter().filter(|p| p.3).count();
-            out.push_str(&format!("当前中间入口与目标的关系仍未证实。已探查 {} 处，{} 处读到其他名称，{} 轮没有获得目标证据。",self.probes.len(),named,self.branch));
+            out.push_str(&format!("当前中间入口与目标的关系仍未证实。已探查 {} 处，{} 处读到其他名称，{} 次操作后仍待确认。",self.probes.len(),named,self.branch));
         }
         if self.replan() {
-            out.push_str("\n需要重新评估：最初假设还成立吗？根据当前证据选择不同的验证方法或其他有依据的入口。证据不足可请求用户补充。禁止把重复动作当作进展。");
+            out.push_str("\n可根据最新画面重新评估当前判断，继续探索或调整方法。");
         }
         out
     }

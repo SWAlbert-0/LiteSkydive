@@ -1,11 +1,25 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { scope, checkEval, checkReplay } from './Check-LiteSkydive.mjs'
+import { scope, checkEval, checkReplay, rustTestCommands } from './Check-LiteSkydive.mjs'
+
+test('run the offline Realtime transport target before the Rust library suite', () => {
+  assert.deepEqual(rustTestCommands('src-tauri/Cargo.toml'), [
+    ['Realtime transport', [
+      'test', '--offline', '--locked', '--manifest-path', 'src-tauri/Cargo.toml',
+      '--test', 'realtime_transport', '--quiet',
+    ]],
+    ['Rust + built-in replays', [
+      'test', '--offline', '--locked', '--manifest-path', 'src-tauri/Cargo.toml',
+      '--lib', '--quiet', '--', '--skip', 'video_stream::tests::dxgi_video_stream_captures_frame',
+    ]],
+  ])
+})
 
 test('select the relevant local suites and default to both on uncertainty', () => {
   for (const [files, ui, rust] of [
     [['src/pill/PillApp.tsx'], true, false],
     [['src-tauri/src/lib.rs'], false, true],
+    [['src-tauri/tests/realtime_transport/session.rs'], false, true],
     [['README.en.md', 'docs/ARCHITECTURE.md'], false, false],
     [[], true, true],
     [['src-tauri/src/realtime.rs', 'src/types.ts'], true, true],

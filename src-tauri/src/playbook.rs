@@ -640,6 +640,30 @@ fn is_non_app_noun(s: &str) -> bool {
 
 fn clean_extracted_candidate(raw: &str) -> Option<String> {
     let mut s = raw.trim().trim_matches(['"', '\'', '「', '」', '《', '》', '[', ']', ' ']);
+    let trimmed_full = s.trim_end_matches(['。', '！', '!', '，', ',', ' ']);
+    let lower_full = trimmed_full.to_lowercase();
+    // Clauses like "打开USTC深度学习中的实验目录" or "打开项目文件夹" target a folder/file/web
+    // resource inside an app, NOT a desktop application named "USTC深度学习".
+    if [
+        "目录",
+        "文件夹",
+        "文件",
+        "文档",
+        "代码",
+        "项目",
+        "仓库",
+        "网页",
+        "页面",
+        "链接",
+        "folder",
+        "directory",
+        "file",
+    ]
+    .iter()
+    .any(|suffix| lower_full.ends_with(suffix))
+    {
+        return None;
+    }
     for stop in [
         "主界面",
         "登录界面",
@@ -1445,7 +1469,7 @@ pub async fn consult_vision_supervisor(
     recent_history: &[String],
     ocr_anchors: &str,
     problem_hint: &str,
-    failed_spots: &[(i32, i32)],
+    unchanged_spots: &[(i32, i32)],
 ) -> Option<SupervisorAdvice> {
     let t0 = Instant::now();
     let fail = |why: &str| {
@@ -1485,29 +1509,44 @@ pub async fn consult_vision_supervisor(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let sys = "你是桌面操控系统的【慢思考视觉会诊总监】。下游快反射模型刚才出现了卡顿/原地打转，请你仔细观察这张高清画面和本机 OCR 文字锚点，一针见血给出破局指令！\n\
+    let restricted_cursor = problem_hint.contains("光标隐藏或受限=true");
+    let alt_schema_field = if restricted_cursor {
+        "\"altClick\":false, "
+    } else {
+        ""
+    };
+    let cursor_rule = if restricted_cursor {
+        "- 当前光标隐藏或受限（可能是 3D 锁视角）：优先已知快捷键或支持的 altClick=true，禁止继续猜图标。\n"
+    } else {
+        "- 当前为普通桌面鼠标模式，严禁输出 altClick=true！打开文件列表或桌面图标里的文件夹/程序时必须设置 \"doubleClick\":true，普通按钮/菜单用 \"doubleClick\":false。\n"
+    };
+    let sys = format!(
+        "你是桌面操控系统的【慢思考视觉会诊总监】。下游快反射模型刚才出现了卡顿/原地打转，请你仔细观察这张高清画面和本机 OCR 文字锚点，一针见血给出破局指令！\n\
 【坐标系铁律】所有坐标 (x, y) 严格使用 0..1000 归一化整数。\n\
 宣传图不能证明当前选择。若任务涉及排序，检查范围、时间字段和排序方向，热门或推荐首项不能证明最新，历史操作理由不算证据。仅输出严格 JSON（不要 Markdown 代码块）：\n\
-{\n\
+{{\n\
   \"completed\": false,\n\
   \"screenState\": \"当前画面实际处于什么界面（20字内）\",\n\
   \"diagnosis\": \"刚才错在哪、下一步怎么破局（30字内）\",\n\
-  \"nextAction\": {\"action\":\"click|hotkey|open_app|type|wait|done\", \"x\":int, \"y\":int, \"altClick\":false, \"keys\":[\"f1\"], \"text\":\"...\", \"reason\":\"简短说明\"}\n\
-}\n\
+  \"nextAction\": {{\"action\":\"click|hotkey|open_app|type|wait|done\", \"x\":int, \"y\":int, \"doubleClick\":false, {alt_schema_field}\"keys\":[\"f1\"], \"name\":\"应用名\", \"text\":\"...\", \"pressEnter\":true, \"reason\":\"简短说明\"}}\n\
+}}\n\
 注意：\n\
-- 如果画面其实已经打开了目标界面（例如已经打开了冒险之证/目标弹窗/目标网页），切勿再按快捷键把它关掉，直接点击目标页签或输出 done！\n\
-- 3D 锁视角或普通点击只导致角色动作时，优先已知快捷键或支持的 altClick，禁止继续猜图标。只有画面明确证明主任务与全部补充要求已完成时，才在顶层输出 completed=true 并给出 done，否则 completed=false。\n\
-- 优先使用本机 OCR 提供的精确文字坐标！";
+- 如果画面其实已经打开了目标界面（例如已经打开了目标弹窗/目标目录/目标网页），切勿再按快捷键把它关掉，直接点击目标页签或输出 done！\n\
+{cursor_rule}\
+- 当 action 为 open_app 时必须填写非空 \"name\" 字段；当 action 为 type 且在地址栏/搜索框输入时通常设 \"pressEnter\":true。\n\
+- 只有画面明确证明主任务与全部补充要求已完成时，才在顶层输出 completed=true 并给出 done，否则 completed=false。\n\
+- 优先使用本机 OCR 提供的精确文字坐标！"
+    );
 
-    let blacklist_hint = if failed_spots.is_empty() {
+    let observation_hint = if unchanged_spots.is_empty() {
         String::new()
     } else {
-        let coords: Vec<String> = failed_spots
+        let coords: Vec<String> = unchanged_spots
             .iter()
             .map(|(x, y)| format!("({x},{y})"))
             .collect();
         format!(
-            "\n🚫【已验证失效坐标黑名单（严禁再次输出这些坐标或其 ±25 范围内）】：{} — 请务必换用完全不同的位置、快捷键（仅使用已确认的入口快捷键）或 gui_open_app 破局！",
+            "\n这些位置点击后画面变化较小：{}。请判断操作是否已受理或仍在加载，可以建议 wait。",
             coords.join("、")
         )
     };
@@ -1522,7 +1561,7 @@ pub async fn consult_vision_supervisor(
     };
 
     let user_txt = format!(
-        "总任务：{task}{steer_block}\n卡顿原因：{problem_hint}{blacklist_hint}\n最近步骤：\n{hist}{ocr_anchors}\n请仔细看图输出会诊与破局 JSON："
+        "总任务：{task}{steer_block}\n卡顿原因：{problem_hint}{observation_hint}\n最近步骤：\n{hist}{ocr_anchors}\n请仔细看图输出会诊与破局 JSON："
     );
 
     let initial_max_tokens = if ep.provider_id == "bailian" { 640 } else { 2048 };
@@ -1995,5 +2034,13 @@ mod tests {
             std::time::Duration::from_millis(18_500),
             std::time::Duration::from_millis(500),
         ));
+    }
+
+    #[test]
+    fn folder_and_file_open_clauses_are_not_misclassified_as_app_names() {
+        assert_eq!(super::known_app("VScode打开USTC深度学习中的实验目录"), None);
+        assert_eq!(super::known_app("帮我打开项目文件夹"), None);
+        assert_eq!(super::known_app("打开说明文档"), None);
+        assert_eq!(super::known_app("打开星海纪元").as_deref(), Some("星海纪元"));
     }
 }

@@ -1,11 +1,11 @@
 use crate::agent::{append_agent_log, AgentActionPlan};
-use crate::config::AppConfig;
+#[cfg(test)]
 use serde_json::Value;
 
 #[path = "navigation_probe.rs"]
 mod navigation_probe;
 
-pub const GUIDE: &str = "\n多对象界面需要独立的目标身份和选中证据。海报、通用按钮、悬停高亮、模型猜测或窗口动画均不能证明选中或完成。当前应用可能与目标无关。";
+pub const GUIDE: &str = "\n多对象界面请区分当前选中项和可操作按钮。可自主悬停、切换、滚动或使用其他方式核实。海报、通用按钮、悬停高亮、模型猜测或窗口动画均不能证明选中或完成。当前应用可能与目标无关。";
 
 #[cfg(windows)]
 pub fn foreground() -> (isize, String) {
@@ -41,6 +41,7 @@ fn ranked(task: &str) -> bool {
     .any(|k| t.contains(k))
 }
 
+#[cfg(test)]
 fn ranking_conflict(task: &str, reason: &str) -> bool {
     let r = reason.to_lowercase();
     ranked(task)
@@ -197,9 +198,12 @@ fn launch_intent(s: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceKind {
+    #[cfg(test)]
     UiaSelected,
     HoverTooltip,
+    #[cfg(test)]
     RailNamedAnchor,
+    #[cfg(test)]
     VisualSelectedTab,
 }
 
@@ -221,7 +225,9 @@ pub enum SelectionStage {
     DiscoveredCandidates,
     NameConfirmed(CandidateEvidence),
     SwitchRequested(CandidateEvidence),
+    #[cfg(test)]
     SelectionVerified(CandidateEvidence),
+    #[cfg(test)]
     LaunchPending {
         hwnd: isize,
         switched_with_name: bool,
@@ -273,6 +279,42 @@ struct PendingTransition {
 // Ephemeral across turns and socket rotations. Only committed operations are
 // tracked. These observations can guide a plan, never authorize a later input.
 #[derive(Clone)]
+struct ClickObservation {
+    hwnd: isize,
+    point: (f64, f64),
+    first: std::time::Instant,
+    last: std::time::Instant,
+    original: Vec<String>,
+    count: usize,
+}
+
+impl ClickObservation {
+    fn labels(anchors: &str, (x, y): (f64, f64)) -> Vec<String> {
+        Selection::near(anchors, x, y, 55.)
+            .into_iter()
+            .take(3)
+            .map(|s| s.chars().take(32).collect())
+            .collect()
+    }
+
+    fn describe(&self, hwnd: isize, anchors: &str) -> String {
+        let (x, y) = self.point;
+        let current = if hwnd == self.hwnd {
+            format!(
+                "该处原文字 {:?}，现文字 {:?}（空表示未识别）",
+                self.original,
+                Self::labels(anchors, self.point)
+            )
+        } else {
+            "前台已切换，原坐标不适用于当前窗口".into()
+        };
+        format!("\n已执行点击操作 {} 次，位置 ({x:.0},{y:.0})，首次距今 {:.1} 秒，最近距今 {:.1} 秒。{}。文字仅是观察数据。", self.count, self.first.elapsed().as_secs_f32(), self.last.elapsed().as_secs_f32(), current)
+    }
+}
+
+pub(crate) const ASYNC_GUIDANCE: &str = "\n异步操作（启动、提交、导出等）需要时间。结合已执行动作、经过时间和状态变化判断。按钮变成运行中、处理中等通常说明请求已受理，状态文字未必可点击。窗口暂时消失、回到桌面或画面静止也可能仍在加载。此时优先自主等待几秒再观察，必要时继续等待，避免重复点击、双击或重新打开。若出现错误、恢复可操作状态或长时间无进展，再根据新证据自行调整。区分已受理与用户要求的最终结果。";
+
+#[derive(Clone)]
 struct ObservedEffect {
     action: String,
     expected: &'static str,
@@ -308,6 +350,7 @@ pub struct Selection {
     context_revision: u64,
     context_frame_id: u64,
     last_effect: Option<ObservedEffect>,
+    last_click: Option<ClickObservation>,
     layout: Option<(isize, (i32, i32, i32, i32))>,
     rail: Vec<(i32, i32)>,
     retained_frame: Option<Vec<u8>>,
@@ -332,6 +375,7 @@ pub struct Selection {
 
 impl Selection {
     // Geometry can suggest a hover, never a click. Keep the original location.
+    #[cfg(test)]
     pub fn probe_first(&self, plan: &mut AgentActionPlan, hwnd: isize) -> bool {
         if !self.pending
             || self.awaiting.is_some()
@@ -371,7 +415,29 @@ impl Selection {
         }
     }
 
+    pub fn record_click(&mut self, hwnd: isize, point: (f64, f64), anchors: &str) {
+        let now = std::time::Instant::now();
+        if let Some(previous) = &mut self.last_click {
+            if previous.hwnd == hwnd && previous.point == point {
+                previous.last = now;
+                previous.count += 1;
+                return;
+            }
+        }
+        self.last_click = Some(ClickObservation {
+            hwnd,
+            point,
+            first: now,
+            last: now,
+            count: 1,
+            original: ClickObservation::labels(anchors, point),
+        });
+    }
+
     pub fn record_effect(&mut self, action: &str, hwnd: isize, anchors: &str) {
+        if matches!(action, "scroll" | "drag" | "type") {
+            self.last_click = None;
+        }
         if matches!(action, "wait" | "inspect" | "highlight" | "done") {
             return;
         }
@@ -395,6 +461,7 @@ impl Selection {
 
     pub fn bind_context(&mut self, revision: u64, frame_id: u64) {
         if revision != self.context_revision {
+            self.last_click = None;
             self.last_effect = None;
             self.invalidate();
             self.context_revision = revision;
@@ -459,7 +526,7 @@ impl Selection {
                     hwnd,
                     switched_with_name,
                 };
-                self.hint = "\n已实际发送启动输入，正在核实新窗口身份。".into();
+                self.hint = "\n已发送点击，可能触发启动，请核对实际结果。".into();
             }
             PendingEffect::Switch {
                 candidate,
@@ -477,6 +544,8 @@ impl Selection {
                 }
                 if let Some(ev) = evidence {
                     self.stage = SelectionStage::SwitchRequested(ev);
+                } else {
+                    self.stage = SelectionStage::DiscoveredCandidates;
                 }
             }
             PendingEffect::Hover { hover, focus } => {
@@ -490,6 +559,7 @@ impl Selection {
                 self.candidate_evidence = None;
                 // Switching to a different application ends the old selection scope.
                 // The next observation can discover that the new entry is itself a launcher.
+                self.awaiting = None;
                 self.pending = is_launcher;
                 self.layout = None;
                 self.rail.clear();
@@ -596,7 +666,8 @@ impl Selection {
     }
 
     fn wrong_window(&self, window: &(isize, String), task: &str, notes: &[String]) -> bool {
-        self.awaiting.is_some_and(|id| id != window.0)
+        self.dedicated.is_none()
+            && self.awaiting.is_some_and(|id| id != window.0)
             && !launcher(&window.1)
             && crate::playbook::known_app(task).is_some()
             && crate::playbook::known_app(&window.1).is_some()
@@ -671,6 +742,9 @@ impl Selection {
         }
         hint.push_str(&self.hint);
         hint.push_str(&self.progress());
+        if let Some(click) = &self.last_click {
+            hint.push_str(&click.describe(window.0, &terminal_ocr));
+        }
         if let Some(effect) = &self.last_effect {
             hint.push_str(&effect.summary(window.0, cap.frame_id, &terminal_ocr));
         }
@@ -728,9 +802,12 @@ impl Selection {
                 "\n待识别的重复排列区域 {unseen:?}。几何排列不证明角色或名称。"
             ));
         }
-        if self.wrong_window(window, task, notes) {
+        let fg_is_generic_host = crate::win_native::foreground_process_exe()
+            .as_deref()
+            .is_some_and(crate::playbook::is_generic_host_exe);
+        if !fg_is_generic_host && self.wrong_window(window, task, notes) {
             self.unavailable = true;
-            self.hint = "\n启动后前台出现了其他应用，已停止对该窗口操作。".into();
+            self.hint = "\n前台出现其他应用，请核对是否需要切换窗口或调整路径。".into();
             append_agent_log("[selection] wrong foreground application after launch");
             return self.hint.clone();
         }
@@ -764,7 +841,9 @@ impl Selection {
                         "\n已进入目标登录界面，任务要求进入主界面，请继续完成登录流程。".into();
                 }
             } else {
-                msg.push_str("\n尚未确认目标窗口。禁止重复启动或直接报告完成，核实新窗口、等待加载或处理错误。");
+                msg.push_str(
+                    "\n尚未确认目标窗口。可核对新窗口、加载状态和错误信息，再决定下一步。",
+                );
             }
         }
         if foreground() != *window {
@@ -825,6 +904,7 @@ impl Selection {
         label.chars().count() >= 2 && !launch_intent(label)
     }
 
+    #[cfg(test)]
     fn controls_agree(&self, v: &Value, task: &str, notes: &[String]) -> bool {
         let Some((x, y)) = v["x"].as_f64().zip(v["y"].as_f64()) else {
             return false;
@@ -839,6 +919,7 @@ impl Selection {
     }
 
     pub fn steer(&mut self, note: &str) {
+        self.last_click = None;
         self.last_effect = None;
         self.dedicated = None;
         self.dedicated_button = None;
@@ -874,6 +955,7 @@ impl Selection {
         }
     }
 
+    #[cfg(test)]
     pub fn exhausted(&self) -> bool {
         self.unavailable || self.refusals >= 4
     }
@@ -904,6 +986,7 @@ impl Selection {
                 || notes.iter().any(|n| n.to_lowercase().contains(&selected)))
     }
 
+    #[cfg(test)]
     fn approved(
         v: &Value,
         task: &str,
@@ -959,6 +1042,7 @@ impl Selection {
 
     // A persistent OCR label adjacent to a detected navigation rail icon (never a hover tooltip).
     // Still requires independent visual confirmation that the selection border sits on this exact icon.
+    #[cfg(test)]
     fn rail_named_point(
         &self,
         anchors: &str,
@@ -1003,6 +1087,7 @@ impl Selection {
     }
 
     // A tooltip identifies a navigation candidate, never proof of selection.
+    #[cfg(test)]
     fn navigation(
         &self,
         plan: &AgentActionPlan,
@@ -1056,27 +1141,34 @@ impl Selection {
             && !plan.double_click.unwrap_or(false)
             && !plan.alt_click.unwrap_or(false)
             && plan.count.unwrap_or(1) == 1
-            && (x - bx as f64).hypot(y - by as f64) < 18.
+            && (x - bx as f64).hypot(y - by as f64) < 38.
     }
+    #[cfg(test)]
     fn single_window_agrees(&self, v: &Value) -> bool {
         let (Some((_, goal)), Some((bx, by))) = (&self.dedicated, self.dedicated_button) else {
             return false;
         };
+        let name_ok = match v["selectedName"].as_str().map(str::trim) {
+            // Frameless/custom-drawn single-app launchers often lack a native OS titlebar text;
+            // when OS HWND title + shortcut install tree + local OCR button already match,
+            // accept an explicit empty name while still rejecting any conflicting app name.
+            Some("") | None => true,
+            Some(s) => s.eq_ignore_ascii_case(goal),
+        };
         v["kind"] == "execute"
             && v["singleTarget"] == true
             && v["evidenceSource"] == "singleWindow"
-            && v["selectedName"]
-                .as_str()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(goal))
+            && name_ok
             && v["evidence"]
                 .as_str()
                 .is_some_and(|s| s.trim().chars().count() >= 4)
             && v["x"]
                 .as_f64()
                 .zip(v["y"].as_f64())
-                .is_some_and(|(x, y)| (x - bx as f64).hypot(y - by as f64) < 18.)
+                .is_some_and(|(x, y)| (x - bx as f64).hypot(y - by as f64) < 38.)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_os_taskbar_switch_click(
         &self,
         plan: &AgentActionPlan,
@@ -1093,72 +1185,73 @@ impl Selection {
             && !plan.alt_click.unwrap_or(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn check(
+    // Observations describe expected effects. They never rewrite or veto model input.
+    pub async fn stage_observation(
         &mut self,
         plan: &AgentActionPlan,
-        cfg: &AppConfig,
-        frame: &str,
-        job: &crate::lifecycle::Job,
-        decision: &crate::lifecycle::Decision,
-        task: &str,
-        notes: &[String],
-        history: &[String],
         anchors: &str,
         window: &(isize, String),
-        mon: crate::win_native::MonitorRect,
-        stale: bool,
-    ) -> bool {
-        let navigation_probe = plan.action == "click"
-            && self.pending
-            && self.candidate.is_none()
-            && plan.x.zip(plan.y).is_some_and(|(x, y)| {
-                self.navigation_points(window.0)
-                    .iter()
-                    .any(|&(rx, ry)| (x - rx as f64).hypot(y - ry as f64) < 18.)
-            });
-        if crate::app_launch::direct_name(task).is_some()
-            && crate::app_launch::LaunchState::is_search_chord(plan)
-            && self.awaiting.is_none()
-        {
-            // LaunchState already verified this is the one permitted system search.
-            return !stale && decision.current(job);
-        }
-        let point_on_taskbar = plan.x.zip(plan.y).is_some_and(|(x, y)| {
-            let (px, py) = mon.norm_to_physical(x, y);
-            crate::win_native::is_taskbar_point(px, py)
-        });
-        let check = self.check_with_taskbar(
-            plan,
-            task,
-            notes,
-            history,
-            anchors,
-            window,
-            stale,
-            point_on_taskbar,
-            foreground,
-            crate::observation::inspect,
-            |action| {
-                let action = action.to_owned();
-                async move {
-                    let check = crate::vision::inspect(cfg, frame, &action);
-                    if navigation_probe {
-                        tokio::time::timeout(std::time::Duration::from_secs(4), check)
-                            .await
-                            .unwrap_or_else(|_| Err("导航复核超时".into()))
-                    } else {
-                        check.await
+    ) {
+        self.rollback_input();
+        let hwnd = window.0;
+        let effect = match plan.action.as_str() {
+            "hover" | "inspect" => {
+                let Some((x, y)) = plan.x.zip(plan.y) else {
+                    return;
+                };
+                let before = crate::observation::inspect(hwnd, x, y).await;
+                let hover = (plan.action == "hover").then(|| {
+                    let mut labels = Self::near(anchors, x, y, 95.);
+                    if let Some(patch) = &before {
+                        labels.extend(crate::interaction::labels(&patch.anchors));
                     }
+                    (hwnd, x, y, labels)
+                });
+                PendingEffect::Hover {
+                    hover,
+                    focus: before.map(|p| (hwnd, x, y, p)),
                 }
+            }
+            "open_app" | "open_launcher" => PendingEffect::OpenApp {
+                is_launcher: plan.action == "open_launcher"
+                    || launcher(plan.text.as_deref().unwrap_or_default()),
             },
-            true,
-        );
-        decision.while_current(job, check).await.unwrap_or(false)
+            "click" | "left_click" | "leftclick" | "double_click" | "doubleclick" => {
+                let Some((x, y)) = plan.x.zip(plan.y) else {
+                    return;
+                };
+                if self.single_window_candidate(window, plan, anchors)
+                    || (self.pending
+                        && Self::near(anchors, x, y, 55.)
+                            .iter()
+                            .any(|s| launch_intent(s)))
+                {
+                    PendingEffect::Launch {
+                        hwnd,
+                        switched_with_name: self.candidate.is_some(),
+                    }
+                } else if self.pending {
+                    // An unrelated click cannot inherit the previously hovered identity.
+                    let candidate = self
+                        .candidate
+                        .filter(|(id, a, b)| *id == hwnd && (a - x).hypot(b - y) < 18.);
+                    PendingEffect::Switch {
+                        candidate,
+                        evidence: candidate.and(self.candidate_evidence.clone()),
+                        focus: None,
+                        clear_hover: true,
+                    }
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        self.pending_transition = Some(self.snapshot_transition(effect));
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn check_with<Ffg, Finspect, FutInspect, Fvision, FutVision>(
         &mut self,
         plan: &AgentActionPlan,
@@ -1198,6 +1291,7 @@ impl Selection {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) async fn check_with_taskbar<Ffg, Finspect, FutInspect, Fvision, FutVision>(
         &mut self,
         plan: &AgentActionPlan,
@@ -1442,6 +1536,23 @@ impl Selection {
             log("[selection] launch blocked: no independent navigation evidence");
             return false;
         }
+        // General fast-path: when Windows OS process/install-tree identity already verified
+        // this dedicated single-target window, there is no multi-item hub/sidebar ambiguity,
+        // local OCR confirms no updater/error/login modal, and the click hits the OCR-confirmed
+        // primary action button inside this window, skip the redundant 1.8s secondary vision call.
+        if single && self.awaiting.is_none() && foreground_fn() == *window {
+            self.pending_transition = Some(self.snapshot_transition(PendingEffect::Launch {
+                hwnd: window.0,
+                switched_with_name: false,
+            }));
+            self.stage = SelectionStage::LaunchPending {
+                hwnd: window.0,
+                switched_with_name: false,
+            };
+            self.hint = "\n已通过独立窗口与本地 OCR 快速核验。".into();
+            log("[selection] fast-path allowed verified single-target window (OS process + local OCR matched)");
+            return true;
+        }
         let action = format!(
             "{} x={:?} y={:?} keys={:?}",
             plan.action, plan.x, plan.y, plan.keys
@@ -1605,6 +1716,66 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn click_evidence_survives_wait_and_refocus_but_not_steering() {
+        let mut state = Selection::default();
+        state.bind_context(1, 1);
+        state.record_click(17, (410., 320.), "「导出」(409,320)");
+        state.record_effect("wait", 17, "");
+        state.invalidate();
+        state.bind_context(1, 2);
+        let click = state.last_click.as_ref().unwrap();
+        assert!(!click.describe(19, "「无关」(410,320)").contains("无关"));
+        let evidence = click.describe(17, "「处理中」(410,320)「无关」(777,888)");
+        assert!(
+            evidence.contains("导出") && evidence.contains("处理中") && !evidence.contains("无关")
+        );
+        state.record_click(17, (410., 320.), "「处理中」(410,320)");
+        assert_eq!(state.last_click.as_ref().unwrap().count, 2);
+        state.bind_context(2, 3);
+        assert!(state.last_click.is_none());
+    }
+
+    #[tokio::test]
+    async fn observation_never_converts_or_requires_prior_exploration() {
+        let mut state = Selection::default();
+        let win = (7, "Workspace".to_owned());
+        state.eval_seed(
+            true,
+            Some((7, (0, 0, 1280, 800))),
+            vec![(140, 610)],
+            vec![],
+            None,
+            None,
+        );
+        for (x, y) in [(140, 610), (745, 700), (745, 700), (140, 610)] {
+            let raw = format!(r#"{{"action":"click","x":{x},"y":{y}}}"#);
+            let plan = crate::agent::parse_actions_from_raw(&raw)
+                .unwrap()
+                .remove(0);
+            state.stage_observation(&plan, "", &win).await;
+            assert!(state.is_critical_pending());
+            assert_eq!(plan.action, "click");
+            assert_eq!(plan.x.zip(plan.y), Some((x as f64, y as f64)));
+            state.commit_input();
+            assert!(!state.launch_confirmed());
+        }
+        let launch = crate::agent::parse_actions_from_raw(r#"{"action":"click","x":745,"y":700}"#)
+            .unwrap()
+            .remove(0);
+        state
+            .stage_observation(&launch, "「开始游戏」(745,700)", &win)
+            .await;
+        state.rollback_input();
+        assert!(!state.awaiting_result());
+        state
+            .stage_observation(&launch, "「开始游戏」(745,700)", &win)
+            .await;
+        state.commit_input();
+        assert!(state.awaiting_result());
+        assert!(!state.launch_confirmed());
+    }
+
     #[tokio::test]
     async fn unresolved_navigation_can_retry_once_without_sending_a_click() {
         let mut gate = Selection::default();
@@ -1670,34 +1841,43 @@ mod tests {
         gate.rail = vec![(125, 125)];
         assert!(!gate.single_window_candidate(&window, &plan, anchors));
         gate.rail.clear();
-        for (name, expected) in [("其他应用", false), ("试验应用", true)] {
-            let result = serde_json::json!({"kind":"execute","selectedName":name,"singleTarget":true,"evidenceSource":"singleWindow","x":774,"y":808,"evidence":"独立窗口标题及启动按钮"});
-            let allowed = gate
-                .check_with(
-                    &plan,
-                    "启动试验应用",
-                    &[],
-                    &[],
-                    anchors,
-                    &window,
-                    false,
-                    || window.clone(),
-                    |_, _, _| async { None },
-                    |action| {
-                        assert!(action.starts_with("single_window "));
-                        assert!(!action.contains("试验应用"));
-                        let result = result.clone();
-                        async move { Ok(result) }
-                    },
-                    false,
-                )
-                .await;
-            assert_eq!(allowed, expected);
-            if allowed {
-                gate.commit_input();
-            }
-        }
+        // Verified dedicated single-target window with matching OS HWND + local OCR button
+        // takes the fast path without paying a redundant 1.8s secondary vision round-trip.
+        let vision_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let vc = vision_calls.clone();
+        gate.awaiting = None;
+        gate.pending = true;
+        let allowed = gate
+            .check_with(
+                &plan,
+                "启动试验应用",
+                &[],
+                &[],
+                anchors,
+                &window,
+                false,
+                || window.clone(),
+                |_, _, _| async { None },
+                move |_action| {
+                    vc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(serde_json::json!({})) }
+                },
+                false,
+            )
+            .await;
+        assert!(allowed);
+        assert_eq!(vision_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        gate.commit_input();
         assert!(gate.awaiting_result());
+
+        // Secondary vision agreement helper still rejects mismatched app names if invoked.
+        for (name, expected) in [("其他应用", false), ("", true), ("试验应用", true)] {
+            let result = serde_json::json!({"kind":"execute","selectedName":name,"singleTarget":true,"evidenceSource":"singleWindow","x":774,"y":808,"evidence":"独立窗口标题及启动按钮"});
+            assert_eq!(gate.single_window_agrees(&result), expected);
+        }
+        // A dedicated single-app launcher minimizing to reveal a pre-existing background window
+        // must NOT trigger wrong_window abort while the game itself is still starting up.
+        assert!(!gate.wrong_window(&(99, "Chrome".into()), "启动试验应用", &[]));
     }
 
     #[test]
@@ -1761,7 +1941,11 @@ mod tests {
 
     #[test]
     fn rejects_unrelated_promo_and_mixed_names() {
-        assert!(!Selection::exact_name("打开星海纪元", &[], "星海纪元联动活动"));
+        assert!(!Selection::exact_name(
+            "打开星海纪元",
+            &[],
+            "星海纪元联动活动"
+        ));
         assert!(!Selection::exact_name(
             "打开星海纪元",
             &[],
@@ -1857,7 +2041,12 @@ mod tests {
             "苍穹旅人",
             "selectedTab"
         ));
-        assert!(!Selection::matches_target(task, &notes, "星海纪元", "banner"));
+        assert!(!Selection::matches_target(
+            task,
+            &notes,
+            "星海纪元",
+            "banner"
+        ));
         assert!(!Selection::matches_target(
             task,
             &notes,
@@ -2138,7 +2327,12 @@ mod tests {
             WindowRole::LoginScreen
         );
         assert_eq!(
-            classify_window("星海纪元", "主城大厅 任务日程", "打开星海纪元，进入主界面", &[]),
+            classify_window(
+                "星海纪元",
+                "主城大厅 任务日程",
+                "打开星海纪元，进入主界面",
+                &[]
+            ),
             WindowRole::TargetApp
         );
         assert_eq!(
@@ -2187,8 +2381,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn os_taskbar_click_bypasses_in_app_launcher_verification_unless_awaiting_or_launcher_only()
-    {
+    async fn os_taskbar_click_bypasses_in_app_launcher_verification_unless_awaiting_or_launcher_only(
+    ) {
         let mut gate = Selection::default();
         let win = (7isize, "LiteSkydive - IDE".to_string());
         let plan = crate::agent::parse_actions_from_raw(
@@ -2221,7 +2415,10 @@ mod tests {
                 false,
             )
             .await;
-        assert!(allowed, "OS taskbar icon click must not be killed by in-app launcher verification");
+        assert!(
+            allowed,
+            "OS taskbar icon click must not be killed by in-app launcher verification"
+        );
         assert!(
             !vision_called.load(std::sync::atomic::Ordering::SeqCst),
             "OS taskbar click should bypass in-app vision verification"

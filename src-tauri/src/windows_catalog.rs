@@ -6,7 +6,7 @@ use std::{
 use windows::{
     core::{Interface, PCWSTR},
     Win32::{
-        Foundation::{BOOL, HWND, LPARAM, POINT, RECT},
+        Foundation::{BOOL, HWND, LPARAM, RECT},
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
             COINIT_MULTITHREADED, STGM_READ,
@@ -275,7 +275,115 @@ pub(super) fn shortcut_paths(name: &str) -> Vec<PathBuf> {
     paths
 }
 
+/// Generic compact / initialism-tail shortcut stem matching used ONLY when exact
+/// `<name>.lnk` lookup yields 0 hits (and callers still reject ambiguous multi-target hits).
+/// Matches e.g. `"VSCode"` / `"VS Code"` -> `"Visual Studio Code"` without matching
+/// unrelated suffixed apps such as `"Paper Boat"` -> `"Paper Boat Festival"`.
+pub(super) fn shortcut_alias_match(query: &str, stem: &str) -> bool {
+    let compact = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let q = compact(query);
+    let s = compact(stem);
+    if q.chars().count() < 3 || s.is_empty() {
+        return false;
+    }
+    if q == s {
+        return true;
+    }
+    let words: Vec<String> = stem
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() >= 2 {
+        // All-initials match (only for >= 3 words so 2-letter acronyms don't over-match)
+        if words.len() >= 3 {
+            let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
+            if q == initials {
+                return true;
+            }
+        }
+        // Prefix-word initials + last word (e.g. "Visual Studio Code" -> "v" + "s" + "code" = "vscode")
+        let mut init_tail: String = words[..words.len() - 1]
+            .iter()
+            .filter_map(|w| w.chars().next())
+            .collect();
+        init_tail.push_str(words.last().unwrap());
+        if q == init_tail {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_alias_links_in_dir(dir: &Path, query: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if shortcut_alias_match(query, stem) && path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+pub(super) fn fuzzy_shortcut_paths(name: &str) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let mut paths = Vec::new();
+    for (var, relative, programs) in [
+        (
+            "APPDATA",
+            r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar",
+            false,
+        ),
+        ("USERPROFILE", "Desktop", false),
+        ("PUBLIC", "Desktop", false),
+        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs", true),
+        (
+            "ProgramData",
+            r"Microsoft\Windows\Start Menu\Programs",
+            true,
+        ),
+    ] {
+        let Some(root) = std::env::var_os(var) else {
+            continue;
+        };
+        let root = PathBuf::from(root).join(relative);
+        scan_alias_links_in_dir(&root, name, &mut paths);
+        if programs {
+            if let Ok(groups) = std::fs::read_dir(&root) {
+                for group in groups.flatten() {
+                    let Ok(meta) = group.metadata() else { continue };
+                    if !meta.is_dir()
+                        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                    {
+                        continue;
+                    }
+                    scan_alias_links_in_dir(&group.path(), name, &mut paths);
+                }
+            }
+        }
+    }
+    paths
+}
+
 // The name AND type must belong to one accessibility node, not unrelated OCR labels.
+#[cfg(test)]
 fn app_row(label: &str, item_type: &str, expected: &str) -> bool {
     let label = label.trim().to_lowercase();
     let expected = expected.trim().to_lowercase();
@@ -293,63 +401,6 @@ fn app_row(label: &str, item_type: &str, expected: &str) -> bool {
         || label
             .split_once([',', '，', '\n'])
             .is_some_and(|(name, t)| name.trim() == expected && is_app(t))
-}
-
-pub(super) fn search_app_at(hwnd: isize, x: i32, y: i32, name: &str) -> bool {
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-    if !crate::win_native::point_in_window(hwnd, x, y) {
-        return false;
-    }
-    let Some(_com) = Apartment::enter() else {
-        return false;
-    };
-    unsafe {
-        let Ok(ui): Result<IUIAutomation, _> =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-        else {
-            return false;
-        };
-        let Ok(mut node) = ui.ElementFromPoint(POINT { x, y }) else {
-            return false;
-        };
-        let Ok(walker) = ui.ControlViewWalker() else {
-            return false;
-        };
-        for _ in 0..4 {
-            let Ok(rect) = node.CurrentBoundingRectangle() else {
-                return false;
-            };
-            if !(rect.left..rect.right).contains(&x)
-                || !(rect.top..rect.bottom).contains(&y)
-                || node.CurrentIsPassword().map_or(true, |v| v.as_bool())
-                || !node.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
-            {
-                return false;
-            }
-            let label = node
-                .CurrentName()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let kind = node
-                .CurrentItemType()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if app_row(&label, &kind, name) {
-                return true;
-            }
-            if !kind.is_empty()
-                || label.contains("文件夹")
-                || label.to_lowercase().contains("folder")
-            {
-                return false;
-            }
-            let Ok(parent) = walker.GetParentElement(&node) else {
-                return false;
-            };
-            node = parent;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -407,5 +458,14 @@ mod tests {
             Path::new(r"C:\Apps\launcher.exe"),
             "--normal"
         ));
+    }
+    #[test]
+    fn alias_match_handles_initialism_without_confusing_suffixed_apps() {
+        assert!(shortcut_alias_match("VSCode", "Visual Studio Code"));
+        assert!(shortcut_alias_match("VS Code", "Visual Studio Code"));
+        assert!(shortcut_alias_match("vsc", "Visual Studio Code"));
+        assert!(shortcut_alias_match("WeChat", "We Chat"));
+        assert!(!shortcut_alias_match("Paper Boat", "Paper Boat Festival"));
+        assert!(!shortcut_alias_match("星海纪元", "星海纪元启动器"));
     }
 }

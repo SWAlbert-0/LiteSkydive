@@ -31,11 +31,11 @@ Built with Rust, Tauri v2, and React 19 — bringing Skydive-style real-time scr
 
 ## Features
 
-- **Fast DXGI Screen Streaming**: Background zero-copy frame capture via `D3D11 + IDXGIOutputDuplication` (~5–16ms per frame), automatic recovery across UAC or fullscreen switches, and zero idle capture overhead.
-- **Offline WinRT OCR & UIA**: Dedicated `Windows.Media.Ocr` worker thread extracts screen text and normalized coordinates locally, paired with Win32 UIA control discovery (duplicate-name tagging, shortcut badges) and corner HUD OCR fallback when the cursor is restricted.
-- **Realtime Stream + Vision Verification**: Streams frames over a persistent WebSocket to Omni-Realtime models for native tool calls (rotating every 5 turns to keep context lean, with automatic HTTP fallback). Uses a separate vision check for critical clicks, stall recovery, and task completion.
-- **Mix & Match Multiple LLM Providers**: Credentials stay strictly local on your machine. Assign different providers to the Realtime stream, Vision check, and Planning roles, and fetch live model lists with one click (supports OpenAI-compatible gateways and local models, with more providers planned).
-- **Per-App Local Playbooks**: Saves verified notes, reusable steps, and user tips per app while filtering out hardcoded coordinates and one-off corrections. View, edit, or delete entries anytime in Settings.
+- **Fast DXGI Screen Streaming**: Background frame capture via `D3D11 + IDXGIOutputDuplication` with multi-monitor negative-offset support, unified DXGI/GDI box downsampling for consistent static-screen OCR, automatic UAC/fullscreen recovery, and idle resource release.
+- **Offline WinRT OCR & UIA**: Dedicated `Windows.Media.Ocr` worker thread extracts screen text and normalized coordinates locally with latest-frame draining and deadline skipping to prevent queue pileups on dense IDE screens, paired with Win32 UIA control discovery and corner HUD OCR fallback when the cursor is restricted.
+- **Realtime and HTTP execution**. Realtime uses a persistent WebSocket and waits for `session.updated` before sending task data. Choose HTTP mode for a vision model without Realtime support. A failed proxy connection stops initialization.
+- **Mix & Match Multiple LLM Providers**: Credentials stay strictly local on your machine. Assign different providers to the Realtime stream, Vision consultant/check, and Planning roles, and fetch live model lists with one click (supports OpenAI-compatible gateways and local models, with more providers planned).
+- **Layered Playbooks & Self-Healing Workflows**: Per-app playbooks (`playbooks.json`) store verified guides, aliases, and non-host process anchors with automatic demotion/quarantine on repeated failures. Standalone cross-app workflows (`workflows.json`) are asynchronously distilled by a background trajectory curator with step-level drift detection and self-healing (failures append caveats only, never poisoning verified steps).
 - **Minimal Floating UI & Usage Tracking**: Top floating command bar for input and live steering, click-through transparent overlay for cursor ripples and captions, plus built-in token and estimated cost dashboards.
 
 ---
@@ -95,10 +95,10 @@ Captured directly from the real LiteSkydive frontend (desensitized demo data). S
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/ls-ui-playbooks.png" alt="Per-App Local Playbooks" />
+      <img src="assets/ls-ui-playbooks.png" alt="Per-App Playbooks and Self-Healing Workflows" />
       <br />
-      <b>Per-App Local Playbooks</b><br />
-      <sub>Inspect, edit, or delete app guides, verified steps, and reusable tips</sub>
+      <b>Playbooks &amp; Self-Healing Workflows</b><br />
+      <sub>Manage per-app guides alongside auto-distilled cross-app workflows, versions, and caveats</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/ls-ui-capture-dark.png" alt="Screen and Performance Settings in Dark Mode" />
@@ -127,10 +127,12 @@ Captured directly from the real LiteSkydive frontend (desensitized demo data). S
 
 ## Supported Providers
 
+These are the roles available in the app’s presets. Support depends on the selected model, endpoint and account permissions.
+
 | Provider | Realtime WS | Vision Check | Planning | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **Alibaba Cloud Bailian (DashScope)** | ✅ | ✅ | ✅ | Native `qwen3.8-omni-flash-realtime` streaming |
-| **OpenAI / Compatible API** | ✅ | ✅ | ✅ | Supports `gpt-realtime` and any OpenAI-compatible endpoint |
+| **Alibaba Cloud Bailian (DashScope)** | ✅ | ✅ | ✅ | Configure the Realtime model and WS host separately |
+| **OpenAI** | ✅ | ✅ | ✅ | Realtime uses `api.openai.com`. A custom HTTP base URL applies only to HTTP requests. |
 | **MiniMax** | — | ✅ | ✅ | Multimodal vision check &amp; planning |
 | **Volcengine Ark (Doubao / UI-TARS)** | — | ✅ | ✅ | GUI grounding vision models |
 | **Zhipu AI (GLM)** | — | ✅ | ✅ | `GLM-V` vision and text models |
@@ -151,25 +153,14 @@ Captured directly from the real LiteSkydive frontend (desensitized demo data). S
 ### Build & Run
 
 ```powershell
-# 1. Clone the repository
 git clone https://github.com/SWAlbert-0/LiteSkydive.git
 cd LiteSkydive
-
-# 2. Install frontend dependencies and build static assets
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
-
-# 3. Run Rust unit tests
-cargo test --manifest-path src-tauri\Cargo.toml --lib
-
-# 4. Build standalone Release executable (custom-protocol required)
-cargo build --manifest-path src-tauri\Cargo.toml --release --features custom-protocol
-
-# 5. Optional: create or refresh desktop shortcut LiteSkydive.lnk
-powershell -ExecutionPolicy Bypass -File .\scripts\update-desktop-shortcut.ps1
+cargo build --locked --manifest-path src-tauri/Cargo.toml --release --features custom-protocol
 ```
 
-Launch `src-tauri\target\release\liteskydive.exe`, right-click the system tray icon → **Settings → Model & API**, enter your API key for any provider, and click **Test & Fetch Models**.
+Launch `src-tauri/target/release/liteskydive.exe`. Open **Settings → Model & API** from the tray, choose the execution engine and configure its model. Fetching the model list only checks the provider’s listing endpoint. See the [Windows setup guide](docs/QUICKSTART.md) for configuration and emergency-stop checks.
 
 ---
 
@@ -180,28 +171,18 @@ Launch `src-tauri\target\release\liteskydive.exe`, right-click the system tray i
 - **Target & Screen-Diff Checks**: Verifies active window, task revision, scroll state, and frame changes before clicking to avoid stale actions or popup misclicks.
 - **Indirect Prompt-Injection Defense**: Isolates untrusted on-screen content from user instructions and enforces a deterministic client-side guard that forces confirmation on unsolicited terminal/shell payloads, `Win+R`, or hijacked external URLs/apps.
 - **High-Risk Confirmation & Active Privacy Blacklist**: Optional prompts cover sending messages, deletion, payments, and terminal commands; both the tray Privacy Shield and the configurable window/process blacklist actively block screen capture, voice frame pushes, and input dispatch when matched.
-- **Single-Instance & Isolated WebView2 Profiles**: Built-in single-instance mutex and separate standard/admin WebView2 folders prevent `0x800700AA` profile lock errors during elevation restarts. All credentials, logs, playbooks, and workflows stay strictly in `%APPDATA%\LiteSkydive\`.
+- **Single-Instance & Isolated WebView2 Profiles**: Built-in single-instance mutex and separate standard/admin WebView2 folders prevent `0x800700AA` profile lock errors during elevation restarts. The desktop app stores its settings, logs, playbooks and workflows in `%APPDATA%\LiteSkydive\`.
 
 ---
 
 ## Status & Roadmap
 
-LiteSkydive is currently **`v0.1.0-alpha` (Developer Preview)**: core architecture, 130 Rust offline unit tests, Node runner/benchmark tests, 20 scene-diff replay pairs, GitHub Actions CI, and zero-warning Release builds are in place; real-desktop benchmark runs and multi-monitor hardware polish are actively underway.
-
-- [x] Multi-monitor DXGI zero-copy screen stream (with negative-offset virtual desktop mapping), adaptive cadence, local high-res ROI refinement & offline WinRT OCR
-- [x] Omni-Realtime WebSocket streaming (5-turn rotation) and HTTP VLM dual-engine feature parity (shared playbooks, workflows, health attribution, and ROI refinement)
-- [x] Voice live steering, type-to-pause lock, optional physical mouse takeover, and input delivery receipts
-- [x] Indirect prompt-injection guard, high-risk confirmations, and runtime privacy window/process blacklist enforcement
-- [x] Layered local memory (failure attribution with automatic demotion/quarantine, dual-anchor alias + non-host exe recall) and standalone cross-app `workflows.json`
-- [x] Offline evaluation (`scripts/Eval-LiteSkydive.mjs`), scene replay (`scripts/Replay-LiteSkydive.mjs`), 12-task reversible E2E benchmark suite (`scripts/Bench-LiteSkydive.mjs`), and GitHub Actions CI
-- [ ] Published real-desktop E2E benchmark scores on standard interactive & dual-monitor hardware
-- [ ] Speaker acoustic echo cancellation (AEC) for voice mode & multi-step arrow annotations in Guide mode
-- [ ] Signed MSI / NSIS installers via GitHub Releases
+**v0.1.0-alpha · Developer preview.** The repository includes offline Realtime simulations, frame replays and a [12-case evidence analysis tool](scripts/Bench-LiteSkydive.md). Published desktop and multi-monitor results, voice echo cancellation, multi-step guidance and signed installers remain on the roadmap.
 
 ---
 
 ## Contributing & License
 
-Issues and Pull Requests are welcome. Once dependencies are cached, use `pnpm check` for local changes and `pnpm check:all` before a PR. The Rust suite includes both built-in frame replays. `pnpm check:release` also checks the production Rust configuration. Screen capture, desktop input, cloud calls and soak testing remain separate, explicit steps.
+Issues and Pull Requests are welcome. Once dependencies are cached, use `pnpm check` for local changes and `pnpm check:all` before a PR. The Rust suite includes both built-in frame replays. `pnpm check:release` also checks the production Rust configuration. Screen capture, desktop input and cloud calls remain separate, explicit steps.
 
 Licensed under the **[MIT License](LICENSE)**.

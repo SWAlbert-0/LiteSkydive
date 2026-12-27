@@ -43,6 +43,7 @@ impl RawStreamFrame {
 
 /// High-resolution local region-of-interest JPEG patch cropped around a target point.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub(crate) struct RoiPatch {
     pub(crate) data_url: String,
     pub(crate) left_norm: f64,
@@ -54,6 +55,7 @@ pub(crate) struct RoiPatch {
     pub(crate) jpeg_bytes: usize,
 }
 
+#[cfg(test)]
 impl RoiPatch {
     /// Maps 0..1000 local coordinates returned on this ROI patch back to full-monitor 0..1000 coordinates.
     pub(crate) fn map_local_to_screen(&self, local_nx: f64, local_ny: f64) -> (f64, f64) {
@@ -160,6 +162,7 @@ impl CaptureResult {
 
     /// Crops a crisp high-detail local ROI JPEG around `(norm_x, norm_y)` (in 0..1000 screen space)
     /// from the already-captured RGB buffer (zero extra OS capture cost) and enforces `max_jpeg_bytes`.
+    #[cfg(test)]
     pub(crate) fn crop_roi_jpeg(
         &self,
         norm_x: f64,

@@ -1,4 +1,4 @@
-//! Bounded, hover-only local exploration. Selection::check remains the only launch gate.
+//! Observe tooltip changes after a model-directed hover.
 use super::*;
 use crate::{
     interaction::cursor_restricted,
@@ -16,9 +16,11 @@ impl Selection {
             SelectionStage::DiscoveredCandidates => "目标归属未核实",
             SelectionStage::NameConfirmed(_) => "名称已确认，尚须核实选中框",
             SelectionStage::SwitchRequested(_) => "已请求切换，等待新帧选中证据",
+            #[cfg(test)]
             SelectionStage::SelectionVerified(_) => "曾核对选中，执行前需重新验证",
+            #[cfg(test)]
             SelectionStage::LaunchPending { .. } => "尚未发送启动输入",
-            SelectionStage::LaunchDispatched { .. } => "启动已发送，等待目标窗口，勿重复",
+            SelectionStage::LaunchDispatched { .. } => "已点击，核对目标窗口或其他实际变化",
             SelectionStage::OutcomeVerified { .. } => "窗口身份已确认，核对剩余任务",
         };
         let candidate = self
@@ -26,9 +28,8 @@ impl Selection {
             .map(|(_, x, y)| format!("，候选({x:.0},{y:.0})"))
             .unwrap_or_default();
         format!(
-            "\n本地任务状态：{phase}{candidate}，已查{}项，连续拒绝{}次。",
-            self.scan.len(),
-            self.refusals
+            "\n本地任务状态：{phase}{candidate}，已查{}项。",
+            self.scan.len()
         )
     }
 
@@ -102,7 +103,6 @@ impl Selection {
         let cursor = get_cursor_pos();
         if cursor_restricted()
             || is_target_point_uipi_blocked(point.0, point.1)
-            || !crate::win_native::point_in_window(id, point.0, point.1)
             || !decision.validate_input(job, cap, plan)
             || !decision.current(job)
             || !untouched(cursor)

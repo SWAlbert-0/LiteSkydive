@@ -32,10 +32,17 @@ export function scope(files) {
   for (const name of files) {
     if (/^(?:docs\/.*\.md$|README(?:\.[\w-]+)?\.md$|LICENSE$|assets\/.*\.(?:png|gif|jpg|webp)$)/i.test(name)) continue
     if (/^(?:src\/|[^/]+\.html$|tsconfig\.json$|vite\.config\.ts$)/.test(name)) ui = true
-    else if (/^src-tauri\/(?:src\/|Cargo\.(?:toml|lock)$|build\.rs$)/.test(name)) rust = true
+    else if (/^src-tauri\/(?:src\/|tests\/|Cargo\.(?:toml|lock)$|build\.rs$)/.test(name)) rust = true
     else return { ui: true, rust: true }
   }
   return { ui, rust }
+}
+
+export function rustTestCommands(manifest) {
+  return [
+    ['Realtime transport', ['test', '--offline', '--locked', '--manifest-path', manifest, '--test', 'realtime_transport', '--quiet']],
+    ['Rust + built-in replays', ['test', '--offline', '--locked', '--manifest-path', manifest, '--lib', '--quiet', '--', '--skip', capture]],
+  ]
 }
 
 function run(label, command, args, env, verify) {
@@ -109,7 +116,9 @@ async function main(args) {
   }
   async function backend() {
     if (!selected.rust) return true
-    if (!await execute('Rust + built-in replays', 'cargo', ['test', '--offline', '--locked', '--manifest-path', manifest, '--lib', '--quiet', '--', '--skip', capture], rustEnv)) return false
+    for (const [label, args] of rustTestCommands(manifest)) {
+      if (!await execute(label, 'cargo', args, rustEnv)) return false
+    }
     if (!full) return true
     for (const [label, file, args, verify] of [
       ['Offline evaluation', localEval, ['scripts/Eval-LiteSkydive.mjs'], checkEval],

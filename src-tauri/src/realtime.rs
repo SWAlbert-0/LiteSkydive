@@ -13,10 +13,7 @@ use std::sync::{
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
 pub struct VoiceSessionHandle {
     stop_flag: Arc<AtomicBool>,
@@ -389,12 +386,6 @@ async fn run_voice_loop(
             .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
     }
 
-    let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(req))
-        .await
-        .map_err(|_| "实时语音连接超时")?
-        .map_err(|e| format!("连接实时语音 WebSocket 失败: {e}"))?;
-    let (mut ws_write, mut ws_read) = ws_stream.split();
-
     // Send session.update with Tina voice, semantic_vad, and desktop_task tool
     let session_update = serde_json::json!({
         "event_id": "skydive_init",
@@ -425,10 +416,10 @@ async fn run_voice_loop(
             ]
         }
     });
-    ws_write
-        .send(Message::Text(session_update.to_string().into()))
+    let ws_stream = crate::realtime_ws::connect(req, Some(&session_update))
         .await
-        .map_err(|e| format!("发送 session.update 失败: {e}"))?;
+        .map_err(|e| format!("连接实时语音 WebSocket 失败: {e}"))?;
+    let (mut ws_write, mut ws_read) = ws_stream.split();
 
     {
         let st = app.state::<AppState>();

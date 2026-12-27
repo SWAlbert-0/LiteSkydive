@@ -1041,26 +1041,47 @@ pub fn is_current_process_elevated() -> bool {
 
 #[cfg(windows)]
 pub fn is_hwnd_uipi_blocked(hwnd_raw: isize) -> bool {
-    unsafe {
+    input_access_blocked(hwnd_raw, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn input_access_blocked(hwnd_raw: isize, diagnostic: bool) -> bool {
+    let mut pid = 0u32;
+    let sender = current_integrity();
+    let mut target = None;
+    let mut error = 0;
+    let reason = unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return true;
-        }
-        if pid == std::process::id() {
+        if hwnd.is_invalid() || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+            "invalid_window"
+        } else if pid == std::process::id() {
             return false;
-        }
-        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(hproc) => {
-                let level = integrity_level(hproc);
-                let _ = CloseHandle(hproc);
-                blocked_integrity(current_integrity(), level)
+        } else {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(hproc) => {
+                    target = integrity_level(hproc);
+                    let _ = CloseHandle(hproc);
+                    match (sender, target) {
+                        (None, _) => "sender_unknown",
+                        (_, None) => "target_token_unknown",
+                        _ if blocked_integrity(sender, target) => "higher_integrity",
+                        _ => "allowed",
+                    }
+                }
+                Err(e) => {
+                    error = e.code().0;
+                    "process_unavailable"
+                }
             }
-            // A protected or inaccessible process cannot be verified as an input target.
-            Err(_) => true,
         }
+    };
+    let blocked = reason != "allowed";
+    if diagnostic || blocked {
+        crate::agent::append_agent_log(&format!(
+            "[input_access] reason={reason} sender={sender:?} target={target:?} error={error}"
+        ));
     }
+    blocked
 }
 
 #[cfg(not(windows))]
@@ -1075,33 +1096,6 @@ pub(crate) fn point_in_window(id:isize,x:i32,y:i32) -> bool {
         let hwnd=WindowFromPoint(POINT{x,y});
         !hwnd.is_invalid() && GetAncestor(hwnd,GA_ROOT).0 as isize==id
     }
-}
-
-/// Returns true only when the physical screen point lies directly on the Windows OS taskbar
-/// (`Shell_TrayWnd` on primary display or `Shell_SecondaryTrayWnd` on secondary displays).
-#[cfg(windows)]
-pub(crate) fn is_taskbar_point(x: i32, y: i32) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT};
-    unsafe {
-        let hwnd = WindowFromPoint(POINT { x, y });
-        if hwnd.is_invalid() {
-            return false;
-        }
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let target = if root.is_invalid() { hwnd } else { root };
-        let mut buf = [0u16; 64];
-        let len = GetClassNameW(target, &mut buf);
-        if len <= 0 {
-            return false;
-        }
-        let cls = String::from_utf16_lossy(&buf[..len as usize]);
-        matches!(cls.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn is_taskbar_point(_x: i32, _y: i32) -> bool {
-    false
 }
 
 #[cfg(windows)]
@@ -1252,6 +1246,26 @@ pub(crate) fn open_shortcut(path: &std::path::Path) -> Result<(), String> {
     let result = unsafe { ShellExecuteW(HWND::default(), PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()),
         PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if result.0 as isize <= 32 { return Err(format!("启动快捷方式失败 (code={})", result.0 as isize)); }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn open_file_explorer() -> Result<(), String> {
+    let file: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let result = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(format!("打开文件资源管理器失败 (code={})", result.0 as isize));
+    }
     Ok(())
 }
 
@@ -1520,8 +1534,93 @@ fn inject_move(x: i32, y: i32, tag: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Smooth human-like quadratic Bézier cursor glide with cubic ease-out,
-/// triggering hover states on desktop/web/game UIs naturally.
+/// Deterministic quadratic Bézier trajectory shared between Win32 OS cursor motion
+/// and the click-through Overlay visual trail so both glide together in real time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorTrajectory {
+    pub from_x: i32,
+    pub from_y: i32,
+    pub ctrl_x: i32,
+    pub ctrl_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+    pub duration_ms: u64,
+    pub steps: usize,
+}
+
+/// Minimum-jerk velocity profile (`10u³ - 15u⁴ + 6u⁵`) matching natural human pointer motion:
+/// smooth launch, brisk mid-flight speed, and crisp deceleration onto the target.
+pub fn minimum_jerk(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+}
+
+pub fn compute_cursor_trajectory(
+    sx: i32,
+    sy: i32,
+    target_x: i32,
+    target_y: i32,
+) -> CursorTrajectory {
+    let dx = (target_x - sx) as f64;
+    let dy = (target_y - sy) as f64;
+    let dist = dx.hypot(dy);
+    if dist < 10.0 {
+        return CursorTrajectory {
+            from_x: sx,
+            from_y: sy,
+            ctrl_x: target_x,
+            ctrl_y: target_y,
+            to_x: target_x,
+            to_y: target_y,
+            duration_ms: 0,
+            steps: 1,
+        };
+    }
+
+    // Fast yet clearly visible natural glide: ~110ms for short moves, up to ~220ms across 4K/2K screens.
+    let duration_ms = (90.0 + dist * 0.085).clamp(105.0, 220.0).round() as u64;
+    let steps = (duration_ms / 5).clamp(18, 42) as usize;
+
+    // Organic perpendicular arc (10..48px) so cursor motion looks genuinely human and fluid.
+    let nx = -dy / dist;
+    let ny = dx / dist;
+    let arc_sign = if (sx.wrapping_add(target_y)) % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let arc_mag = (dist * 0.075).clamp(10.0, 48.0) * arc_sign;
+    let ctrl_x = ((sx as f64) + dx * 0.5 + nx * arc_mag).round() as i32;
+    let ctrl_y = ((sy as f64) + dy * 0.5 + ny * arc_mag).round() as i32;
+
+    CursorTrajectory {
+        from_x: sx,
+        from_y: sy,
+        ctrl_x,
+        ctrl_y,
+        to_x: target_x,
+        to_y: target_y,
+        duration_ms,
+        steps,
+    }
+}
+
+pub fn eval_trajectory_point(traj: &CursorTrajectory, u: f64) -> (i32, i32) {
+    let t = minimum_jerk(u);
+    let one_minus_t = 1.0 - t;
+    let px = (one_minus_t * one_minus_t * (traj.from_x as f64)
+        + 2.0 * one_minus_t * t * (traj.ctrl_x as f64)
+        + t * t * (traj.to_x as f64))
+        .round() as i32;
+    let py = (one_minus_t * one_minus_t * (traj.from_y as f64)
+        + 2.0 * one_minus_t * t * (traj.ctrl_y as f64)
+        + t * t * (traj.to_y as f64))
+        .round() as i32;
+    (px, py)
+}
+
+/// Smooth human-like quadratic Bézier cursor glide with minimum-jerk pacing,
+/// wall-clock synchronized to the Overlay visual trail and triggering UI hover states naturally.
 #[cfg(windows)]
 pub fn send_mouse_move_smooth(
     target_x: i32,
@@ -1532,54 +1631,38 @@ pub fn send_mouse_move_smooth(
         p.check()?;
     }
     let (sx, sy) = get_cursor_pos();
-    let dx = (target_x - sx) as f64;
-    let dy = (target_y - sy) as f64;
-    let dist = dx.hypot(dy);
     if is_target_point_uipi_blocked(target_x, target_y) {
         return Err(INPUT_RESTRICTED.into());
     }
-    if dist < 10.0 {
+    let traj = compute_cursor_trajectory(sx, sy, target_x, target_y);
+    if traj.duration_ms == 0 {
         return verify_move(target_x, target_y, permit);
     }
 
-    // Adaptive natural duration: ~75ms for short moves, up to ~150ms for full-screen sweeps
-    let duration_ms = ((dist / 16.0).clamp(65.0, 150.0)) as u64;
-    let steps = (duration_ms / 8).clamp(8, 20) as usize;
-    let step_sleep = std::time::Duration::from_millis((duration_ms / (steps as u64)).max(5));
+    let started = std::time::Instant::now();
+    let total = std::time::Duration::from_millis(traj.duration_ms);
+    let mut last_pt = (sx, sy);
 
-    // Subtle organic perpendicular arc (<= 24px) so motion feels fluid and avoids rigid straight jumps
-    let nx = -dy / dist;
-    let ny = dx / dist;
-    let arc_sign = if (sx + target_y) % 2 == 0 { 1.0 } else { -1.0 };
-    let arc_mag = (dist * 0.045).min(24.0) * arc_sign;
-    let ctrl_x = (sx as f64) + dx * 0.5 + nx * arc_mag;
-    let ctrl_y = (sy as f64) + dy * 0.5 + ny * arc_mag;
-
-    for i in 1..=steps {
+    loop {
         if let Some(p) = permit {
             p.check()?;
         }
-        let u = (i as f64) / (steps as f64);
-        // Cubic ease-out for responsive, natural deceleration onto target
-        let t = 1.0 - (1.0 - u).powi(3);
-        let one_minus_t = 1.0 - t;
-        let px = (one_minus_t * one_minus_t * (sx as f64)
-            + 2.0 * one_minus_t * t * ctrl_x
-            + t * t * (target_x as f64))
-            .round() as i32;
-        let py = (one_minus_t * one_minus_t * (sy as f64)
-            + 2.0 * one_minus_t * t * ctrl_y
-            + t * t * (target_y as f64))
-            .round() as i32;
-        if i == steps {
-            verify_move(target_x, target_y, permit)?;
-        } else {
-            inject_move(px, py, 0)?;
-            std::thread::sleep(step_sleep);
+        let elapsed = started.elapsed();
+        if elapsed >= total {
+            break;
         }
+        let u = elapsed.as_secs_f64() / total.as_secs_f64();
+        let pt = eval_trajectory_point(&traj, u);
+        if pt != last_pt {
+            inject_move(pt.0, pt.1, 0)?;
+            last_pt = pt;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
     }
-    // Brief hover settle so UI hover highlights / game hitboxes register before click
-    std::thread::sleep(std::time::Duration::from_millis(22));
+
+    verify_move(target_x, target_y, permit)?;
+    // Brief hover settle so UI hover highlights / button hitboxes register before click
+    std::thread::sleep(std::time::Duration::from_millis(18));
     Ok(())
 }
 
@@ -1628,6 +1711,8 @@ pub fn guarded_click(
     permit: Option<&InputPermit>,
     current: impl Fn() -> bool,
 ) -> Result<(), String> {
+    #[cfg(feature = "desktop-bench")]
+    crate::desktop_bench::check_click(x, y, right_button || alt_hold)?;
     if !current() {
         return Err("stale_input".into());
     }
@@ -1703,6 +1788,8 @@ pub fn guarded_click(
                 },
             };
             check_cursor(x, y)?;
+            #[cfg(feature = "desktop-bench")]
+            crate::desktop_bench::check_click(x, y, right_button || alt_hold)?;
             if let Some(p) = permit {
                 p.check()?;
             }
@@ -2619,5 +2706,20 @@ mod tests {
         assert!((ay_mid - 26419).abs() <= 2);
         let (ax_max, ay_max) = map_virtual_desktop_to_abs(2559, 1599, -1920, -1080, 4480, 2680);
         assert_eq!((ax_max, ay_max), (65535, 65535));
+    }
+
+    #[test]
+    fn fast_cursor_trajectory_is_bounded_and_curved() {
+        use super::{compute_cursor_trajectory, eval_trajectory_point};
+        let short = compute_cursor_trajectory(100, 200, 102, 201);
+        assert_eq!(short.duration_ms, 0);
+        assert_eq!(eval_trajectory_point(&short, 1.0), (102, 201));
+
+        let traj = compute_cursor_trajectory(100, 200, 1100, 700);
+        assert!((105..=220).contains(&traj.duration_ms));
+        assert_eq!(eval_trajectory_point(&traj, 0.0), (100, 200));
+        assert_eq!(eval_trajectory_point(&traj, 1.0), (1100, 700));
+        // Midpoint deviates organically from the straight midpoint (600, 450)
+        assert_ne!(eval_trajectory_point(&traj, 0.5), (600, 450));
     }
 }

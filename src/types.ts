@@ -88,11 +88,23 @@ export interface HighlightBox {
   label: string;
 }
 
+export interface CursorTrail {
+  id: number;
+  fromX: number;
+  fromY: number;
+  ctrlX: number;
+  ctrlY: number;
+  toX: number;
+  toY: number;
+  durationMs: number;
+}
+
 export interface OverlayDirective {
   active: boolean;
   mode: string;
   cursorX: number | null;
   cursorY: number | null;
+  cursorTrail?: CursorTrail | null;
   clickRipple: boolean;
   highlightBox: HighlightBox | null;
   subtitle: string | null;

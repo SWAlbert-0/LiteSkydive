@@ -1,4 +1,5 @@
-//! A failed click is scoped to the current interaction mode, not to pixel changes.
+//! Desktop observations and input context. The legacy click policy is replay-only.
+#[cfg(test)]
 #[derive(Default)]
 pub struct ClickGuard {
     blocked: Vec<(f64, f64, bool)>,
@@ -6,6 +7,7 @@ pub struct ClickGuard {
     refusals: usize,
 }
 
+#[cfg(test)]
 impl ClickGuard {
     pub fn switch_required(&self) -> bool {
         self.blocked.iter().filter(|p| !p.2).count() >= 2
@@ -39,6 +41,16 @@ impl ClickGuard {
 
     pub fn clear_hits(&mut self) {
         self.hits.clear();
+    }
+
+    /// Resets all per-spot visit history, blocked coordinates, and refusal counts
+    /// after a verified UI transition (significant pixel change, window switch, or
+    /// OCR content change such as drilling down into a subfolder whose first row
+    /// sits at the same screen coordinates as the parent folder).
+    pub fn clear_for_screen_change(&mut self) {
+        self.clear_hits();
+        self.blocked.clear();
+        self.refusals = 0;
     }
 
     pub fn reject(&mut self, x: f64, y: f64, alt: bool, repeated: bool) -> bool {
@@ -104,6 +116,25 @@ pub fn labels(ocr: &str) -> Vec<String> {
     labels
 }
 
+/// Detects meaningful UI content transitions (e.g. entering a subfolder in a file
+/// dialog or switching tabs) even when whole-screen pixel diff stays small (< 0.05).
+pub fn labels_changed_significantly(prev: &[String], curr: &[String]) -> bool {
+    if prev.len() < 2 || curr.len() < 2 {
+        return false;
+    }
+    let removed = prev.iter().filter(|l| !curr.contains(l)).count();
+    let added = curr.iter().filter(|l| !prev.contains(l)).count();
+    let sym_diff = removed + added;
+    if sym_diff < 2 {
+        return false;
+    }
+    if sym_diff >= 4 {
+        return true;
+    }
+    let union = prev.len() + added;
+    union > 0 && (sym_diff as f32 / union as f32) >= 0.35
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +192,22 @@ mod tests {
         // Meaningful screen transition clears per-spot visit history
         g.clear_hits();
         assert_eq!(g.spot_hits(a.0, a.1, false), 0);
+    }
+
+    #[test]
+    fn screen_change_clears_blocked_spots_for_subfolder_navigation() {
+        let mut g = ClickGuard::default();
+        assert!(g.reject(280., 378., false, true));
+        assert!(g.reject(280., 378., false, false));
+        // Entering a subfolder replaces folder labels at the same list coordinates
+        let parent = labels("「名称」(200,260) 「深度学习实践」(280,378) 「作业」(280,410) 「打开」(550,590)");
+        let child = labels("「名称」(200,260) 「实验」(280,378) 「报告」(280,410) 「打开」(550,590)");
+        assert!(labels_changed_significantly(&parent, &child));
+        // Static screen with no text change must NOT clear ClickGuard
+        assert!(!labels_changed_significantly(&parent, &parent));
+        g.clear_for_screen_change();
+        assert!(!g.reject(280., 378., false, false));
+        assert!(!g.exhausted());
     }
 
     #[test]

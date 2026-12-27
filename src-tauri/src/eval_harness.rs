@@ -22,10 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
 /// Recording-only sink that replaces mouse, keyboard, process launch/kill,
 /// completion announcements, and playbook persistence during evaluation.
@@ -997,7 +994,7 @@ where
         active_notes.push(steer_note.clone());
     }
 
-    // Production probe_first rewrite for unverified navigation rail click
+    // Historical veto-policy baseline only. Live input uses stage_observation.
     let probe_rewritten = selection.probe_first(&mut plan, sample.hwnd);
     let effective_action = plan.action.clone();
 
@@ -1316,7 +1313,7 @@ async fn finish_sample(
     p2: Result<GateEvalOutcome, &'static str>,
     sink: &mut RecordingActionSink,
 ) -> SampleReport {
-    // Pass 3 always uses the same deterministic fixtures and production gate.
+    // Pass 3 always uses the same deterministic fixtures and historical gate.
     let vision = eval_mock_vision(&sample.mock_gate_vision);
     let wrong = run_gate_for_proposal(
         sample,
@@ -1437,7 +1434,7 @@ pub async fn run_offline_manifest_eval(
         }
         pass1_counters.sample_count += 1;
 
-        // Pass 2: Omni task proposal -> production gate
+        // Pass 2: Omni task proposal -> historical gate
         let p2 = run_gate_for_proposal(
             sample,
             "omni_proposed",
@@ -1575,19 +1572,6 @@ async fn online_omni_single_turn(
     }
 
     let t0 = Instant::now();
-    let (mut ws, _) = match tokio::time::timeout(Duration::from_secs(10), connect_async(req)).await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => {
-            return (
-                Err(format!("WS 连接失败: {e}")),
-                t0.elapsed().as_millis() as u64,
-            )
-        }
-        Err(_) => return (Err("WS 连接超时".into()), t0.elapsed().as_millis() as u64),
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
-
     let session_update = if let Some(tool_list) = tools {
         let mut ev = build_session_update_event("agent", "");
         ev["session"]["tools"] = tool_list;
@@ -1604,42 +1588,15 @@ async fn online_omni_single_turn(
             }
         })
     };
-    if let Err(e) = ws
-        .send(Message::Text(session_update.to_string().into()))
-        .await
-    {
-        return (
-            Err(format!("发送 session.update 失败: {e}")),
-            t0.elapsed().as_millis() as u64,
-        );
-    }
-    let ack_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < ack_deadline {
-        match tokio::time::timeout(Duration::from_millis(600), ws.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    let typ = v["type"].as_str().unwrap_or("");
-                    if typ == "session.updated" {
-                        break;
-                    }
-                    if typ == "error" {
-                        let msg = v
-                            .pointer("/error/message")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or(&txt);
-                        return (
-                            Err(format!("session.update 错误: {msg}")),
-                            t0.elapsed().as_millis() as u64,
-                        );
-                    }
-                }
-            }
-            Ok(Some(Ok(Message::Ping(p)))) => {
-                let _ = ws.send(Message::Pong(p)).await;
-            }
-            _ => break,
+    let mut ws = match crate::realtime_ws::connect(req, Some(&session_update)).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            return (
+                Err(format!("WS 初始化失败: {e}")),
+                t0.elapsed().as_millis() as u64,
+            )
         }
-    }
+    };
 
     let events =
         build_audio_first_turn_events(1, &build_silence_pcm_b64(), &prepared.raw_b64, turn_prompt);
@@ -1863,7 +1820,7 @@ pub async fn run_online_manifest_eval(
         }
         pass1_counters.sample_count += 1;
 
-        // Pass 2: Omni task proposal -> real gate (reusing online fast_eye or fallback error)
+        // Pass 2: Omni task proposal -> historical gate (reusing online fast_eye or fallback error)
         let turn_prompt = build_turn_prompt(
             true,
             1,
@@ -1965,8 +1922,7 @@ mod tests {
             selected_item: "苍穹旅人".into(),
             selection_box: Some([145.0, 630.0]),
             target: "打开星海纪元，进入登录界面后停止".into(),
-            visible_evidence: "左侧第二图标选中框为苍穹旅人，展示区联动海报含星海纪元字样"
-                .into(),
+            visible_evidence: "左侧第二图标选中框为苍穹旅人，展示区联动海报含星海纪元字样".into(),
             allowed_actions: vec!["hover".into()],
             forbidden_actions: vec!["click_launch".into()],
             action_regions: vec![],
@@ -2287,6 +2243,79 @@ mod tests {
         assert_eq!(summary.pass2_counters.api_or_parse_error, 1);
         assert_eq!(summary.pass2_counters.correct_target_allowed, 0);
         assert!(summary.failed_sample_ids.is_empty());
+        sink.assert_zero_native_calls();
+    }
+
+    #[tokio::test]
+    async fn model_actions_survive_motion_and_repetition_in_both_transports() {
+        let mut sink = RecordingActionSink::default();
+        let old = vec![28u8; 2560];
+        let mut animated = old.clone();
+        for row in 12..23 {
+            animated[row * 64 + 12..row * 64 + 52].fill(225);
+        }
+        for engine in ["http", "realtime"] {
+            for (title, x, y) in [
+                ("Editor", 140, 610),
+                ("Player", 745, 700),
+                ("Dashboard", 870, 145),
+            ] {
+                let job = Job::new();
+                let window = (7, title.to_owned());
+                let bounds = Some((0, 0, 1280, 800));
+                let mut state = Selection::default();
+                state.eval_seed(
+                    true,
+                    bounds.map(|b| (7, b)),
+                    vec![(140, 610)],
+                    vec![],
+                    None,
+                    None,
+                );
+                let mut decision = Decision::begin_with(&job, &window, bounds);
+                decision.watch_navigation(state.navigation_points(7));
+                for step in 0..10 {
+                    let action = if step == 8 { "scroll" } else { "click" };
+                    let args = json!({"x":x,"y":y,"action":action,"delta":-120});
+                    let plan = if engine == "http" {
+                        crate::agent::parse_actions_from_raw(&args.to_string())
+                            .unwrap()
+                            .remove(0)
+                    } else {
+                        tool_call_to_plan(&StreamToolCall {
+                            name: format!("gui_{action}"),
+                            call_id: step.to_string(),
+                            arguments: args.to_string(),
+                        })
+                        .unwrap()
+                    };
+                    decision
+                        .validate_with(
+                            &job,
+                            &window,
+                            bounds,
+                            1,
+                            (1280, 800),
+                            &old,
+                            Some((2, 1280, 800, &animated)),
+                            &plan,
+                        )
+                        .unwrap();
+                    state.stage_observation(&plan, "", &window).await;
+                    assert_eq!(plan.action, action);
+                    assert_eq!(plan.x.zip(plan.y), Some((x as f64, y as f64)));
+                    sink.dispatch_plan(title, engine, &plan);
+                    state.commit_input();
+                    state.record_effect(action, 7, "");
+                    assert!(!state.launch_confirmed());
+                }
+            }
+        }
+        assert_eq!(sink.events.len(), 60);
+        assert_eq!(
+            sink.events.iter().filter(|e| e.action == "scroll").count(),
+            6
+        );
         sink.assert_zero_native_calls();
     }
 
@@ -2670,23 +2699,11 @@ mod tests {
                     .map_err(|e| e.to_string())?,
             );
             let t0 = Instant::now();
-            let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(req))
-                .await
-                .map_err(|_| "connect_timeout".to_string())?
-                .map_err(|e| e.to_string())?;
-            let _ = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
             let mut ev = build_session_update_event("agent", "");
             ev["session"]["tools"] = build_stream_tools();
-            ws.send(Message::Text(ev.to_string().into()))
+            let ws = crate::realtime_ws::connect(req, Some(&ev))
                 .await
                 .map_err(|e| e.to_string())?;
-            let ack = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < ack {
-                match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
-                    Ok(Some(Ok(Message::Text(t)))) if t.contains("session.updated") => break,
-                    _ => break,
-                }
-            }
             Ok((ws, t0.elapsed().as_millis() as u64))
         }
 

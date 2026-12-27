@@ -303,7 +303,10 @@ pub(crate) async fn verify(
         return Verdict::Reobserve;
     }
     if incompatible(task, notes, title, ocr) {
-        return Verdict::Unverified("当前窗口、错误提示或登录状态与目标不符".into());
+        return Verdict::Rejected {
+            diagnosis: "当前窗口、错误提示或登录状态与目标不符，请先处理弹窗或切换到目标界面后再核实完成".into(),
+            next_action: None,
+        };
     }
     let local = named_launcher(task, notes, title, ocr)
         && launch_button(ocr).is_some()
@@ -313,9 +316,14 @@ pub(crate) async fn verify(
         .iter()
         .any(|s| ocr.contains(s));
     if !local {
+        let verify_hint = if launcher_only(task, notes) {
+            "仅核实任务要求的终态，必须有独立画面证据。用户只要求打开启动器，确认启动器就绪即可判完成，无需进入游戏。错误页或遮挡不得判完成。输出 completed 布尔值和 nextAction。"
+        } else {
+            "仅核实任务要求的终态，必须有独立画面证据。若当前画面仍停留在游戏启动器界面（可见「开始游戏/启动游戏/进入游戏」按钮或启动器主界面）而用户要求启动游戏，则尚未完成，必须输出 completed=false 并给出点击启动按钮的 nextAction！错误页或遮挡不得判完成。输出 completed 布尔值和 nextAction。"
+        };
         let Some(review) = decision.while_current(job,consult_vision_supervisor(
             cfg, &cap.data_url, task, notes, history, ocr,
-            "仅核实任务要求的终态，必须有独立画面证据。只要求打开启动器时无需进入游戏。错误页或遮挡不得判完成。输出 completed 布尔值和 nextAction。", &[],
+            verify_hint, &[],
         )).await else {return Verdict::Reobserve;};
         if !decision.current(job) {
             return Verdict::Reobserve;
