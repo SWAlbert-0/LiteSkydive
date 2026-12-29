@@ -44,6 +44,11 @@ pub fn set_overlay_click_through(hwnd_raw: isize) -> Result<(), String> {
             | (WS_EX_NOACTIVATE.0 as isize)
             | (WS_EX_TOOLWINDOW.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let applied = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let required = (WS_EX_TRANSPARENT.0 as isize) | (WS_EX_NOACTIVATE.0 as isize);
+        if (applied & required) != required {
+            return Err("设置覆盖层鼠标穿透样式失败（WS_EX_TRANSPARENT/NOACTIVATE 未生效）".to_string());
+        }
         let _ = SetWindowPos(
             hwnd,
             HWND::default(),

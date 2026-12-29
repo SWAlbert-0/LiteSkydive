@@ -1,3 +1,4 @@
+pub mod planner;
 pub mod qwen_realtime;
 pub mod session;
 pub mod tools;
@@ -67,6 +68,9 @@ pub enum Action {
         status: String,
         summary: String,
     },
+    ConsultPlanner {
+        question: String,
+    },
 }
 
 impl Action {
@@ -106,6 +110,10 @@ impl Action {
             }
             Action::AskUser { .. } => "ask_user".to_string(),
             Action::Finish { status, .. } => format!("finish({status})"),
+            Action::ConsultPlanner { question } => {
+                let preview: String = question.chars().take(16).collect();
+                format!("consult_planner(\"{preview}\")")
+            }
         }
     }
 }
@@ -143,6 +151,14 @@ pub struct ProposedToolCall {
     pub reason: String,
 }
 
+/// Immutable turn identity bound when a model turn is initiated so late events
+/// from superseded turns can never adopt a newer Revision (P0-01 fence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnContext {
+    pub revision: u64,
+    pub turn_id: u64,
+}
+
 /// Protocol-agnostic events emitted upward from any `ModelSession` adapter (Qwen-Omni / MiniCPM-o / HTTP VLM).
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -150,14 +166,25 @@ pub enum SessionEvent {
     ToolCallsBatch {
         calls: Vec<ProposedToolCall>,
         model_note: String,
+        /// `None` if server response could not be bound to a locally issued turn (P0-04).
+        turn: Option<TurnContext>,
+        /// Usage atomically attached to this `response.done` (P1-05).
+        usage: Option<TokenUsage>,
     },
     MalformedAction {
         call_id: String,
         name: String,
         error: String,
+        /// Sibling `call_id`s from the same server response that must still receive
+        /// cancellation outputs so function-call history never leaks unanswered IDs.
+        sibling_call_ids: Vec<String>,
+        turn: Option<TurnContext>,
+        usage: Option<TokenUsage>,
     },
     TurnFinished {
         summary: String,
+        turn: Option<TurnContext>,
+        usage: Option<TokenUsage>,
     },
     Usage(TokenUsage),
     ContentFiltered {

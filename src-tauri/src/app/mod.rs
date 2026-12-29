@@ -25,6 +25,7 @@ pub struct AppState {
     pub agent: Arc<AgentController>,
     pub hooks: Arc<HookControl>,
     pub overlay_generation: AtomicU64,
+    pub overlay_lock: Mutex<()>,
     pub active_runner_tx: Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
     pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
@@ -59,6 +60,11 @@ pub fn show_overlay_ext(
 pub fn hide_overlay_ext(app: &AppHandle, cfg: &AppConfig) {
     let state = app.state::<AppState>();
     hide_overlay_internal(app, &state, cfg);
+}
+
+pub fn hide_overlay_if_gen_ext(app: &AppHandle, cfg: &AppConfig, expected_gen: u64) {
+    let state = app.state::<AppState>();
+    hide_overlay_if_generation(app, &state, cfg, expected_gen);
 }
 
 #[cfg(windows)]
@@ -164,12 +170,19 @@ fn show_overlay_internal(
     cfg: &AppConfig,
     directive: &OverlayDirective,
 ) -> Result<(MonitorInfo, u64), String> {
+    let _guard = state.overlay_lock.lock().unwrap();
     let monitor = align_overlay_to_monitor(app, &cfg.capture_monitor)?;
     let gen = state.overlay_generation.fetch_add(1, Ordering::AcqRel) + 1;
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.set_ignore_cursor_events(true);
+        if let Err(e) = overlay.set_ignore_cursor_events(true) {
+            tracing::error!("设置覆盖层 ignore_cursor_events 失败，拒绝显示以防遮挡点击: {e}");
+            return Err(format!("覆盖层穿透设置失败: {e}"));
+        }
         if let Some(hwnd) = hwnd_of(&overlay) {
-            let _ = window::set_overlay_click_through(hwnd);
+            if let Err(e) = window::set_overlay_click_through(hwnd) {
+                tracing::error!("设置覆盖层 Win32 穿透样式失败，拒绝显示以防拦截输入: {e}");
+                return Err(e);
+            }
             let _ = window::set_exclude_from_capture(hwnd, cfg.exclude_overlay_from_capture);
             window::show_window_topmost_no_activate(hwnd);
         } else {
@@ -189,7 +202,7 @@ fn show_overlay_internal(
     Ok((monitor, gen))
 }
 
-fn hide_overlay_internal(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
+fn hide_overlay_locked(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
     state.overlay_generation.fetch_add(1, Ordering::AcqRel);
     let directive = OverlayDirective::inactive_from_config(cfg);
     let _ = app.emit_to("overlay", "overlay-directive", &directive);
@@ -198,9 +211,15 @@ fn hide_overlay_internal(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
     }
 }
 
+fn hide_overlay_internal(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
+    let _guard = state.overlay_lock.lock().unwrap();
+    hide_overlay_locked(app, state, cfg);
+}
+
 fn hide_overlay_if_generation(app: &AppHandle, state: &AppState, cfg: &AppConfig, expected_gen: u64) {
+    let _guard = state.overlay_lock.lock().unwrap();
     if state.overlay_generation.load(Ordering::Acquire) == expected_gen {
-        hide_overlay_internal(app, state, cfg);
+        hide_overlay_locked(app, state, cfg);
     }
 }
 
@@ -402,7 +421,14 @@ pub fn resolve_prompt(
     choice: String,
 ) -> Result<RuntimeState, String> {
     let rt = state.agent.resolve_prompt(&id, &choice)?;
-    send_runner_cmd(&state, RunnerCommand::PromptResolved { id, choice });
+    send_runner_cmd(
+        &state,
+        RunnerCommand::PromptResolved {
+            id,
+            choice,
+            resolved_revision: rt.revision,
+        },
+    );
     let cfg = state.config.lock().unwrap().clone();
     if !rt.active {
         hide_overlay_internal(&app, &state, &cfg);
@@ -755,6 +781,7 @@ pub fn run() {
         agent,
         hooks: hooks.clone(),
         overlay_generation: AtomicU64::new(0),
+        overlay_lock: Mutex::new(()),
         active_runner_tx: Mutex::new(None),
         privacy_tray_item: Mutex::new(None),
     };

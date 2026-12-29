@@ -1,9 +1,10 @@
 pub mod executor;
+pub mod guard;
 pub mod runner;
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::config::AppConfig;
 use crate::platform::input::{release_all_held_keys, CursorTrail};
@@ -119,6 +120,14 @@ pub struct AgentController {
     revision: AtomicU64,
     stop_generation: AtomicU64,
     next_task_id: AtomicU64,
+    /// Tracks whether the user is currently focused/typing in the floating pill input,
+    /// independent of `pause_reason` (prevents idle auto-resume after mouse->typing transition, P0-04).
+    user_typing: AtomicBool,
+    /// Monotonic counter incremented ONLY on external interruptions (takeover, typing, privacy, steer, stop),
+    /// NOT on `resolve_prompt` — lets high-risk approval detect intervening interruptions cleanly.
+    interruption_seq: AtomicU64,
+    /// Lock-free mirror of `state.privacy_shield` shared with `ModelSession` transport writers (P0-03).
+    privacy_shield_atomic: Arc<AtomicBool>,
     state: Mutex<RuntimeState>,
 }
 
@@ -145,12 +154,23 @@ impl AgentController {
             revision: AtomicU64::new(1),
             stop_generation: AtomicU64::new(1),
             next_task_id: AtomicU64::new(1),
+            user_typing: AtomicBool::new(false),
+            interruption_seq: AtomicU64::new(1),
+            privacy_shield_atomic: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(initial),
         }
     }
 
     pub fn current_revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn interruption_seq(&self) -> u64 {
+        self.interruption_seq.load(Ordering::Acquire)
+    }
+
+    pub fn privacy_shield_flag(&self) -> Arc<AtomicBool> {
+        self.privacy_shield_atomic.clone()
     }
 
     pub fn snapshot(&self) -> RuntimeState {
@@ -163,8 +183,21 @@ impl AgentController {
         s.clone()
     }
 
+    pub fn set_planner_wait(&self, task_id: u64, msg: Option<String>) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active || s.task_id != Some(task_id) {
+            return None;
+        }
+        s.planner_wait_message = msg;
+        Some(s.clone())
+    }
+
     pub fn set_privacy_shield(&self, enabled: bool) -> RuntimeState {
+        self.privacy_shield_atomic.store(enabled, Ordering::Release);
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        if enabled {
+            self.interruption_seq.fetch_add(1, Ordering::AcqRel);
+        }
         let mut s = self.state.lock().unwrap();
         s.privacy_shield = enabled;
         s.revision = rev;
@@ -186,18 +219,24 @@ impl AgentController {
 
     pub fn bump_revision_on_typing(&self, task_id: u64, paused: bool) -> Option<RuntimeState> {
         let mut s = self.state.lock().unwrap();
+        // P1-09A: ignore delayed IPC from an old/inactive task WITHOUT clearing current task's user_typing!
         if !s.active || s.task_id != Some(task_id) {
             return None;
         }
+        // P0-04: ALWAYS record independent user_typing flag even when already paused for "mouse"
+        self.user_typing.store(paused, Ordering::Release);
         if paused {
             if s.pause_reason.is_none() {
                 let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                self.interruption_seq.fetch_add(1, Ordering::AcqRel);
                 s.revision = rev;
                 s.pause_reason = Some("typing".to_string());
                 s.status_message = "已暂停，输入纠偏指令后回车继续".to_string();
                 return Some(s.clone());
             }
         } else if s.pause_reason.as_deref() == Some("typing") {
+            let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            s.revision = rev;
             s.pause_reason = None;
             s.status_message = "继续执行中…".to_string();
             return Some(s.clone());
@@ -211,6 +250,7 @@ impl AgentController {
             return None;
         }
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.interruption_seq.fetch_add(1, Ordering::AcqRel);
         s.revision = rev;
         s.pause_reason = Some("mouse".to_string());
         s.command_bar_open = true;
@@ -229,13 +269,18 @@ impl AgentController {
             return None;
         }
         let mut s = self.state.lock().unwrap();
-        if !s.active
+        // P1-09A: re-check user_typing INSIDE the mutex so concurrent bump_revision_on_typing cannot race
+        if self.user_typing.load(Ordering::Acquire)
+            || !s.active
             || s.privacy_shield
             || s.pending_prompt.is_some()
             || s.pause_reason.as_deref() != Some("mouse")
         {
             return None;
         }
+        // P0-01: bump revision on auto-resume so any stale pre-takeover model turn is fenced out
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        s.revision = rev;
         s.pause_reason = None;
         s.status_message = "键鼠静止，已自动继续任务并重新观察桌面…".to_string();
         Some(s.clone())
@@ -268,6 +313,8 @@ impl AgentController {
         release_all_held_keys();
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.interruption_seq.fetch_add(1, Ordering::AcqRel);
+        self.user_typing.store(false, Ordering::Release);
         let mut s = self.state.lock().unwrap();
         s.active = false;
         s.task_id = None;
@@ -341,6 +388,9 @@ impl AgentController {
             .map(|o| o.label.clone())
             .unwrap_or_else(|| choice.to_string());
 
+        // P0-01: bump revision on prompt resolution so pre-prompt stale turns are fenced out
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        s.revision = rev;
         s.pending_prompt = None;
         if matches!(
             s.pause_reason.as_deref(),
@@ -375,6 +425,8 @@ impl AgentController {
             }
             if s.active && s.task_id.is_some() {
                 let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                self.interruption_seq.fetch_add(1, Ordering::AcqRel);
+                self.user_typing.store(false, Ordering::Release);
                 s.revision = rev;
                 s.pause_reason = None;
                 s.pending_prompt = None;
@@ -400,6 +452,7 @@ impl AgentController {
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let tid = self.next_task_id.fetch_add(1, Ordering::AcqRel);
+        self.user_typing.store(false, Ordering::Release);
         let mut s = self.state.lock().unwrap();
         s.active = true;
         s.task_id = Some(tid);
@@ -473,6 +526,7 @@ impl AgentController {
         let mut s = self.state.lock().unwrap();
         if s.task_id == Some(task_id) {
             let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            self.user_typing.store(false, Ordering::Release);
             s.revision = rev;
             s.active = false;
             s.task_id = None;
@@ -491,6 +545,7 @@ impl AgentController {
         let mut s = self.state.lock().unwrap();
         if s.task_id == Some(task_id) {
             let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            self.user_typing.store(false, Ordering::Release);
             s.revision = rev;
             s.active = false;
             s.task_id = None;
@@ -591,5 +646,39 @@ mod tests {
         let resumed = ctrl.resolve_prompt("p1", "continue").expect("resolve prompt");
         assert!(resumed.pending_prompt.is_none());
         assert!(resumed.pause_reason.is_none(), "manual pause_reason must be cleared on resolve");
+        assert!(resumed.revision > paused.revision, "resolve_prompt must bump revision (P0-01)");
+    }
+
+    #[test]
+    fn mouse_takeover_followed_by_pill_typing_blocks_idle_auto_resume() {
+        // P0-04 regression: user clicks pill input -> mouse takeover first -> focus typing second -> 10s idle -> MUST NOT resume
+        let ctrl = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        cfg.controller_provider = "ollama".to_string();
+        let (started, _) = ctrl.submit_or_steer("整理文档".to_string(), &cfg).unwrap();
+        let tid = started.task_id.unwrap();
+
+        let taken = ctrl.handle_human_takeover("物理鼠标点击接管").unwrap();
+        assert_eq!(taken.pause_reason.as_deref(), Some("mouse"));
+
+        // Frontend reports input focused / typing while already paused by mouse
+        let _ = ctrl.bump_revision_on_typing(tid, true);
+        // Even after 10 seconds idle, must NEVER auto-resume while user_typing is true
+        assert!(ctrl.try_idle_auto_resume(1000, 10_000, false).is_none());
+
+        // Once user clears/blurs input (paused=false), idle auto-resume becomes allowed again
+        let _ = ctrl.bump_revision_on_typing(tid, false);
+        let resumed = ctrl.try_idle_auto_resume(1000, 1200, false).expect("resumes after blur");
+        assert!(resumed.pause_reason.is_none());
+        assert!(resumed.revision > taken.revision, "auto-resume must bump revision (P0-01)");
+
+        // P1-09A regression: delayed typing IPC from an OLD task ID must NOT wipe current task's user_typing
+        let _ = ctrl.handle_human_takeover("再次接管").unwrap();
+        let _ = ctrl.bump_revision_on_typing(tid, true);
+        let _ = ctrl.bump_revision_on_typing(tid + 999, false); // stale/wrong task_id
+        assert!(
+            ctrl.try_idle_auto_resume(1000, 10_000, false).is_none(),
+            "stale task typing IPC must never clear active task user_typing"
+        );
     }
 }

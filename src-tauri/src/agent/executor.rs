@@ -8,6 +8,7 @@ use crate::agent::AgentController;
 use crate::config::AppConfig;
 use crate::model::{Action, ToolReceipt};
 use crate::platform::capture::{self, MonitorInfo};
+use crate::platform::hook;
 use crate::platform::input::{self, CursorTrail};
 use crate::platform::privilege::{self, ForegroundWindowInfo};
 use crate::platform::window;
@@ -41,6 +42,7 @@ pub struct ExecutionOutcome {
     pub frame_after_jpeg: Option<Vec<u8>>,
     pub act_ms: u64,
     pub privacy_hit: Option<String>,
+    pub settled: bool,
 }
 
 /// Executes a single validated desktop primitive under deterministic guard fences:
@@ -116,9 +118,14 @@ pub async fn execute_primitive(
     let monitor_clone = monitor.clone();
     let selector = cfg.capture_monitor.clone();
     let agent_clone = agent.clone();
+    let hook_epoch_before = hook::global_interrupt_epoch();
+    let privacy_blacklist_for_roi = cfg.privacy_blacklist.clone();
 
     let exec_res = tokio::task::spawn_blocking(move || -> Result<(String, Option<CursorTrail>, bool, Option<String>), String> {
-        let is_cancelled = || agent_clone.current_revision() != expected_revision;
+        let is_cancelled = || {
+            agent_clone.current_revision() != expected_revision
+                || hook::global_interrupt_epoch() != hook_epoch_before
+        };
 
         match action_clone {
             Action::Click {
@@ -132,7 +139,7 @@ pub async fn execute_primitive(
                     .map(|h| window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect()))
                     .unwrap_or(false);
                 if avoided {
-                    std::thread::sleep(Duration::from_millis(30));
+                    input::sleep_interruptible(30, &is_cancelled)?;
                 }
                 if is_visual_lead {
                     // Plan 2 (视觉先行、落点再点): Overlay blue cursor leads first while physical cursor stays still;
@@ -161,12 +168,15 @@ pub async fn execute_primitive(
                         cb(lead_trail, true);
                     }
 
-                    input::sleep_interruptible(lead_ms, is_cancelled)?;
+                    input::sleep_interruptible(lead_ms, &is_cancelled)?;
                     if is_cancelled() {
                         return Err("动作已取消".to_string());
                     }
-                    let trail = input::move_mouse_smooth(&monitor_clone, px, py, Some(0), is_cancelled)?;
-                    input::click_mouse(&button, clicks)?;
+                    let trail = input::move_mouse_smooth(&monitor_clone, px, py, Some(0), &is_cancelled)?;
+                    if is_cancelled() {
+                        return Err("动作已取消".to_string());
+                    }
+                    input::click_mouse(&button, clicks, Some((px, py)), &is_cancelled)?;
                     return Ok((
                         format!(
                             "clicked {button} x{clicks} at ({px},{py}) after {lead_ms}ms visual lead{}",
@@ -183,11 +193,11 @@ pub async fn execute_primitive(
                 if let Some(cb) = &on_motion_start {
                     cb(plan.trail.clone(), true);
                 }
-                input::run_mouse_move_plan(&plan, is_cancelled)?;
+                input::run_mouse_move_plan(&plan, &is_cancelled)?;
                 if is_cancelled() {
                     return Err("动作已取消".to_string());
                 }
-                input::click_mouse(&button, clicks)?;
+                input::click_mouse(&button, clicks, Some((px, py)), &is_cancelled)?;
                 Ok((
                     format!(
                         "clicked {button} x{clicks} at ({px},{py}){}",
@@ -300,7 +310,28 @@ pub async fn execute_primitive(
                 Ok(("adaptive-wait".to_string(), None, false, None))
             }
             Action::RequestZoom { x, y, w, h } => {
+                if agent_clone.snapshot().privacy_shield {
+                    return Err("隐私遮蔽已开启，禁止局部截图".to_string());
+                }
+                if !allow_privacy_once {
+                    if let Some(fg) = privilege::foreground_window_info() {
+                        if let Some(m) = match_privacy_blacklist(&fg, &privacy_blacklist_for_roi) {
+                            return Err(format!("PRIVACY_HIT:{m}"));
+                        }
+                    }
+                }
                 let (jpeg, rw, rh) = capture::capture_roi_zoom_jpeg(&selector, x, y, w, h)?;
+                // Post-capture privacy re-check (P0-03)
+                if agent_clone.snapshot().privacy_shield {
+                    return Err("隐私遮蔽已开启，已丢弃局部截图".to_string());
+                }
+                if !allow_privacy_once {
+                    if let Some(fg) = privilege::foreground_window_info() {
+                        if let Some(m) = match_privacy_blacklist(&fg, &privacy_blacklist_for_roi) {
+                            return Err(format!("PRIVACY_HIT:{m}"));
+                        }
+                    }
+                }
                 let b64 = BASE64.encode(&jpeg);
                 Ok((
                     format!("captured native ROI crop ({rw}x{rh}) for ({x:.0},{y:.0},{w:.0}x{h:.0})"),
@@ -309,7 +340,7 @@ pub async fn execute_primitive(
                     Some(b64),
                 ))
             }
-            Action::AskUser { .. } | Action::Finish { .. } => {
+            Action::AskUser { .. } | Action::Finish { .. } | Action::ConsultPlanner { .. } => {
                 Ok(("control action handled by runner".to_string(), None, false, None))
             }
         }
@@ -338,6 +369,7 @@ pub async fn execute_primitive(
                     frame_after_jpeg: None,
                     act_ms,
                     privacy_hit: None,
+                    settled: true,
                 };
             }
 
@@ -368,55 +400,225 @@ pub async fn execute_primitive(
             let sel = cfg.capture_monitor.clone();
             let max_w = cfg.capture_max_width;
             let agent_settle = agent.clone();
+            let blacklist_settle = cfg.privacy_blacklist.clone();
             let settle_res = tokio::task::spawn_blocking(move || {
-                adaptive_settle_capture(&sel, max_w, frame_before.as_ref(), settle_params, || {
+                let out = adaptive_settle_capture(&sel, max_w, frame_before.as_ref(), settle_params, || {
                     agent_settle.current_revision() != expected_revision
-                })
+                        || hook::global_interrupt_epoch() != hook_epoch_before
+                })?;
+                // P0-03: post-action capture privacy re-check before returning pixels for disk or wire
+                if agent_settle.snapshot().privacy_shield {
+                    return Err(SettleError::PrivacyShield);
+                }
+                if !allow_privacy_once {
+                    if let Some(fg) = privilege::foreground_window_info() {
+                        if let Some(matched) = match_privacy_blacklist(&fg, &blacklist_settle) {
+                            return Err(SettleError::PrivacyBlacklist(matched));
+                        }
+                    }
+                }
+                Ok(out)
             })
             .await;
 
             let settle_ms = settle_started.elapsed().as_millis() as u64;
-            let (frame_after_rgb, frame_after_jpeg, screen_changed, cancelled) = match settle_res {
-                Ok(Ok(out)) => (out.0, out.1, out.2, false),
-                _ => (None, None, false, true),
-            };
+            let is_wait_action = matches!(action, Action::Wait { .. });
 
-            if cancelled || agent.current_revision() != expected_revision {
-                return blocked_outcome("stale_revision", "动作已取消（自适应等待期间收到用户接管或打断）", started);
-            }
+            match settle_res {
+                Ok(Ok(settle_out)) => {
+                    if agent.current_revision() != expected_revision {
+                        // P1-05: physical action ALREADY executed before interrupt!
+                        return ExecutionOutcome {
+                            guard_verdict: if is_wait_action {
+                                "stale_revision".to_string()
+                            } else {
+                                "ok_interrupted_after_act".to_string()
+                            },
+                            receipt: ToolReceipt {
+                                ok: !is_wait_action,
+                                code: if is_wait_action {
+                                    "stale_revision".to_string()
+                                } else {
+                                    "ok_interrupted_after_act".to_string()
+                                },
+                                detail: if is_wait_action {
+                                    "等待已取消（收到用户接管或打断）".to_string()
+                                } else {
+                                    format!("物理动作已执行（{raw_detail}），随后在观察期收到用户接管或打断，请勿盲目重复执行")
+                                },
+                                latency_ms: act_ms,
+                                screen_changed: settle_out.screen_changed,
+                            },
+                            trail,
+                            click_ripple,
+                            roi_image_b64,
+                            frame_after_rgb: None,
+                            frame_after_jpeg: None,
+                            act_ms,
+                            privacy_hit: None,
+                            settled: false,
+                        };
+                    }
 
-            let detail = match action {
-                Action::Wait { ms, reason } => {
-                    if screen_changed {
-                        format!("自适应等待完成（预算 {ms}ms，实际等待并确认稳定 {}ms；原因：{reason}）", settle_ms)
-                    } else {
-                        format!("画面持续静态或已稳定，提前结束等待（预算 {ms}ms，实际 {}ms；原因：{reason}）", settle_ms)
+                    let detail = match action {
+                        Action::Wait { ms, reason } => {
+                            let settle_tag = if settle_out.settled {
+                                "已稳定"
+                            } else {
+                                "画面可能仍在变化（settled=false）"
+                            };
+                            if settle_out.screen_changed {
+                                format!("自适应等待完成（{settle_tag}；预算 {ms}ms，实际 {settle_ms}ms；原因：{reason}）")
+                            } else {
+                                format!("画面持续静态或已稳定，提前结束等待（预算 {ms}ms，实际 {settle_ms}ms；原因：{reason}）")
+                            }
+                        }
+                        _ => raw_detail,
+                    };
+
+                    ExecutionOutcome {
+                        guard_verdict: "allowed".to_string(),
+                        receipt: ToolReceipt {
+                            ok: true,
+                            code: "ok".to_string(),
+                            detail,
+                            latency_ms: act_ms,
+                            screen_changed: settle_out.screen_changed,
+                        },
+                        trail,
+                        click_ripple,
+                        roi_image_b64,
+                        frame_after_rgb: settle_out.rgb,
+                        frame_after_jpeg: settle_out.jpeg,
+                        act_ms,
+                        privacy_hit: None,
+                        settled: settle_out.settled,
                     }
                 }
-                _ => raw_detail,
-            };
-
-            ExecutionOutcome {
-                guard_verdict: "allowed".to_string(),
-                receipt: ToolReceipt {
-                    ok: true,
-                    code: "ok".to_string(),
-                    detail,
-                    latency_ms: act_ms,
-                    screen_changed,
+                Ok(Err(SettleError::PrivacyBlacklist(matched))) => {
+                    ExecutionOutcome {
+                        guard_verdict: "blocked_privacy_after_act".to_string(),
+                        receipt: ToolReceipt {
+                            ok: !is_wait_action,
+                            code: "ok_privacy_after_act".to_string(),
+                            detail: format!(
+                                "动作已执行（{raw_detail}），随后检测到前台窗口命中隐私黑名单「{matched}」，已丢弃动作后截图并暂停画面共享"
+                            ),
+                            latency_ms: act_ms,
+                            screen_changed: true,
+                        },
+                        trail,
+                        click_ripple,
+                        roi_image_b64: None,
+                        frame_after_rgb: None,
+                        frame_after_jpeg: None,
+                        act_ms,
+                        privacy_hit: Some(matched),
+                        settled: false,
+                    }
+                }
+                Ok(Err(SettleError::PrivacyShield)) => ExecutionOutcome {
+                    guard_verdict: "blocked_privacy_shield".to_string(),
+                    receipt: ToolReceipt {
+                        ok: !is_wait_action,
+                        code: "ok_privacy_shield_after_act".to_string(),
+                        detail: format!("动作已执行（{raw_detail}），随后一键隐私遮蔽已开启，已丢弃动作后截图"),
+                        latency_ms: act_ms,
+                        screen_changed: false,
+                    },
+                    trail,
+                    click_ripple,
+                    roi_image_b64: None,
+                    frame_after_rgb: None,
+                    frame_after_jpeg: None,
+                    act_ms,
+                    privacy_hit: None,
+                    settled: false,
                 },
-                trail,
-                click_ripple,
-                roi_image_b64,
-                frame_after_rgb,
-                frame_after_jpeg,
-                act_ms,
-                privacy_hit: None,
+                Ok(Err(SettleError::Cancelled)) => {
+                    if is_wait_action {
+                        blocked_outcome("stale_revision", "等待已取消（自适应等待期间收到用户接管或打断）", started)
+                    } else {
+                        ExecutionOutcome {
+                            guard_verdict: "ok_interrupted_after_act".to_string(),
+                            receipt: ToolReceipt {
+                                ok: true,
+                                code: "ok_interrupted_after_act".to_string(),
+                                detail: format!(
+                                    "物理动作已执行（{raw_detail}），随后在动作后稳定观察期收到用户接管或打断，请勿重复执行该动作"
+                                ),
+                                latency_ms: act_ms,
+                                screen_changed: false,
+                            },
+                            trail,
+                            click_ripple,
+                            roi_image_b64: None,
+                            frame_after_rgb: None,
+                            frame_after_jpeg: None,
+                            act_ms,
+                            privacy_hit: None,
+                            settled: false,
+                        }
+                    }
+                }
+                Ok(Err(SettleError::CaptureFailed(err_msg))) => {
+                    ExecutionOutcome {
+                        guard_verdict: "ok_observation_failed".to_string(),
+                        receipt: ToolReceipt {
+                            ok: true,
+                            code: "ok_observation_failed".to_string(),
+                            detail: format!(
+                                "物理动作已执行（{raw_detail}），但动作后截屏观察失败（{err_msg}）；严禁盲目重复执行该非幂等动作，请先观察最新画面确认状态"
+                            ),
+                            latency_ms: act_ms,
+                            screen_changed: false,
+                        },
+                        trail,
+                        click_ripple,
+                        roi_image_b64: None,
+                        frame_after_rgb: None,
+                        frame_after_jpeg: None,
+                        act_ms,
+                        privacy_hit: None,
+                        settled: false,
+                    }
+                }
+                Err(join_err) => ExecutionOutcome {
+                    guard_verdict: "ok_observation_failed".to_string(),
+                    receipt: ToolReceipt {
+                        ok: !is_wait_action,
+                        code: "ok_observation_failed".to_string(),
+                        detail: format!(
+                            "物理动作已执行（{raw_detail}），但动作后观察线程异常（{join_err}）；请勿盲目重复执行"
+                        ),
+                        latency_ms: act_ms,
+                        screen_changed: false,
+                    },
+                    trail,
+                    click_ripple,
+                    roi_image_b64: None,
+                    frame_after_rgb: None,
+                    frame_after_jpeg: None,
+                    act_ms,
+                    privacy_hit: None,
+                    settled: false,
+                },
             }
         }
         Ok(Err(err_msg)) => {
+            if let Some(matched) = err_msg.strip_prefix("PRIVACY_HIT:") {
+                let mut out = blocked_outcome(
+                    "blocked_privacy",
+                    &format!("前台窗口命中隐私黑名单「{matched}」，禁止截图"),
+                    started,
+                );
+                out.privacy_hit = Some(matched.to_string());
+                return out;
+            }
             let code = if err_msg.contains("已取消") {
                 "stale_revision"
+            } else if err_msg.contains("隐私遮蔽") {
+                "blocked_privacy_shield"
             } else if err_msg.contains("UIPI") {
                 "blocked_uipi"
             } else {
@@ -438,6 +640,7 @@ pub async fn execute_primitive(
                 frame_after_jpeg: None,
                 act_ms,
                 privacy_hit: None,
+                settled: false,
             }
         }
         Err(join_err) => blocked_outcome("exec_panic", &format!("执行线程异常: {join_err}"), started),
@@ -454,9 +657,25 @@ struct SettleParams {
     activity_thresh: f32,
 }
 
+struct SettleOutput {
+    rgb: Option<RgbImage>,
+    jpeg: Option<Vec<u8>>,
+    screen_changed: bool,
+    settled: bool,
+}
+
+#[derive(Debug)]
+enum SettleError {
+    Cancelled,
+    CaptureFailed(String),
+    PrivacyShield,
+    PrivacyBlacklist(String),
+}
+
 /// Pure adaptive settle loop over an injected sample source `(rgb_frame, foreground_hwnd)`.
 /// Signals tracked:
-/// - Foreground window handle change (e.g. Calculator opens) -> fast settle in `fg_stable_ms` (~180ms).
+/// - Every foreground window handle change (e.g. A -> splash B -> main C) refreshes `fg_changed_ms`
+///   and allows fast settle after `fg_stable_ms` (~180ms) (P2-03).
 /// - Pixel change activity -> early return once stable for `stable_ms`.
 /// - Static from start -> early return once past `min_ms` and `stable_ms`.
 /// - Strict budget cap -> never sleeps beyond `max_ms` waiting for another capture tick.
@@ -466,7 +685,7 @@ fn adaptive_settle_with<F, S>(
     params: SettleParams,
     is_cancelled: F,
     mut sample_fn: S,
-) -> Result<(Option<RgbImage>, Option<Vec<u8>>, bool), String>
+) -> Result<SettleOutput, SettleError>
 where
     F: Fn() -> bool,
     S: FnMut() -> Result<(RgbImage, Option<isize>), String>,
@@ -474,24 +693,30 @@ where
     let started = Instant::now();
     let mut last_activity_ms: u64 = 0;
     let mut prev_sample: Option<RgbImage> = None;
-    let mut initial_fg: Option<Option<isize>> = None;
+    let mut last_fg: Option<Option<isize>> = None;
     let mut fg_changed = false;
     let mut fg_changed_ms: u64 = 0;
 
     loop {
         if is_cancelled() {
-            return Err("cancelled".to_string());
+            return Err(SettleError::Cancelled);
         }
 
-        let (curr_rgb, fg_hwnd) = sample_fn()?;
+        let (curr_rgb, fg_hwnd) = sample_fn().map_err(SettleError::CaptureFailed)?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
-        if initial_fg.is_none() {
-            initial_fg = Some(fg_hwnd);
-        } else if !fg_changed && fg_hwnd != initial_fg.unwrap() {
-            fg_changed = true;
-            fg_changed_ms = elapsed_ms;
-            last_activity_ms = elapsed_ms;
+        match last_fg {
+            None => {
+                last_fg = Some(fg_hwnd);
+            }
+            Some(prev_hwnd) if fg_hwnd != prev_hwnd => {
+                // P2-03: refresh timer on EVERY foreground switch (not only the first switch)
+                last_fg = Some(fg_hwnd);
+                fg_changed = true;
+                fg_changed_ms = elapsed_ms;
+                last_activity_ms = elapsed_ms;
+            }
+            _ => {}
         }
 
         let sample_diff = prev_sample
@@ -503,20 +728,23 @@ where
         }
 
         let stable_for_ms = elapsed_ms.saturating_sub(last_activity_ms);
-        // New foreground window fast path: give it fixed `fg_stable_ms` to render its first frame,
-        // then return promptly regardless of background pixel motion.
         let fg_settled = fg_changed && elapsed_ms >= fg_changed_ms + params.fg_stable_ms.max(120);
-        let budget_reached = elapsed_ms >= params.max_ms - params.poll_ms;
+        let pixels_settled = elapsed_ms >= params.min_ms && stable_for_ms >= params.stable_ms;
+        let budget_reached = elapsed_ms >= params.max_ms.saturating_sub(params.poll_ms);
 
-        if budget_reached
-            || fg_settled
-            || (elapsed_ms >= params.min_ms && stable_for_ms >= params.stable_ms)
-        {
+        if budget_reached || fg_settled || pixels_settled {
             let changed_vs_base = baseline_rgb
                 .map(|b| capture::frame_changed_ratio(b, &curr_rgb) >= 0.0003)
                 .unwrap_or(true);
-            let (jpg, _, _) = capture::encode_rgb_to_jpeg_bytes(&curr_rgb, max_w, 78)?;
-            return Ok((Some(curr_rgb), Some(jpg), changed_vs_base));
+            let (jpg, _, _) = capture::encode_rgb_to_jpeg_bytes(&curr_rgb, max_w, 78)
+                .map_err(SettleError::CaptureFailed)?;
+            return Ok(SettleOutput {
+                rgb: Some(curr_rgb),
+                jpeg: Some(jpg),
+                screen_changed: changed_vs_base,
+                // P2-01: accurately reflect pixel stability so fast-path completion verify isn't fooled by ongoing animation
+                settled: pixels_settled && (!fg_changed || fg_settled),
+            });
         }
 
         prev_sample = Some(curr_rgb);
@@ -532,7 +760,7 @@ fn adaptive_settle_capture<F>(
     baseline_rgb: Option<&RgbImage>,
     params: SettleParams,
     is_cancelled: F,
-) -> Result<(Option<RgbImage>, Option<Vec<u8>>, bool), String>
+) -> Result<SettleOutput, SettleError>
 where
     F: Fn() -> bool,
 {
@@ -567,6 +795,7 @@ fn blocked_outcome(code: &str, detail: &str, started: Instant) -> ExecutionOutco
         frame_after_jpeg: None,
         act_ms: ms,
         privacy_hit: None,
+        settled: false,
     }
 }
 
@@ -583,17 +812,18 @@ mod tests {
         // 1. Completely static synthetic screen -> returns around 60ms, far below 500ms budget
         let black = RgbImage::new(160, 100);
         let start1 = Instant::now();
-        let (rgb1, _, changed1) = adaptive_settle_with(160, Some(&black), params, || false, || {
+        let out1 = adaptive_settle_with(160, Some(&black), params, || false, || {
             Ok((RgbImage::new(160, 100), Some(1isize)))
         }).unwrap();
         let dt1 = start1.elapsed().as_millis();
-        assert!(rgb1.is_some());
-        assert!(!changed1, "static screen should report screen_changed=false");
+        assert!(out1.rgb.is_some());
+        assert!(!out1.screen_changed, "static screen should report screen_changed=false");
+        assert!(out1.settled);
         assert!(dt1 < 250, "static screen must exit early (<250ms), took {dt1}ms");
 
         // 2. Animated screen that stops at ~90ms -> returns once stable ~60ms after stop (~150-230ms)
         let start2 = Instant::now();
-        let (rgb2, _, changed2) = adaptive_settle_with(160, Some(&black), params, || false, || {
+        let out2 = adaptive_settle_with(160, Some(&black), params, || false, || {
             let elapsed = start2.elapsed().as_millis();
             let mut img = RgbImage::new(160, 100);
             if elapsed < 90 {
@@ -607,7 +837,7 @@ mod tests {
             Ok((img, Some(1isize)))
         }).unwrap();
         let dt2 = start2.elapsed().as_millis();
-        assert!(rgb2.is_some() && changed2);
+        assert!(out2.rgb.is_some() && out2.screen_changed);
         assert!(dt2 >= 100 && dt2 < 400, "animated screen should settle after animation stops (~150ms), took {dt2}ms");
     }
 
@@ -631,8 +861,36 @@ mod tests {
             Ok((img, Some(fg)))
         }).unwrap();
         let dt = start.elapsed().as_millis();
-        assert!(res.2, "changed should be true");
+        assert!(res.screen_changed, "changed should be true");
         assert!(dt >= 180 && dt < 600, "fg-window fast path should return ~250ms despite background motion, took {dt}ms");
+    }
+
+    #[test]
+    fn second_foreground_switch_refreshes_settle_window_and_capture_err_is_distinguished() {
+        // P2-03: splash screen (B at 30ms) -> main window (C at 120ms) should wait ~180ms AFTER C
+        let black = RgbImage::new(160, 100);
+        let params = SettleParams {
+            min_ms: 250, max_ms: 2000, stable_ms: 400, fg_stable_ms: 160, poll_ms: 15, activity_thresh: 0.01,
+        };
+        let start = Instant::now();
+        let res = adaptive_settle_with(160, Some(&black), params, || false, || {
+            let ms = start.elapsed().as_millis();
+            let fg = if ms < 30 { 1 } else if ms < 120 { 2 } else { 3 };
+            let mut img = RgbImage::new(160, 100);
+            let v = (ms % 255) as u8;
+            for p in img.pixels_mut() { *p = image::Rgb([v, 255 - v, v]); }
+            Ok((img, Some(fg)))
+        }).unwrap();
+        let dt = start.elapsed().as_millis();
+        // P2-01: pixels were continuously changing during fg fast-exit -> settled must be false!
+        assert!(!res.settled);
+        assert!(dt >= 260, "second foreground switch at 120ms must refresh fg_stable_ms (+160ms), took {dt}ms");
+
+        // P1-05: capture error must be distinguished from Cancelled
+        let err = adaptive_settle_with(160, Some(&black), params, || false, || {
+            Err("DXGI access lost".to_string())
+        }).err().unwrap();
+        assert!(matches!(err, SettleError::CaptureFailed(_)));
     }
 
     #[test]

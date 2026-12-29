@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use liteskydive_lib::config::load_config;
 use liteskydive_lib::model::qwen_realtime::QwenRealtimeSession;
 use liteskydive_lib::model::session::{ModelSession, ToolResultPayload};
-use liteskydive_lib::model::SessionEvent;
+use liteskydive_lib::model::{SessionEvent, TurnContext};
 
 /// Simulates the exact runner loop using the REAL QwenRealtimeSession adapter (no physical input).
 #[tokio::main]
@@ -31,7 +31,7 @@ async fn main() {
     session.push_frame(b64.clone(), true).await.unwrap();
 
     let t0 = Instant::now();
-    session.send_user_text("任务：打开记事本输入 Hello。请调用第一个工具。".to_string(), true).await.unwrap();
+    session.send_user_text("任务：打开记事本输入 Hello。请调用第一个工具。".to_string(), true, TurnContext { revision: 1, turn_id: 1 }).await.unwrap();
     let mut turn_started = Instant::now();
 
     for step in 1..=8u32 {
@@ -48,13 +48,13 @@ async fn main() {
                         receipt_json: "{\"ok\":true,\"code\":\"ok\",\"screen_changed\":true}".to_string(),
                     }).collect();
                     session.push_frame(b64.clone(), true).await.unwrap();
-                    session.send_tool_results(outputs, b64.clone(), None, "请继续调用下一个工具。".to_string()).await.unwrap();
+                    session.send_tool_results(outputs, b64.clone(), None, "请继续调用下一个工具。".to_string(), TurnContext { revision: 1, turn_id: (step + 1) as u64 }).await.unwrap();
                     turn_started = Instant::now();
                     break;
                 }
-                Ok(Some(SessionEvent::TurnFinished { summary })) => {
+                Ok(Some(SessionEvent::TurnFinished { summary, .. })) => {
                     println!("[TurnFinished {}] summary={:?}", step, summary);
-                    session.send_user_text("请调用工具或 finish。".to_string(), true).await.unwrap();
+                    session.send_user_text("请调用工具或 finish。".to_string(), true, TurnContext { revision: 1, turn_id: (step + 100) as u64 }).await.unwrap();
                     turn_started = Instant::now();
                 }
                 Ok(Some(SessionEvent::RecoverableError(m))) => {

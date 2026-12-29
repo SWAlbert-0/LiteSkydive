@@ -62,6 +62,8 @@ pub struct HookControl {
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     anchor_ms: AtomicU64,
+    last_move_x: AtomicI32,
+    last_move_y: AtomicI32,
 
     hook_thread_id: AtomicU32,
     tx: UnboundedSender<HookEvent>,
@@ -69,6 +71,50 @@ pub struct HookControl {
 
 static GLOBAL_HOOK_CTRL: OnceLock<Arc<HookControl>> = OnceLock::new();
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static HOOK_INTERRUPT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Incremented when physical keyboard/click input targets an external (non-LiteSkydive) window.
+/// Used during high-risk confirmation to detect same-window chat/tab switches without
+/// false-triggering when the user moves/clicks on LiteSkydive's own Pill card (P0-01).
+static EXTERNAL_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic atomic counter incremented synchronously inside OS low-level hook callbacks
+/// whenever double-Esc emergency stop or armed human takeover fires (P0-02 fast cancel).
+pub fn global_interrupt_epoch() -> u64 {
+    HOOK_INTERRUPT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Monotonic atomic counter incremented on physical clicks/keys targeting external (non-self) windows.
+pub fn global_external_input_epoch() -> u64 {
+    EXTERNAL_INPUT_EPOCH.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn is_external_foreground_window() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid != std::process::id()
+    }
+}
+
+#[cfg(windows)]
+fn is_external_point(pt: windows::Win32::Foundation::POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+    unsafe {
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid != std::process::id()
+    }
+}
 
 fn now_ms() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
@@ -190,6 +236,8 @@ pub fn start_hooks(
         anchor_x: AtomicI32::new(0),
         anchor_y: AtomicI32::new(0),
         anchor_ms: AtomicU64::new(0),
+        last_move_x: AtomicI32::new(0),
+        last_move_y: AtomicI32::new(0),
         hook_thread_id: AtomicU32::new(0),
         tx,
     });
@@ -298,6 +346,7 @@ fn fallback_esc_poll_loop(ctrl: Arc<HookControl>) {
             if last_press_ms != 0 && t.saturating_sub(last_press_ms) <= DOUBLE_ESC_WINDOW_MS {
                 last_press_ms = 0;
                 ctrl.esc_pairs.fetch_add(1, Ordering::Relaxed);
+                HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
                 release_all_held_keys();
                 let _ = ctrl
                     .tx
@@ -345,6 +394,7 @@ unsafe extern "system" fn keyboard_hook_proc(
                             {
                                 ctrl.last_esc_ms.store(0, Ordering::Relaxed);
                                 ctrl.esc_pairs.fetch_add(1, Ordering::Relaxed);
+                                HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
                                 release_all_held_keys();
                                 let _ = ctrl
                                     .tx
@@ -359,8 +409,12 @@ unsafe extern "system" fn keyboard_hook_proc(
                     }
                 } else if is_down {
                     ctrl.mark_human_activity();
+                    if is_external_foreground_window() {
+                        EXTERNAL_INPUT_EPOCH.fetch_add(1, Ordering::Release);
+                    }
                     let _ = ctrl.tx.send(HookEvent::HumanActivity);
                     if ctrl.armed_for_takeover.load(Ordering::Relaxed) {
+                        HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
                         let _ = ctrl.tx.send(HookEvent::HumanTakeover {
                             detail: format!("物理按键接管 (vk=0x{:02X})", kb.vkCode),
                         });
@@ -404,13 +458,29 @@ unsafe extern "system" fn mouse_hook_proc(
 
                 if is_click_or_wheel {
                     ctrl.mark_human_activity();
+                    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+                        && is_external_point(ms.pt)
+                    {
+                        EXTERNAL_INPUT_EPOCH.fetch_add(1, Ordering::Release);
+                    }
                     let _ = ctrl.tx.send(HookEvent::HumanActivity);
                     if ctrl.armed_for_takeover.load(Ordering::Relaxed) {
+                        HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
                         let _ = ctrl.tx.send(HookEvent::HumanTakeover {
                             detail: "物理鼠标点击/滚轮接管".to_string(),
                         });
                     }
                 } else if msg == WM_MOUSEMOVE {
+                    // Refresh human activity on real physical pointer movement (>= 4px)
+                    // so slow movement during takeover pause never falsely triggers idle resume (P0-04).
+                    let prev_mx = ctrl.last_move_x.load(Ordering::Relaxed);
+                    let prev_my = ctrl.last_move_y.load(Ordering::Relaxed);
+                    if (ms.pt.x - prev_mx).abs() + (ms.pt.y - prev_my).abs() >= 4 {
+                        ctrl.last_move_x.store(ms.pt.x, Ordering::Relaxed);
+                        ctrl.last_move_y.store(ms.pt.y, Ordering::Relaxed);
+                        ctrl.mark_human_activity();
+                    }
+
                     let t = now_ms();
                     let prev_t = ctrl.anchor_ms.load(Ordering::Relaxed);
                     if prev_t == 0 || t.saturating_sub(prev_t) > 260 {
@@ -430,6 +500,7 @@ unsafe extern "system" fn mouse_hook_proc(
                             if ctrl.armed_for_takeover.load(Ordering::Relaxed)
                                 && ctrl.physical_mouse_override.load(Ordering::Relaxed)
                             {
+                                HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
                                 let _ = ctrl.tx.send(HookEvent::HumanTakeover {
                                     detail: format!("物理鼠标大幅移动接管 (Δ={}px)", dx + dy),
                                 });

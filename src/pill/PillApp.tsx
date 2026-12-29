@@ -58,12 +58,11 @@ export default function PillApp() {
     const prev = prevTypingRef.current;
     if (prev.taskId === taskId && prev.paused === typingPaused) return;
     prevTypingRef.current = { taskId, paused: typingPaused };
-    // Only signal pause on actual typing, or resume when backend is specifically paused for typing.
-    if (typingPaused || runtime?.pauseReason === "typing") {
-      invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) =>
-        setErrMsg(String(e))
-      );
-    }
+    // P2-01: always sync real typingPaused transitions to backend so fast focus->blur before
+    // runtime-state broadcast never leaves backend stuck paused; backend guards pauseReason=="typing".
+    invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) =>
+      setErrMsg(String(e))
+    );
   }, [taskId, typingPaused]);
 
   function handleStartDrag(e: React.MouseEvent) {
@@ -106,6 +105,8 @@ export default function PillApp() {
       ? runtime.statusMessage || "已暂停，点击继续或输入新指令"
       : runtime.pauseReason === "confirmation"
       ? "等待下方确认操作…"
+      : runtime.pauseReason === "budget"
+      ? "费用/步数预算已触发，请处理下方确认卡…"
       : "已暂停，按回车纠偏，按 Esc 取消输入";
 
   const isDefaultIdle = !runtime.statusMessage || runtime.statusMessage === "就绪";
