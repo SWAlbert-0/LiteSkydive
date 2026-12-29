@@ -367,8 +367,14 @@ pub fn parse_action_from_tool_call(name: &str, args_json: &str) -> Result<(Actio
             let status = v
                 .get("status")
                 .and_then(|s| s.as_str())
-                .unwrap_or("completed")
+                .ok_or_else(|| "缺少字符串参数 `status`（必须为 completed 或 blocked）".to_string())?
+                .trim()
                 .to_ascii_lowercase();
+            if !matches!(status.as_str(), "completed" | "blocked") {
+                return Err(format!(
+                    "非法的 finish.status `{status}`，只允许 \"completed\" 或 \"blocked\""
+                ));
+            }
             let summary = v
                 .get("summary")
                 .and_then(|s| s.as_str())
@@ -440,6 +446,11 @@ mod tests {
             _ => panic!("expected Action::ConsultPlanner"),
         }
         assert!(parse_action_from_tool_call("consult_planner", r#"{"question": "   "}"#).is_err());
+
+        // P0-05: finish.status must strictly be "completed" or "blocked"
+        assert!(parse_action_from_tool_call("finish", r#"{"status":"unknown","summary":"ok"}"#).is_err());
+        assert!(parse_action_from_tool_call("finish", r#"{"summary":"missing status"}"#).is_err());
+        assert!(parse_action_from_tool_call("finish", r#"{"status":"completed","summary":"done"}"#).is_ok());
     }
 
     #[test]

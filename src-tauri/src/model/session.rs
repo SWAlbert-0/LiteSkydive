@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -20,6 +21,10 @@ pub trait ModelSession: Send + Sync {
 
     /// Clears any locally cached video frame (invoked immediately on privacy shield/blacklist hits).
     async fn clear_cached_frame(&self) {}
+
+    /// Binds a live atomic privacy-shield flag so the transport writer aborts queued image uploads
+    /// immediately if privacy shield flips on mid-flight (P0-03).
+    fn bind_privacy_shield_flag(&self, _flag: Arc<AtomicBool>) {}
 
     /// Sends a user instruction or mid-task steering message bound to an immutable `turn` context.
     /// When `trigger_response` is true, commits the latest hot frame and starts model generation.

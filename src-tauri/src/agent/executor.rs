@@ -42,6 +42,7 @@ pub struct ExecutionOutcome {
     pub frame_after_jpeg: Option<Vec<u8>>,
     pub act_ms: u64,
     pub privacy_hit: Option<String>,
+    pub settled: bool,
 }
 
 /// Executes a single validated desktop primitive under deterministic guard fences:
@@ -175,11 +176,7 @@ pub async fn execute_primitive(
                     if is_cancelled() {
                         return Err("动作已取消".to_string());
                     }
-                    let (now_x, now_y) = input::get_cursor_pos();
-                    if (now_x - px).abs() + (now_y - py).abs() > 28 {
-                        return Err("动作已取消（点击前检测到光标位置偏移）".to_string());
-                    }
-                    input::click_mouse(&button, clicks, &is_cancelled)?;
+                    input::click_mouse(&button, clicks, Some((px, py)), &is_cancelled)?;
                     return Ok((
                         format!(
                             "clicked {button} x{clicks} at ({px},{py}) after {lead_ms}ms visual lead{}",
@@ -200,11 +197,7 @@ pub async fn execute_primitive(
                 if is_cancelled() {
                     return Err("动作已取消".to_string());
                 }
-                let (now_x, now_y) = input::get_cursor_pos();
-                if (now_x - px).abs() + (now_y - py).abs() > 28 {
-                    return Err("动作已取消（点击前检测到光标位置偏移）".to_string());
-                }
-                input::click_mouse(&button, clicks, &is_cancelled)?;
+                input::click_mouse(&button, clicks, Some((px, py)), &is_cancelled)?;
                 Ok((
                     format!(
                         "clicked {button} x{clicks} at ({px},{py}){}",
@@ -376,6 +369,7 @@ pub async fn execute_primitive(
                     frame_after_jpeg: None,
                     act_ms,
                     privacy_hit: None,
+                    settled: true,
                 };
             }
 
@@ -462,6 +456,7 @@ pub async fn execute_primitive(
                             frame_after_jpeg: None,
                             act_ms,
                             privacy_hit: None,
+                            settled: false,
                         };
                     }
 
@@ -470,7 +465,7 @@ pub async fn execute_primitive(
                             let settle_tag = if settle_out.settled {
                                 "已稳定"
                             } else {
-                                "已达最大预算（画面可能仍在变化，settled=false）"
+                                "画面可能仍在变化（settled=false）"
                             };
                             if settle_out.screen_changed {
                                 format!("自适应等待完成（{settle_tag}；预算 {ms}ms，实际 {settle_ms}ms；原因：{reason}）")
@@ -497,10 +492,10 @@ pub async fn execute_primitive(
                         frame_after_jpeg: settle_out.jpeg,
                         act_ms,
                         privacy_hit: None,
+                        settled: settle_out.settled,
                     }
                 }
                 Ok(Err(SettleError::PrivacyBlacklist(matched))) => {
-                    // P0-03 + P1-05: physical action ran, sensitive window appeared -> discard pixels & trigger privacy hit
                     ExecutionOutcome {
                         guard_verdict: "blocked_privacy_after_act".to_string(),
                         receipt: ToolReceipt {
@@ -519,6 +514,7 @@ pub async fn execute_primitive(
                         frame_after_jpeg: None,
                         act_ms,
                         privacy_hit: Some(matched),
+                        settled: false,
                     }
                 }
                 Ok(Err(SettleError::PrivacyShield)) => ExecutionOutcome {
@@ -537,9 +533,9 @@ pub async fn execute_primitive(
                     frame_after_jpeg: None,
                     act_ms,
                     privacy_hit: None,
+                    settled: false,
                 },
                 Ok(Err(SettleError::Cancelled)) => {
-                    // P1-05: distinguish already-executed physical action from cancelled wait
                     if is_wait_action {
                         blocked_outcome("stale_revision", "等待已取消（自适应等待期间收到用户接管或打断）", started)
                     } else {
@@ -561,11 +557,11 @@ pub async fn execute_primitive(
                             frame_after_jpeg: None,
                             act_ms,
                             privacy_hit: None,
+                            settled: false,
                         }
                     }
                 }
                 Ok(Err(SettleError::CaptureFailed(err_msg))) => {
-                    // P1-05: physical action SUCCEEDED; observation failed -> MUST NOT report stale_revision!
                     ExecutionOutcome {
                         guard_verdict: "ok_observation_failed".to_string(),
                         receipt: ToolReceipt {
@@ -584,6 +580,7 @@ pub async fn execute_primitive(
                         frame_after_jpeg: None,
                         act_ms,
                         privacy_hit: None,
+                        settled: false,
                     }
                 }
                 Err(join_err) => ExecutionOutcome {
@@ -604,6 +601,7 @@ pub async fn execute_primitive(
                     frame_after_jpeg: None,
                     act_ms,
                     privacy_hit: None,
+                    settled: false,
                 },
             }
         }
@@ -642,6 +640,7 @@ pub async fn execute_primitive(
                 frame_after_jpeg: None,
                 act_ms,
                 privacy_hit: None,
+                settled: false,
             }
         }
         Err(join_err) => blocked_outcome("exec_panic", &format!("执行线程异常: {join_err}"), started),
@@ -743,7 +742,8 @@ where
                 rgb: Some(curr_rgb),
                 jpeg: Some(jpg),
                 screen_changed: changed_vs_base,
-                settled: fg_settled || pixels_settled,
+                // P2-01: accurately reflect pixel stability so fast-path completion verify isn't fooled by ongoing animation
+                settled: pixels_settled && (!fg_changed || fg_settled),
             });
         }
 
@@ -795,6 +795,7 @@ fn blocked_outcome(code: &str, detail: &str, started: Instant) -> ExecutionOutco
         frame_after_jpeg: None,
         act_ms: ms,
         privacy_hit: None,
+        settled: false,
     }
 }
 
@@ -881,7 +882,8 @@ mod tests {
             Ok((img, Some(fg)))
         }).unwrap();
         let dt = start.elapsed().as_millis();
-        assert!(res.settled);
+        // P2-01: pixels were continuously changing during fg fast-exit -> settled must be false!
+        assert!(!res.settled);
         assert!(dt >= 260, "second foreground switch at 120ms must refresh fg_stable_ms (+160ms), took {dt}ms");
 
         // P1-05: capture error must be distinguished from Cancelled

@@ -4,7 +4,7 @@ pub mod runner;
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::config::AppConfig;
 use crate::platform::input::{release_all_held_keys, CursorTrail};
@@ -126,6 +126,8 @@ pub struct AgentController {
     /// Monotonic counter incremented ONLY on external interruptions (takeover, typing, privacy, steer, stop),
     /// NOT on `resolve_prompt` — lets high-risk approval detect intervening interruptions cleanly.
     interruption_seq: AtomicU64,
+    /// Lock-free mirror of `state.privacy_shield` shared with `ModelSession` transport writers (P0-03).
+    privacy_shield_atomic: Arc<AtomicBool>,
     state: Mutex<RuntimeState>,
 }
 
@@ -154,6 +156,7 @@ impl AgentController {
             next_task_id: AtomicU64::new(1),
             user_typing: AtomicBool::new(false),
             interruption_seq: AtomicU64::new(1),
+            privacy_shield_atomic: Arc::new(AtomicBool::new(false)),
             state: Mutex::new(initial),
         }
     }
@@ -164,6 +167,10 @@ impl AgentController {
 
     pub fn interruption_seq(&self) -> u64 {
         self.interruption_seq.load(Ordering::Acquire)
+    }
+
+    pub fn privacy_shield_flag(&self) -> Arc<AtomicBool> {
+        self.privacy_shield_atomic.clone()
     }
 
     pub fn snapshot(&self) -> RuntimeState {
@@ -186,6 +193,7 @@ impl AgentController {
     }
 
     pub fn set_privacy_shield(&self, enabled: bool) -> RuntimeState {
+        self.privacy_shield_atomic.store(enabled, Ordering::Release);
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         if enabled {
             self.interruption_seq.fetch_add(1, Ordering::AcqRel);
@@ -211,8 +219,8 @@ impl AgentController {
 
     pub fn bump_revision_on_typing(&self, task_id: u64, paused: bool) -> Option<RuntimeState> {
         let mut s = self.state.lock().unwrap();
+        // P1-09A: ignore delayed IPC from an old/inactive task WITHOUT clearing current task's user_typing!
         if !s.active || s.task_id != Some(task_id) {
-            self.user_typing.store(false, Ordering::Release);
             return None;
         }
         // P0-04: ALWAYS record independent user_typing flag even when already paused for "mouse"
@@ -257,15 +265,13 @@ impl AgentController {
         idle_elapsed_ms: u64,
         any_key_held: bool,
     ) -> Option<RuntimeState> {
-        if takeover_idle_ms == 0
-            || any_key_held
-            || idle_elapsed_ms < takeover_idle_ms
-            || self.user_typing.load(Ordering::Acquire)
-        {
+        if takeover_idle_ms == 0 || any_key_held || idle_elapsed_ms < takeover_idle_ms {
             return None;
         }
         let mut s = self.state.lock().unwrap();
-        if !s.active
+        // P1-09A: re-check user_typing INSIDE the mutex so concurrent bump_revision_on_typing cannot race
+        if self.user_typing.load(Ordering::Acquire)
+            || !s.active
             || s.privacy_shield
             || s.pending_prompt.is_some()
             || s.pause_reason.as_deref() != Some("mouse")
@@ -665,5 +671,14 @@ mod tests {
         let resumed = ctrl.try_idle_auto_resume(1000, 1200, false).expect("resumes after blur");
         assert!(resumed.pause_reason.is_none());
         assert!(resumed.revision > taken.revision, "auto-resume must bump revision (P0-01)");
+
+        // P1-09A regression: delayed typing IPC from an OLD task ID must NOT wipe current task's user_typing
+        let _ = ctrl.handle_human_takeover("再次接管").unwrap();
+        let _ = ctrl.bump_revision_on_typing(tid, true);
+        let _ = ctrl.bump_revision_on_typing(tid + 999, false); // stale/wrong task_id
+        assert!(
+            ctrl.try_idle_auto_resume(1000, 10_000, false).is_none(),
+            "stale task typing IPC must never clear active task user_typing"
+        );
     }
 }

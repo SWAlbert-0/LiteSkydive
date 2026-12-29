@@ -21,6 +21,7 @@ use crate::model::{ProposedToolCall, SessionEvent, TokenUsage, TurnContext};
 /// Qwen-Omni-Realtime WebSocket server enforces max single frame length = 262144 bytes
 /// and officially recommends raw JPEG <= 190KB.
 const MAX_JPEG_RAW_BYTES: usize = 180_000;
+const MAX_WS_TEXT_FRAME_BYTES: usize = 260_000;
 
 enum OutboundCmd {
     /// A complete next-turn trigger (commit visual frame + response.create) with optional tool outputs first.
@@ -74,46 +75,57 @@ pub fn qwen_tool_definitions() -> Value {
     arr
 }
 
-pub fn ensure_jpeg_within_limit(jpeg_bytes: &[u8]) -> Vec<u8> {
+/// Strictly guarantees the returned JPEG is `<= MAX_JPEG_RAW_BYTES` (180KB),
+/// shrinking both dimensions and quality as needed (P1-10). Never returns oversized raw bytes.
+pub fn ensure_jpeg_within_limit(jpeg_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if jpeg_bytes.len() <= MAX_JPEG_RAW_BYTES {
-        return jpeg_bytes.to_vec();
+        return Ok(jpeg_bytes.to_vec());
     }
-    let Ok(img) = image::load_from_memory_with_format(jpeg_bytes, image::ImageFormat::Jpeg) else {
-        return jpeg_bytes.to_vec();
-    };
-    let mut max_w = 1024u32;
+    let img = image::load_from_memory_with_format(jpeg_bytes, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("无法解码超限 JPEG 进行二次压缩: {e}"))?;
+    let mut max_dim = 1024u32;
     let mut quality = 68u8;
-    for _ in 0..8 {
-        let rgb = img.resize(max_w, 2000, image::imageops::FilterType::Triangle).into_rgb8();
+    for _ in 0..16 {
+        let rgb = img
+            .resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+            .into_rgb8();
         let mut buf = std::io::Cursor::new(Vec::new());
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
         if enc
-            .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
             .is_ok()
         {
             let out = buf.into_inner();
-            if out.len() <= MAX_JPEG_RAW_BYTES || (quality <= 35 && max_w <= 768) {
-                return out;
+            if out.len() <= MAX_JPEG_RAW_BYTES {
+                return Ok(out);
             }
         }
-        if quality > 40 {
-            quality -= 10;
+        if quality > 24 {
+            quality = quality.saturating_sub(12).max(20);
+        } else if max_dim > 256 {
+            max_dim = ((max_dim * 3) / 4).max(256);
+            quality = 56;
         } else {
-            max_w = (max_w * 3) / 4;
-            quality = 60;
+            break;
         }
     }
-    jpeg_bytes.to_vec()
+    Err(format!(
+        "图片压缩后仍超过 {} 字节协议上限",
+        MAX_JPEG_RAW_BYTES
+    ))
 }
 
-fn decode_and_cap_b64(b64: &str) -> String {
-    if let Ok(bytes) = BASE64.decode(b64) {
-        if bytes.len() <= MAX_JPEG_RAW_BYTES {
-            return b64.to_string();
-        }
-        return BASE64.encode(ensure_jpeg_within_limit(&bytes));
-    }
-    b64.to_string()
+fn decode_and_cap_b64(b64: &str) -> Result<String, String> {
+    let bytes = BASE64
+        .decode(b64)
+        .map_err(|e| format!("图片 Base64 非法: {e}"))?;
+    let capped = ensure_jpeg_within_limit(&bytes)?;
+    Ok(BASE64.encode(capped))
 }
 
 /// 400ms of 16kHz mono PCM16 silence (6400 samples * 2 = 12800 bytes).
@@ -123,12 +135,21 @@ fn silence_audio_b64() -> &'static str {
     ONCE.get_or_init(|| BASE64.encode(vec![0u8; 12_800])).as_str()
 }
 
-pub fn build_manual_turn_commit_events(image_b64: &str) -> Vec<String> {
-    vec![
+pub fn build_manual_turn_commit_events(image_b64: &str) -> Result<Vec<String>, String> {
+    let capped_b64 = decode_and_cap_b64(image_b64)?;
+    let img_ev = json!({ "type": "input_image_buffer.append", "image": capped_b64 }).to_string();
+    if img_ev.len() > MAX_WS_TEXT_FRAME_BYTES {
+        return Err(format!(
+            "单帧图片事件长度 {} 超过 WebSocket 帧上限 {}",
+            img_ev.len(),
+            MAX_WS_TEXT_FRAME_BYTES
+        ));
+    }
+    Ok(vec![
         json!({ "type": "input_audio_buffer.append", "audio": silence_audio_b64() }).to_string(),
-        json!({ "type": "input_image_buffer.append", "image": decode_and_cap_b64(image_b64) }).to_string(),
+        img_ev,
         json!({ "type": "input_audio_buffer.commit" }).to_string(),
-    ]
+    ])
 }
 
 /// Strictly turn-serialized Qwen-Omni Realtime adapter (Manual turn mode).
@@ -139,6 +160,7 @@ pub fn build_manual_turn_commit_events(image_b64: &str) -> Vec<String> {
 pub struct QwenRealtimeSession {
     cmd_tx: mpsc::UnboundedSender<OutboundCmd>,
     latest_cached_frame: Arc<Mutex<Option<String>>>,
+    privacy_shield_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     writer_handle: Mutex<Option<JoinHandle<()>>>,
@@ -290,6 +312,7 @@ impl QwenRealtimeSession {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<SessionEvent>();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundCmd>();
         let latest_cached_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let privacy_shield_slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
         let close_notify = Arc::new(Notify::new());
 
@@ -306,6 +329,7 @@ impl QwenRealtimeSession {
         let w_srv_started = server_response_started.clone();
         let w_notify = response_state_notify.clone();
         let w_sent_turns = sent_turns.clone();
+        let w_priv_slot = privacy_shield_slot.clone();
         let writer_handle = tokio::spawn(async move {
             let mut pending_turn: Option<OutboundCmd> = None;
             let mut pending_pre_outputs: Vec<ToolResultPayload> = Vec::new();
@@ -318,10 +342,26 @@ impl QwenRealtimeSession {
                 S: futures_util::Sink<Message> + Unpin,
                 S::Error: std::fmt::Display,
             {
-                sink.send(Message::Text(text.into()))
+                if text.len() > MAX_WS_TEXT_FRAME_BYTES {
+                    return Err(format!(
+                        "消息长度 {} 超过 WebSocket 上限 {}",
+                        text.len(),
+                        MAX_WS_TEXT_FRAME_BYTES
+                    ));
+                }
+                tokio::time::timeout(Duration::from_secs(5), sink.send(Message::Text(text.into())))
                     .await
+                    .map_err(|_| "WebSocket 底层发送超时 (5s)".to_string())?
                     .map_err(|e| format!("{e}"))
             }
+
+            let is_privacy_shielded = || -> bool {
+                w_priv_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|f| f.load(Ordering::Acquire)))
+                    .unwrap_or(false)
+            };
 
             loop {
                 let is_active = w_resp_active.load(Ordering::Acquire);
@@ -336,7 +376,18 @@ impl QwenRealtimeSession {
 
                 // If cancel was requested before `response.created`, send `response.cancel` as soon as server starts
                 if is_active && is_srv_started && cancel_requested && !cancel_sent {
-                    let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                    if send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string())
+                        .await
+                        .is_err()
+                    {
+                        w_resp_active.store(false, Ordering::Release);
+                        if !w_closed.load(Ordering::Acquire) {
+                            let _ = w_err_tx.send(SessionEvent::StreamClosed(
+                                "发送 response.cancel 失败".to_string(),
+                            ));
+                        }
+                        break;
+                    }
                     cancel_sent = true;
                     cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
                 }
@@ -372,6 +423,12 @@ impl QwenRealtimeSession {
                             } => (tool_outputs, visual_b64, next_note, turn),
                             _ => continue,
                         };
+                        // P0-03: last-millisecond wire gate — NEVER send queued visual frame if privacy shield is ON!
+                        if is_privacy_shielded() {
+                            append_dedup_outputs(&mut pending_pre_outputs, tool_outputs);
+                            tracing::info!(target: "qwen_wire", "隐私遮蔽已开启，Writer 拦截并丢弃在途视觉回合");
+                            continue;
+                        }
                         let mut all_outputs = std::mem::take(&mut pending_pre_outputs);
                         append_dedup_outputs(&mut all_outputs, tool_outputs);
                         tracing::debug!(
@@ -399,10 +456,18 @@ impl QwenRealtimeSession {
                         }
                         if send_ok {
                             if let Some(vb64) = visual_b64 {
-                                for ev in build_manual_turn_commit_events(&vb64) {
-                                    if send_raw(&mut ws_sink, ev).await.is_err() {
+                                match build_manual_turn_commit_events(&vb64) {
+                                    Ok(events) => {
+                                        for ev in events {
+                                            if send_raw(&mut ws_sink, ev).await.is_err() {
+                                                send_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(target: "qwen_wire", "跳过发送超限帧: {e}");
                                         send_ok = false;
-                                        break;
                                     }
                                 }
                             }
@@ -415,7 +480,6 @@ impl QwenRealtimeSession {
                                     "instructions": next_note
                                 }
                             });
-                            // Record turn context and mark active BEFORE wire send to prevent races
                             if let Ok(mut q) = w_sent_turns.lock() {
                                 q.push_back(turn_ctx);
                             }
@@ -443,12 +507,13 @@ impl QwenRealtimeSession {
                     }
                 }
 
-                // Flush standalone pre-outputs whenever idle with no pending turn
+                // Flush standalone pre-outputs whenever idle with no pending turn (P1-03: report error & break)
                 if pending_turn.is_none()
                     && !pending_pre_outputs.is_empty()
                     && !w_resp_active.load(Ordering::Acquire)
                 {
                     let to_send = std::mem::take(&mut pending_pre_outputs);
+                    let mut out_ok = true;
                     for tr in to_send {
                         let payload = json!({
                             "type": "conversation.item.create",
@@ -459,8 +524,17 @@ impl QwenRealtimeSession {
                             }
                         });
                         if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
+                            out_ok = false;
                             break;
                         }
+                    }
+                    if !out_ok {
+                        if !w_closed.load(Ordering::Acquire) {
+                            let _ = w_err_tx.send(SessionEvent::StreamClosed(
+                                "补发工具回执写入失败".to_string(),
+                            ));
+                        }
+                        break;
                     }
                     continue;
                 }
@@ -470,17 +544,20 @@ impl QwenRealtimeSession {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(OutboundCmd::StartTurn { .. }) => {
-                                // P1-03: preserve any tool_outputs from superseded pending_turn before overwriting
                                 preserve_turn_outputs(pending_turn.take(), &mut pending_pre_outputs);
                                 pending_turn = cmd;
                                 if w_resp_active.load(Ordering::Acquire) {
                                     cancel_requested = true;
                                     if w_srv_started.load(Ordering::Acquire) && !cancel_sent {
-                                        let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                                        if send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await.is_err() {
+                                            if !w_closed.load(Ordering::Acquire) {
+                                                let _ = w_err_tx.send(SessionEvent::StreamClosed("发送 response.cancel 失败".to_string()));
+                                            }
+                                            break;
+                                        }
                                         cancel_sent = true;
                                         cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
                                     } else if cancel_deadline.is_none() {
-                                        // Guard against server never emitting `response.created`
                                         cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
                                     }
                                 }
@@ -491,23 +568,35 @@ impl QwenRealtimeSession {
                                     append_dedup_outputs(&mut pending_pre_outputs, outputs);
                                     continue;
                                 }
+                                let mut out_ok = true;
                                 for tr in outputs {
                                     let payload = json!({
                                         "type": "conversation.item.create",
                                         "item": { "type": "function_call_output", "call_id": tr.call_id, "output": tr.receipt_json }
                                     });
                                     if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
+                                        out_ok = false;
                                         break;
                                     }
                                 }
+                                if !out_ok {
+                                    if !w_closed.load(Ordering::Acquire) {
+                                        let _ = w_err_tx.send(SessionEvent::StreamClosed("纯工具回执发送失败".to_string()));
+                                    }
+                                    break;
+                                }
                             }
                             Some(OutboundCmd::Cancel) => {
-                                // P1-03: preserve queued tool_outputs even when cancelling a pending turn
                                 preserve_turn_outputs(pending_turn.take(), &mut pending_pre_outputs);
                                 if w_resp_active.load(Ordering::Acquire) {
                                     cancel_requested = true;
                                     if w_srv_started.load(Ordering::Acquire) && !cancel_sent {
-                                        let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                                        if send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await.is_err() {
+                                            if !w_closed.load(Ordering::Acquire) {
+                                                let _ = w_err_tx.send(SessionEvent::StreamClosed("发送 response.cancel 失败".to_string()));
+                                            }
+                                            break;
+                                        }
                                         cancel_sent = true;
                                         cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
                                     } else if cancel_deadline.is_none() {
@@ -516,7 +605,12 @@ impl QwenRealtimeSession {
                                 }
                             }
                             Some(OutboundCmd::SessionUpdate(val)) => {
-                                let _ = send_raw(&mut ws_sink, val.to_string()).await;
+                                if send_raw(&mut ws_sink, val.to_string()).await.is_err() {
+                                    if !w_closed.load(Ordering::Acquire) {
+                                        let _ = w_err_tx.send(SessionEvent::StreamClosed("发送 session.update 失败".to_string()));
+                                    }
+                                    break;
+                                }
                             }
                             Some(OutboundCmd::Close) | None => {
                                 let _ = tokio::time::timeout(Duration::from_millis(120), ws_sink.close()).await;
@@ -535,7 +629,7 @@ impl QwenRealtimeSession {
             w_closed.store(true, Ordering::Release);
         });
 
-        // Reader task: wakes immediately on close_notify and binds TurnContext onto every turn event
+        // Reader task: wakes immediately on close_notify and strictly binds Option<TurnContext> (P0-04)
         let r_closed = closed.clone();
         let r_close_notify = close_notify.clone();
         let r_resp_active = response_active.clone();
@@ -544,7 +638,6 @@ impl QwenRealtimeSession {
         let r_sent_turns = sent_turns.clone();
         let reader_handle = tokio::spawn(async move {
             let mut parser = QwenEventParser::default();
-            let mut current_turn = TurnContext::default();
             loop {
                 let msg_opt = tokio::select! {
                     biased;
@@ -563,17 +656,21 @@ impl QwenRealtimeSession {
                             if t == "response.created" {
                                 r_resp_active.store(true, Ordering::Release);
                                 r_srv_started.store(true, Ordering::Release);
-                                if let Ok(mut q) = r_sent_turns.lock() {
-                                    current_turn = q.pop_front().unwrap_or_default();
-                                }
-                                parser.set_active_turn(current_turn);
-                                // Wake writer immediately so any pending cancel can be sent
+                                let bound_turn = r_sent_turns
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut q| q.pop_front());
+                                let resp_id = val
+                                    .get("response")
+                                    .and_then(|r| r.get("id"))
+                                    .and_then(|i| i.as_str())
+                                    .map(|s| s.to_string());
+                                parser.bind_response(bound_turn, resp_id);
                                 r_notify.notify_one();
                             }
                             if t == "response.done" {
                                 r_resp_active.store(false, Ordering::Release);
                                 r_srv_started.store(false, Ordering::Release);
-                                // Always notify writer on response.done (even when status="cancelled" produces no events)
                                 r_notify.notify_one();
                             }
                             match t {
@@ -635,6 +732,7 @@ impl QwenRealtimeSession {
             Self {
                 cmd_tx,
                 latest_cached_frame,
+                privacy_shield_slot,
                 closed,
                 close_notify,
                 writer_handle: Mutex::new(Some(writer_handle)),
@@ -664,12 +762,19 @@ impl ModelSession for QwenRealtimeSession {
         if self.closed.load(Ordering::Acquire) {
             return Err("WebSocket 会话已关闭".to_string());
         }
-        *self.latest_cached_frame.lock().unwrap() = Some(decode_and_cap_b64(&frame_jpeg_b64));
+        let capped = decode_and_cap_b64(&frame_jpeg_b64)?;
+        *self.latest_cached_frame.lock().unwrap() = Some(capped);
         Ok(())
     }
 
     async fn clear_cached_frame(&self) {
         *self.latest_cached_frame.lock().unwrap() = None;
+    }
+
+    fn bind_privacy_shield_flag(&self, flag: Arc<AtomicBool>) {
+        if let Ok(mut g) = self.privacy_shield_slot.lock() {
+            *g = Some(flag);
+        }
     }
 
     async fn send_user_text(
@@ -726,7 +831,12 @@ impl ModelSession for QwenRealtimeSession {
         if results.is_empty() {
             return Ok(());
         }
-        let _ = self.cmd_tx.send(OutboundCmd::DeliverOutputsOnly(results));
+        if self.closed.load(Ordering::Acquire) {
+            return Err("WebSocket 会话已关闭，无法发送工具回执".to_string());
+        }
+        self.cmd_tx
+            .send(OutboundCmd::DeliverOutputsOnly(results))
+            .map_err(|_| "发送纯工具回执失败：通道已关闭".to_string())?;
         Ok(())
     }
 
@@ -834,7 +944,8 @@ pub struct QwenEventParser {
     text_buf: String,
     collected_calls: Vec<(String, String, String)>,
     seen_call_ids: HashSet<String>,
-    active_turn: TurnContext,
+    active_turn: Option<TurnContext>,
+    expected_response_id: Option<String>,
 }
 
 impl Default for QwenEventParser {
@@ -843,14 +954,20 @@ impl Default for QwenEventParser {
             text_buf: String::new(),
             collected_calls: Vec::new(),
             seen_call_ids: HashSet::new(),
-            active_turn: TurnContext::default(),
+            active_turn: None,
+            expected_response_id: None,
         }
     }
 }
 
 impl QwenEventParser {
-    pub fn set_active_turn(&mut self, turn: TurnContext) {
+    pub fn bind_response(&mut self, turn: Option<TurnContext>, response_id: Option<String>) {
         self.active_turn = turn;
+        self.expected_response_id = response_id;
+    }
+
+    pub fn set_active_turn(&mut self, turn: TurnContext) {
+        self.active_turn = Some(turn);
     }
 
     pub fn handle_server_event(&mut self, val: &Value) -> Option<Vec<SessionEvent>> {
@@ -892,20 +1009,44 @@ impl QwenEventParser {
                 }
             }
             "response.done" => {
+                // Consume turn binding on terminal response.done so subsequent unbound responses cannot reuse it (P0-04)
+                let mut turn_for_done = self.active_turn.take();
+                let expected_resp_id = self.expected_response_id.take();
+
                 if let Some(resp) = val.get("response") {
-                    if let Some(usage) = resp.get("usage") {
-                        let input_tokens = usage.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                        let output_tokens = usage.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                        if input_tokens > 0 || output_tokens > 0 {
-                            out.push(SessionEvent::Usage(TokenUsage {
-                                input_tokens,
-                                output_tokens,
-                            }));
+                    if let (Some(exp_id), Some(got_id)) = (
+                        expected_resp_id.as_deref(),
+                        resp.get("id").and_then(|x| x.as_str()),
+                    ) {
+                        if exp_id != got_id {
+                            tracing::warn!(
+                                expected = %exp_id,
+                                got = %got_id,
+                                "response.done 的 response.id 与 response.created 不匹配，撤销回合绑定"
+                            );
+                            turn_for_done = None;
                         }
                     }
 
+                    let parsed_usage = resp.get("usage").and_then(|usage| {
+                        let input_tokens = usage.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let output_tokens = usage.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        if input_tokens > 0 || output_tokens > 0 {
+                            Some(TokenUsage {
+                                input_tokens,
+                                output_tokens,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+
                     let status = resp.get("status").and_then(|s| s.as_str()).unwrap_or("");
                     if status == "failed" || status == "incomplete" {
+                        if let Some(u) = parsed_usage {
+                            out.push(SessionEvent::Usage(u));
+                        }
+                        self.collected_calls.clear();
                         let details = resp.get("status_details");
                         let err_obj = details.and_then(|d| d.get("error")).unwrap_or(resp);
                         let code = err_obj.get("code").and_then(|c| c.as_str()).unwrap_or("");
@@ -925,15 +1066,18 @@ impl QwenEventParser {
                             return Some(out);
                         }
 
-                        if status == "failed" {
-                            out.push(SessionEvent::RecoverableError(format!(
-                                "模型响应失败: code={code} msg={msg}"
-                            )));
-                            return Some(out);
-                        }
+                        // P1-08: NEVER execute partial tool calls from a truncated `incomplete` response!
+                        out.push(SessionEvent::RecoverableError(format!(
+                            "模型响应异常结束 (status={status}): code={code} msg={msg}"
+                        )));
+                        return Some(out);
                     }
 
                     if status == "cancelled" {
+                        if let Some(u) = parsed_usage {
+                            out.push(SessionEvent::Usage(u));
+                        }
+                        self.collected_calls.clear();
                         return Some(out);
                     }
 
@@ -957,7 +1101,6 @@ impl QwenEventParser {
                                     });
                                 }
                                 Err(error) => {
-                                    // P1-02: preserve every sibling call_id from the same response
                                     let sibling_call_ids: Vec<String> = all_call_ids
                                         .into_iter()
                                         .filter(|cid| cid != &call_id)
@@ -967,27 +1110,32 @@ impl QwenEventParser {
                                         name,
                                         error,
                                         sibling_call_ids,
-                                        turn: self.active_turn,
+                                        turn: turn_for_done,
+                                        usage: parsed_usage,
                                     });
                                     return Some(out);
                                 }
                             }
                         }
+                        // P1-05: attach usage atomically onto ToolCallsBatch
                         out.push(SessionEvent::ToolCallsBatch {
                             calls,
                             model_note: self.text_buf.trim().to_string(),
-                            turn: self.active_turn,
+                            turn: turn_for_done,
+                            usage: parsed_usage,
                         });
                     } else {
                         out.push(SessionEvent::TurnFinished {
                             summary: self.text_buf.trim().to_string(),
-                            turn: self.active_turn,
+                            turn: turn_for_done,
+                            usage: parsed_usage,
                         });
                     }
                 } else {
                     out.push(SessionEvent::TurnFinished {
                         summary: self.text_buf.trim().to_string(),
-                        turn: self.active_turn,
+                        turn: turn_for_done,
+                        usage: None,
                     });
                 }
             }
@@ -1049,9 +1197,11 @@ mod tests {
         enc.encode(img.as_raw(), 1920, 1200, image::ExtendedColorType::Rgb8).unwrap();
         let big = raw.into_inner();
         assert!(big.len() > MAX_JPEG_RAW_BYTES);
-        let small = ensure_jpeg_within_limit(&big);
+        let small = ensure_jpeg_within_limit(&big).expect("must compress within limit");
         assert!(small.len() <= MAX_JPEG_RAW_BYTES);
         assert!(BASE64.encode(&small).len() < 262_144);
+        let commit_events = build_manual_turn_commit_events(&BASE64.encode(&big)).expect("commit events");
+        assert!(commit_events[1].len() <= MAX_WS_TEXT_FRAME_BYTES);
     }
 
     #[test]
@@ -1099,9 +1249,41 @@ mod tests {
             SessionEvent::MalformedAction { call_id, sibling_call_ids, turn, .. } => {
                 assert_eq!(call_id, "call_b");
                 assert_eq!(sibling_call_ids, &vec!["call_a".to_string(), "call_c".to_string()]);
-                assert_eq!(*turn, TurnContext { revision: 7, turn_id: 42 });
+                assert_eq!(*turn, Some(TurnContext { revision: 7, turn_id: 42 }));
             }
             other => panic!("expected MalformedAction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn incomplete_response_never_emits_executable_tool_batch_and_unbound_response_is_none() {
+        // P1-08: truncated incomplete response with valid function_call MUST NOT emit ToolCallsBatch
+        let mut p = QwenEventParser::default();
+        p.bind_response(Some(TurnContext { revision: 3, turn_id: 9 }), Some("resp_1".to_string()));
+        p.handle_server_event(&json!({"type": "response.created"}));
+        p.handle_server_event(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_trunc", "name": "click", "arguments": "{\"x\": 100, \"y\": 200}"
+        }));
+        let evs = p.handle_server_event(&json!({
+            "type": "response.done",
+            "response": { "id": "resp_1", "status": "incomplete", "status_details": { "reason": "max_output_tokens" } }
+        })).unwrap();
+        assert!(evs.iter().any(|e| matches!(e, SessionEvent::RecoverableError(_))));
+        assert!(!evs.iter().any(|e| matches!(e, SessionEvent::ToolCallsBatch { .. })));
+
+        // P0-04: response.done without prior bind_response yields turn: None
+        p.handle_server_event(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_unbound", "name": "click", "arguments": "{\"x\": 100, \"y\": 200}"
+        }));
+        let evs2 = p.handle_server_event(&json!({
+            "type": "response.done",
+            "response": { "status": "completed" }
+        })).unwrap();
+        match evs2.last().unwrap() {
+            SessionEvent::ToolCallsBatch { turn, .. } => assert!(turn.is_none()),
+            other => panic!("expected ToolCallsBatch with turn=None, got {other:?}"),
         }
     }
 

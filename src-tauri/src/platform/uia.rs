@@ -10,6 +10,24 @@ pub struct ElementInfo {
     pub control_type_name: String,
 }
 
+/// Three-state UIA query result separating valid elements, empty elements,
+/// and timeouts/unavailability so high-risk contexts fail safe instead of silently bypassing (P0-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiaQueryOutcome {
+    Found(ElementInfo),
+    Empty,
+    Unavailable,
+}
+
+impl UiaQueryOutcome {
+    pub fn as_info(&self) -> Option<&ElementInfo> {
+        match self {
+            UiaQueryOutcome::Found(info) => Some(info),
+            _ => None,
+        }
+    }
+}
+
 /// Returns current foreground window context (`exe_name`, `title`, `rect`, `is_elevated`).
 pub fn foreground_context() -> Option<ForegroundWindowInfo> {
     privilege::foreground_window_info()
@@ -19,14 +37,13 @@ pub fn foreground_context() -> Option<ForegroundWindowInfo> {
 struct UiaRequest {
     px: i32,
     py: i32,
-    reply: std::sync::mpsc::SyncSender<Option<ElementInfo>>,
+    reply: std::sync::mpsc::SyncSender<UiaQueryOutcome>,
 }
 
 /// Performs a fast (< 20ms) single-point UI Automation lookup at physical screen coordinates `(px, py)`.
-/// Runs on a dedicated COM/MTA worker thread with a strict timeout so hung target windows
-/// never block execution or cause panics. Any failure degrades cleanly to `None`.
+/// Distinguishes `Found`, `Empty`, and `Unavailable` (timeout / worker stalled / COM failure).
 #[cfg(windows)]
-pub fn element_info_at_point(px: i32, py: i32) -> Option<ElementInfo> {
+pub fn query_element_at_point(px: i32, py: i32) -> UiaQueryOutcome {
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::OnceLock;
     use std::time::Duration;
@@ -43,21 +60,27 @@ pub fn element_info_at_point(px: i32, py: i32) -> Option<ElementInfo> {
         req_tx
     });
 
-    let (reply_tx, reply_rx) = mpsc::sync_channel::<Option<ElementInfo>>(1);
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<UiaQueryOutcome>(1);
     if tx.try_send(UiaRequest { px, py, reply: reply_tx }).is_err() {
-        // Worker busy with a stalled target window -> degrade gracefully without waiting
-        return None;
+        return UiaQueryOutcome::Unavailable;
     }
 
     match reply_rx.recv_timeout(Duration::from_millis(18)) {
-        Ok(info) => info,
-        Err(_) => None,
+        Ok(outcome) => outcome,
+        Err(_) => UiaQueryOutcome::Unavailable,
     }
 }
 
 #[cfg(not(windows))]
-pub fn element_info_at_point(_px: i32, _py: i32) -> Option<ElementInfo> {
-    None
+pub fn query_element_at_point(_px: i32, _py: i32) -> UiaQueryOutcome {
+    UiaQueryOutcome::Unavailable
+}
+
+pub fn element_info_at_point(px: i32, py: i32) -> Option<ElementInfo> {
+    match query_element_at_point(px, py) {
+        UiaQueryOutcome::Found(info) => Some(info),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -73,9 +96,12 @@ fn uia_worker_loop(req_rx: std::sync::mpsc::Receiver<UiaRequest>) {
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
 
     while let Ok(req) = req_rx.recv() {
-        let info = uia.as_ref().and_then(|automation| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                let elem = automation.ElementFromPoint(POINT { x: req.px, y: req.py }).ok()?;
+        let outcome = match uia.as_ref() {
+            None => UiaQueryOutcome::Unavailable,
+            Some(automation) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                let Ok(elem) = automation.ElementFromPoint(POINT { x: req.px, y: req.py }) else {
+                    return UiaQueryOutcome::Unavailable;
+                };
                 let name = elem
                     .CurrentName()
                     .map(|b| b.to_string())
@@ -94,19 +120,18 @@ fn uia_worker_loop(req_rx: std::sync::mpsc::Receiver<UiaRequest>) {
                     .unwrap_or_else(|_| String::new());
 
                 if name.is_empty() && automation_id.is_empty() && control_type_name.is_empty() {
-                    None
+                    UiaQueryOutcome::Empty
                 } else {
-                    Some(ElementInfo {
+                    UiaQueryOutcome::Found(ElementInfo {
                         name,
                         automation_id,
                         control_type_name,
                     })
                 }
             }))
-            .ok()
-            .flatten()
-        });
-        let _ = req.reply.try_send(info);
+            .unwrap_or(UiaQueryOutcome::Unavailable),
+        };
+        let _ = req.reply.try_send(outcome);
     }
 
     drop(uia);

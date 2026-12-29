@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::AppConfig;
 use crate::model::planner::{VerifyResult, VerifyVerdict};
 use crate::model::Action;
+use crate::platform::input::parse_key_name;
 use crate::platform::privilege::ForegroundWindowInfo;
-use crate::platform::uia::ElementInfo;
+use crate::platform::uia::{ElementInfo, UiaQueryOutcome};
 
 // ============================================================================
 // 1. Dual-Signal High-Risk Action Guard
@@ -29,15 +30,18 @@ pub struct HighRiskHit {
 
 /// Evaluates whether an action hits any enabled high-risk safety rule using dual signals:
 /// - Foreground window context (`exe_name`, `title`)
-/// - Single-point UIA element metadata (`name`, `automation_id`, `control_type_name`)
+/// - Three-state UIA element query outcome (`Found`, `Empty`, `Unavailable`) — fails safe when
+///   UIA times out inside high-risk application contexts (P0-02).
 /// - Action parameters (`Click` / `TypeText` / `PressKey` + optional buffered terminal input)
 pub fn evaluate_high_risk(
     action: &Action,
     cfg: &AppConfig,
     fg: Option<&ForegroundWindowInfo>,
-    uia_info: Option<&ElementInfo>,
+    uia_outcome: &UiaQueryOutcome,
     pending_terminal_input: Option<&str>,
 ) -> Option<HighRiskHit> {
+    let uia_info = uia_outcome.as_info();
+
     // 1. Payment (highest priority)
     if cfg.confirm_payment {
         if let Some(hit) = check_payment(action, fg, uia_info) {
@@ -63,6 +67,35 @@ pub fn evaluate_high_risk(
     if cfg.confirm_send_message {
         if let Some(hit) = check_send_message(action, fg, uia_info) {
             return Some(hit);
+        }
+    }
+
+    // 5. P0-02 fail-safe: when UIA timed out / unavailable inside a high-risk foreground app,
+    // require explicit user confirmation on Click instead of silently bypassing!
+    if matches!(action, Action::Click { .. }) && matches!(uia_outcome, UiaQueryOutcome::Unavailable) {
+        if let Some(fg_info) = fg {
+            if cfg.confirm_send_message && is_explicit_im_or_mail_app(fg_info) {
+                return Some(HighRiskHit {
+                    category: HighRiskCategory::SendMessage,
+                    title: "高危应用点击确认（控件识别超时）".to_string(),
+                    detail: format!(
+                        "当前处于聊天/邮件应用「{}」({})，控件识别超时无法排除发送按钮，请确认是否放行本次点击。",
+                        fg_info.title, fg_info.exe_name
+                    ),
+                    target_label: "高危确认：无法读取控件".to_string(),
+                });
+            }
+            if cfg.confirm_delete_file && is_file_explorer(Some(fg_info)) {
+                return Some(HighRiskHit {
+                    category: HighRiskCategory::DeleteFile,
+                    title: "文件资源管理器点击确认（控件识别超时）".to_string(),
+                    detail: format!(
+                        "当前处于文件资源管理器「{}」，控件识别超时无法排除删除/清空按钮，请确认是否放行本次点击。",
+                        fg_info.title
+                    ),
+                    target_label: "文件操作确认：无法读取控件".to_string(),
+                });
+            }
         }
     }
 
@@ -263,14 +296,10 @@ fn check_delete_file(
             None
         }
         Action::PressKey { keys, .. } => {
-            let norm: Vec<String> = keys
-                .iter()
-                .map(|k| k.trim().to_ascii_lowercase())
-                .collect();
-            let has_shift = norm.iter().any(|k| k == "shift" || k == "lshift" || k == "rshift");
-            let has_del_or_bs = norm
-                .iter()
-                .any(|k| matches!(k.as_str(), "delete" | "del" | "backspace" | "back"));
+            // P0-02: unify key parsing with platform::input::parse_key_name (handles Shift+BS/Back/Delete/Del uniformly)
+            let vks: Vec<u16> = keys.iter().filter_map(|k| parse_key_name(k)).collect();
+            let has_shift = vks.iter().any(|&vk| vk == 0x10 || vk == 0xA1);
+            let has_del_or_bs = vks.iter().any(|&vk| vk == 0x2E || vk == 0x08);
             if has_shift && has_del_or_bs {
                 let fg_name = fg.map(|f| f.title.as_str()).unwrap_or("当前窗口");
                 return Some(HighRiskHit {
@@ -344,16 +373,13 @@ pub fn is_explicit_im_or_mail_app(fg: &ForegroundWindowInfo) -> bool {
 }
 
 fn is_submit_key_combo(keys: &[String]) -> bool {
-    let norm: Vec<String> = keys
-        .iter()
-        .map(|k| k.trim().to_ascii_lowercase())
-        .collect();
-    if norm.len() == 1 && matches!(norm[0].as_str(), "enter" | "return") {
+    let vks: Vec<u16> = keys.iter().filter_map(|k| parse_key_name(k)).collect();
+    if vks.len() == 1 && vks[0] == 0x0D {
         return true;
     }
-    if norm.len() == 2 {
-        let has_ctrl = norm.iter().any(|k| matches!(k.as_str(), "ctrl" | "control" | "lctrl" | "rctrl"));
-        let has_enter = norm.iter().any(|k| matches!(k.as_str(), "enter" | "return"));
+    if vks.len() == 2 {
+        let has_ctrl = vks.iter().any(|&vk| vk == 0x11 || vk == 0xA3);
+        let has_enter = vks.iter().any(|&vk| vk == 0x0D);
         if has_ctrl && has_enter {
             return true;
         }
@@ -365,13 +391,11 @@ fn is_im_send_shortcut(keys: &[String]) -> bool {
     if is_submit_key_combo(keys) {
         return true;
     }
-    let norm: Vec<String> = keys
-        .iter()
-        .map(|k| k.trim().to_ascii_lowercase())
-        .collect();
-    if norm.len() == 2 {
-        let has_alt = norm.iter().any(|k| matches!(k.as_str(), "alt" | "lalt" | "ralt"));
-        let has_s = norm.iter().any(|k| k == "s");
+    // P0-02: shared VK parsing ensures ["Menu", "S"] matches Alt+S identically to executor
+    let vks: Vec<u16> = keys.iter().filter_map(|k| parse_key_name(k)).collect();
+    if vks.len() == 2 {
+        let has_alt = vks.iter().any(|&vk| vk == 0x12 || vk == 0xA5);
+        let has_s = vks.iter().any(|&vk| vk == b'S' as u16);
         if has_alt && has_s {
             return true;
         }
@@ -396,35 +420,50 @@ fn check_send_message(
             }
             let lower = name.to_ascii_lowercase();
 
-            // Exclude pure download/save contexts to avoid false positives
+            // P0-02: strong explicit send/publish verbs ALWAYS override save/download whitelist
+            // (so "保存并发送" / "Save and Send" is NEVER bypassed!)
+            const STRONG_CN_SEND: &[&str] = &["发送", "发表", "发布"];
+            for kw in STRONG_CN_SEND {
+                if name.contains(kw) {
+                    return Some(HighRiskHit {
+                        category: HighRiskCategory::SendMessage,
+                        title: "发送/发布操作确认".to_string(),
+                        detail: format!("准备点击「{name}」按钮（命中：{kw}），是否放行？"),
+                        target_label: format!("点击确认：{name}"),
+                    });
+                }
+            }
+            if contains_ascii_word(&lower, "send") {
+                return Some(HighRiskHit {
+                    category: HighRiskCategory::SendMessage,
+                    title: "发送/发布操作确认".to_string(),
+                    detail: format!("准备点击「{name}」按钮（命中：send），是否放行？"),
+                    target_label: format!("点击确认：{name}"),
+                });
+            }
+
+            // Generic "提交"/"submit": exclude pure download/save contexts to avoid false positives
             const SAFE_DOWNLOAD_SAVE: &[&str] =
                 &["下载", "保存", "另存为", "导出", "download", "save", "export"];
             if SAFE_DOWNLOAD_SAVE.iter().any(|s| lower.contains(s)) {
                 return None;
             }
 
-            const CN_SEND: &[&str] = &["发送", "发表", "发布", "提交"];
-            for kw in CN_SEND {
-                if name.contains(kw) {
-                    return Some(HighRiskHit {
-                        category: HighRiskCategory::SendMessage,
-                        title: "发送/提交操作确认".to_string(),
-                        detail: format!("准备点击「{name}」按钮（命中：{kw}），是否放行？"),
-                        target_label: format!("点击确认：{name}"),
-                    });
-                }
+            if name.contains("提交") {
+                return Some(HighRiskHit {
+                    category: HighRiskCategory::SendMessage,
+                    title: "提交操作确认".to_string(),
+                    detail: format!("准备点击「{name}」按钮（命中：提交），是否放行？"),
+                    target_label: format!("点击确认：{name}"),
+                });
             }
-
-            const EN_SEND: &[&str] = &["send", "submit"];
-            for kw in EN_SEND {
-                if contains_ascii_word(&lower, kw) {
-                    return Some(HighRiskHit {
-                        category: HighRiskCategory::SendMessage,
-                        title: "发送/提交操作确认".to_string(),
-                        detail: format!("准备点击「{name}」按钮（命中：{kw}），是否放行？"),
-                        target_label: format!("点击确认：{name}"),
-                    });
-                }
+            if contains_ascii_word(&lower, "submit") {
+                return Some(HighRiskHit {
+                    category: HighRiskCategory::SendMessage,
+                    title: "提交操作确认".to_string(),
+                    detail: format!("准备点击「{name}」按钮（命中：submit），是否放行？"),
+                    target_label: format!("点击确认：{name}"),
+                });
             }
             None
         }
@@ -467,7 +506,7 @@ fn check_send_message(
 
 pub fn is_terminal_app(fg: &ForegroundWindowInfo) -> bool {
     let exe = fg.exe_name.to_ascii_lowercase();
-    matches!(
+    if matches!(
         exe.as_str(),
         "cmd.exe"
             | "powershell.exe"
@@ -478,7 +517,25 @@ pub fn is_terminal_app(fg: &ForegroundWindowInfo) -> bool {
             | "mintty.exe"
             | "bash.exe"
             | "git-bash.exe"
-    )
+    ) {
+        return true;
+    }
+    // P0-02: IDE embedded terminals when window title explicitly signals a shell session
+    if matches!(
+        exe.as_str(),
+        "code.exe" | "cursor.exe" | "idea64.exe" | "clion64.exe" | "pycharm64.exe" | "webstorm64.exe"
+    ) {
+        let tl = fg.title.to_ascii_lowercase();
+        if tl.contains("powershell")
+            || tl.contains("terminal")
+            || tl.contains("终端")
+            || tl.contains("cmd.exe")
+            || tl.contains("bash")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Splits a shell command line into top-level command segments (`;`, `&&`, `||`, `|`, newlines)
@@ -579,12 +636,36 @@ fn check_single_shell_segment(seg: &str) -> Option<&'static str> {
         return None;
     }
 
-    // Skip optional leading `sudo` / `cmd /c` / `powershell -c` wrappers
+    // Skip optional leading `sudo` / `cmd /c` / `powershell -c` wrappers and strip full executable paths (P0-02)
     let mut verb_idx = 0usize;
     if tokens[0] == "sudo" && tokens.len() > 1 {
         verb_idx = 1;
     }
-    let verb = tokens[verb_idx].as_str();
+    let raw_verb = tokens[verb_idx].as_str();
+    let verb_basename = raw_verb
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(raw_verb);
+    if matches!(verb_basename, "cmd" | "cmd.exe")
+        && tokens.get(verb_idx + 1).map(|s| s.as_str()) == Some("/c")
+        && tokens.len() > verb_idx + 2
+    {
+        let inner = tokens[verb_idx + 2..].join(" ");
+        return match_dangerous_terminal_cmd(&inner);
+    }
+    if matches!(
+        verb_basename,
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "bash" | "bash.exe"
+    ) && matches!(
+        tokens.get(verb_idx + 1).map(|s| s.as_str()),
+        Some("-c" | "-command" | "/c")
+    ) && tokens.len() > verb_idx + 2
+    {
+        let inner = tokens[verb_idx + 2..].join(" ");
+        return match_dangerous_terminal_cmd(&inner);
+    }
+
+    let verb = verb_basename;
     let rest_tokens = &tokens[verb_idx + 1..];
     let lower_seg = trimmed.to_ascii_lowercase();
 
@@ -951,19 +1032,27 @@ impl StagnationTracker {
 pub const MAX_VERIFY_REJECTS: u32 = 2;
 
 /// Determines whether `Action::Finish` requires an on-demand Planner verification call.
-/// Simple fast-path (`step_num <= 2 && !privacy_touched && last_screen_changed`) skips verification.
+/// Simple fast-path (`step_num <= 2 && !privacy_touched && last_screen_changed && last_action_settled && last_action_ok`)
+/// skips verification (DESIGN.md §4.2, P2-01).
 pub fn should_verify_completion(
     status: &str,
     step_num: u32,
     privacy_touched: bool,
     last_screen_changed: bool,
+    last_action_settled: bool,
+    last_action_ok: bool,
     planner_enabled: bool,
     verify_reject_count: u32,
 ) -> bool {
     if status != "completed" {
         return false;
     }
-    if step_num <= 2 && !privacy_touched && last_screen_changed {
+    if step_num <= 2
+        && !privacy_touched
+        && last_screen_changed
+        && last_action_settled
+        && last_action_ok
+    {
         return false;
     }
     if !planner_enabled || verify_reject_count >= MAX_VERIFY_REJECTS {
@@ -975,11 +1064,12 @@ pub fn should_verify_completion(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyDecision {
     Accept {
-        reached_limit: bool,
+        verified: bool,
     },
     RejectAndRetry {
         verdict_code: &'static str,
         detail: String,
+        reject_reason: String,
         new_reject_count: u32,
     },
     AskUser {
@@ -988,21 +1078,25 @@ pub enum VerifyDecision {
 }
 
 /// Maps the 5-state Planner `VerifyResult` (or `None` on timeout/failure) into an execution decision.
+/// Enforces DESIGN.md §4.2 (P0-05):
+/// - Reaching `MAX_VERIFY_REJECTS` (3rd finish claim) escalates to `AskUser` (NEVER auto-marks `completed`!).
+/// - Two consecutive identical rejection reasons immediately escalate to `AskUser`.
 pub fn decide_verify_outcome(
     verify_result: Option<&VerifyResult>,
     verify_reject_count: u32,
+    last_reject_reason: Option<&str>,
 ) -> VerifyDecision {
     if verify_reject_count >= MAX_VERIFY_REJECTS {
-        return VerifyDecision::Accept {
-            reached_limit: true,
+        return VerifyDecision::AskUser {
+            reason: format!(
+                "已连续 {verify_reject_count} 次未通过完成核验，为避免假完成或死循环，请人工确认任务是否真正达成"
+            ),
         };
     }
 
     let Some(res) = verify_result else {
-        // Planner timeout / unavailable / invalid JSON -> degrade and accept controller's completion
-        return VerifyDecision::Accept {
-            reached_limit: false,
-        };
+        // Planner timeout / unavailable / invalid JSON -> degrade and accept as unverified
+        return VerifyDecision::Accept { verified: false };
     };
 
     let reason_text = if res.reason.trim().is_empty() {
@@ -1011,15 +1105,25 @@ pub fn decide_verify_outcome(
         res.reason.trim().to_string()
     };
 
+    let is_repeated_reason = last_reject_reason
+        .map(|prev| !prev.trim().is_empty() && prev.trim() == reason_text.trim())
+        .unwrap_or(false);
+
     match res.verdict {
-        VerifyVerdict::Completed => VerifyDecision::Accept {
-            reached_limit: false,
-        },
+        VerifyVerdict::Completed => VerifyDecision::Accept { verified: true },
+        VerifyVerdict::Incomplete | VerifyVerdict::StaleScreen | VerifyVerdict::InsufficientEvidence
+            if is_repeated_reason =>
+        {
+            VerifyDecision::AskUser {
+                reason: format!("连续两次完成核验给出相同未通过理由（{reason_text}），请人工确认"),
+            }
+        }
         VerifyVerdict::Incomplete => VerifyDecision::RejectAndRetry {
             verdict_code: "verify_incomplete",
             detail: format!(
                 "完成复核未通过（incomplete）：{reason_text}。请根据当前最新画面继续调用桌面工具补齐缺失步骤，禁止立刻重复调用 finish。"
             ),
+            reject_reason: reason_text,
             new_reject_count: verify_reject_count + 1,
         },
         VerifyVerdict::StaleScreen => VerifyDecision::RejectAndRetry {
@@ -1027,6 +1131,7 @@ pub fn decide_verify_outcome(
             detail: format!(
                 "完成复核未通过（stale_screen）：{reason_text}。界面可能仍在加载或尚未稳定，请先 wait 或观察最新画面确认结果后再决定是否 finish，禁止立刻重复调用 finish。"
             ),
+            reject_reason: reason_text,
             new_reject_count: verify_reject_count + 1,
         },
         VerifyVerdict::InsufficientEvidence => VerifyDecision::RejectAndRetry {
@@ -1034,6 +1139,7 @@ pub fn decide_verify_outcome(
             detail: format!(
                 "完成复核未通过（insufficient_evidence）：{reason_text}。当前画面证据不足，请先确认可见结果（必要时使用 request_zoom 或滚动查看）后再调用 finish，禁止立刻重复调用 finish。"
             ),
+            reject_reason: reason_text,
             new_reject_count: verify_reject_count + 1,
         },
         VerifyVerdict::NeedsUser => VerifyDecision::AskUser {
@@ -1144,12 +1250,12 @@ mod tests {
         }
     }
 
-    fn make_uia(name: &str, control_type: &str) -> ElementInfo {
-        ElementInfo {
+    fn make_uia(name: &str, control_type: &str) -> UiaQueryOutcome {
+        UiaQueryOutcome::Found(ElementInfo {
             name: name.to_string(),
             automation_id: String::new(),
             control_type_name: control_type.to_string(),
-        }
+        })
     }
 
     // ---- High-Risk Rules Tests (Hits & Anti-False-Positive) ----
@@ -1159,29 +1265,46 @@ mod tests {
         let cfg = AppConfig::default();
         let notepad = make_fg("notepad.exe", "无标题 - 记事本");
         let wechat = make_fg("WeChat.exe", "张三 - 微信");
+        let outlook = make_fg("outlook.exe", "新邮件 - Outlook");
 
-        // 1. Clicking "发送" button -> HIT
         let click_send = Action::Click {
             x: 500.0,
             y: 500.0,
             button: "left".to_string(),
             clicks: 1,
         };
-        let hit = evaluate_high_risk(
-            &click_send,
-            &cfg,
-            Some(&wechat),
-            Some(&make_uia("发送(S)", "Button")),
-            None,
+        // 1. Clicking "发送" or "保存并发送" -> HIT (P0-02: send overrides save!)
+        assert_eq!(
+            evaluate_high_risk(
+                &click_send,
+                &cfg,
+                Some(&wechat),
+                &make_uia("发送(S)", "Button"),
+                None,
+            )
+            .unwrap()
+            .category,
+            HighRiskCategory::SendMessage
         );
-        assert_eq!(hit.unwrap().category, HighRiskCategory::SendMessage);
+        assert_eq!(
+            evaluate_high_risk(
+                &click_send,
+                &cfg,
+                Some(&outlook),
+                &make_uia("保存并发送", "Button"),
+                None,
+            )
+            .unwrap()
+            .category,
+            HighRiskCategory::SendMessage
+        );
 
-        // 2. Clicking "保存" or "下载" button -> MUST NOT HIT
+        // 2. Clicking "保存并提交下载" -> MUST NOT HIT
         assert!(evaluate_high_risk(
             &click_send,
             &cfg,
             Some(&notepad),
-            Some(&make_uia("保存并提交下载", "Button")),
+            &make_uia("保存并提交下载", "Button"),
             None,
         )
         .is_none());
@@ -1191,29 +1314,50 @@ mod tests {
             keys: vec!["Enter".to_string()],
             hold_ms: None,
         };
-        assert!(evaluate_high_risk(&press_enter, &cfg, Some(&notepad), None, None).is_none());
+        assert!(evaluate_high_risk(&press_enter, &cfg, Some(&notepad), &UiaQueryOutcome::Empty, None).is_none());
 
-        // 4. Pressing Enter or Ctrl+Enter in WeChat -> HIT
-        let hit_im = evaluate_high_risk(&press_enter, &cfg, Some(&wechat), None, None);
-        assert_eq!(hit_im.unwrap().category, HighRiskCategory::SendMessage);
-
+        // 4. Pressing Enter, Ctrl+Enter, or Menu+S (Alt+S alias) in IM/Mail -> HIT (P0-02)
+        assert_eq!(
+            evaluate_high_risk(&press_enter, &cfg, Some(&wechat), &UiaQueryOutcome::Empty, None)
+                .unwrap()
+                .category,
+            HighRiskCategory::SendMessage
+        );
         let press_ctrl_enter = Action::PressKey {
             keys: vec!["Ctrl".to_string(), "Enter".to_string()],
             hold_ms: None,
         };
         assert_eq!(
-            evaluate_high_risk(&press_ctrl_enter, &cfg, Some(&wechat), None, None)
+            evaluate_high_risk(&press_ctrl_enter, &cfg, Some(&wechat), &UiaQueryOutcome::Empty, None)
+                .unwrap()
+                .category,
+            HighRiskCategory::SendMessage
+        );
+        let press_menu_s = Action::PressKey {
+            keys: vec!["Menu".to_string(), "S".to_string()],
+            hold_ms: None,
+        };
+        assert_eq!(
+            evaluate_high_risk(&press_menu_s, &cfg, Some(&outlook), &UiaQueryOutcome::Empty, None)
                 .unwrap()
                 .category,
             HighRiskCategory::SendMessage
         );
 
-        // 5. Typing "删除" in Notepad -> MUST NOT HIT any rule
+        // 5. UIA timeout/Unavailable in WeChat -> fail-safe HIT (P0-02)
+        assert_eq!(
+            evaluate_high_risk(&click_send, &cfg, Some(&wechat), &UiaQueryOutcome::Unavailable, None)
+                .unwrap()
+                .category,
+            HighRiskCategory::SendMessage
+        );
+
+        // 6. Typing "删除" in Notepad -> MUST NOT HIT any rule
         let type_del = Action::TypeText {
             text: "请帮我删除这段草稿".to_string(),
             submit: false,
         };
-        assert!(evaluate_high_risk(&type_del, &cfg, Some(&notepad), None, None).is_none());
+        assert!(evaluate_high_risk(&type_del, &cfg, Some(&notepad), &UiaQueryOutcome::Empty, None).is_none());
     }
 
     #[test]
@@ -1221,13 +1365,23 @@ mod tests {
         let cfg = AppConfig::default();
         let explorer = make_fg("explorer.exe", "下载 - 文件资源管理器");
 
-        // Shift+Delete -> HIT
+        // Shift+Delete and Shift+BS alias -> HIT (P0-02)
         let shift_del = Action::PressKey {
             keys: vec!["Shift".to_string(), "Delete".to_string()],
             hold_ms: None,
         };
         assert_eq!(
-            evaluate_high_risk(&shift_del, &cfg, Some(&explorer), None, None)
+            evaluate_high_risk(&shift_del, &cfg, Some(&explorer), &UiaQueryOutcome::Empty, None)
+                .unwrap()
+                .category,
+            HighRiskCategory::DeleteFile
+        );
+        let shift_bs = Action::PressKey {
+            keys: vec!["Shift".to_string(), "BS".to_string()],
+            hold_ms: None,
+        };
+        assert_eq!(
+            evaluate_high_risk(&shift_bs, &cfg, Some(&explorer), &UiaQueryOutcome::Empty, None)
                 .unwrap()
                 .category,
             HighRiskCategory::DeleteFile
@@ -1238,7 +1392,7 @@ mod tests {
             keys: vec!["Backspace".to_string()],
             hold_ms: None,
         };
-        assert!(evaluate_high_risk(&backspace, &cfg, Some(&explorer), None, None).is_none());
+        assert!(evaluate_high_risk(&backspace, &cfg, Some(&explorer), &UiaQueryOutcome::Empty, None).is_none());
 
         // Clicking "清空回收站" -> HIT
         let click = Action::Click {
@@ -1252,7 +1406,7 @@ mod tests {
                 &click,
                 &cfg,
                 Some(&explorer),
-                Some(&make_uia("清空回收站", "Button")),
+                &make_uia("清空回收站", "Button"),
                 None
             )
             .unwrap()
@@ -1277,7 +1431,7 @@ mod tests {
                 &click,
                 &cfg,
                 Some(&chrome_pay),
-                Some(&make_uia("立即支付 ¥99.00", "Button")),
+                &make_uia("立即支付 ¥99.00", "Button"),
                 None
             )
             .unwrap()
@@ -1292,7 +1446,7 @@ mod tests {
             &click,
             &cfg_off,
             Some(&chrome_pay),
-            Some(&make_uia("立即支付 ¥99.00", "Button")),
+            &make_uia("立即支付 ¥99.00", "Button"),
             None
         )
         .is_none());
@@ -1310,7 +1464,7 @@ mod tests {
             submit: true,
         };
         assert_eq!(
-            evaluate_high_risk(&rm_cmd, &cfg, Some(&wt), None, None)
+            evaluate_high_risk(&rm_cmd, &cfg, Some(&wt), &UiaQueryOutcome::Empty, None)
                 .unwrap()
                 .category,
             HighRiskCategory::TerminalCmd
@@ -1322,7 +1476,7 @@ mod tests {
             submit: true,
         };
         assert_eq!(
-            evaluate_high_risk(&ps_rm, &cfg, Some(&wt), None, None)
+            evaluate_high_risk(&ps_rm, &cfg, Some(&wt), &UiaQueryOutcome::Empty, None)
                 .unwrap()
                 .category,
             HighRiskCategory::TerminalCmd
@@ -1333,7 +1487,7 @@ mod tests {
             text: r#"echo "rm -rf /""#.to_string(),
             submit: true,
         };
-        assert!(evaluate_high_risk(&echo_safe, &cfg, Some(&wt), None, None).is_none());
+        assert!(evaluate_high_risk(&echo_safe, &cfg, Some(&wt), &UiaQueryOutcome::Empty, None).is_none());
 
         // 4. Chained `echo ok && rm -rf /tmp/x` -> HIT
         let chained = Action::TypeText {
@@ -1341,7 +1495,7 @@ mod tests {
             submit: true,
         };
         assert_eq!(
-            evaluate_high_risk(&chained, &cfg, Some(&wt), None, None)
+            evaluate_high_risk(&chained, &cfg, Some(&wt), &UiaQueryOutcome::Empty, None)
                 .unwrap()
                 .category,
             HighRiskCategory::TerminalCmd
@@ -1353,25 +1507,26 @@ mod tests {
             submit: true,
         };
         assert_eq!(
-            evaluate_high_risk(&subshell, &cfg, Some(&wt), None, None)
+            evaluate_high_risk(&subshell, &cfg, Some(&wt), &UiaQueryOutcome::Empty, None)
                 .unwrap()
                 .category,
             HighRiskCategory::TerminalCmd
         );
 
         // 6. Typing `rm -rf` in Notepad -> MUST NOT HIT
-        assert!(evaluate_high_risk(&rm_cmd, &cfg, Some(&notepad), None, None).is_none());
+        assert!(evaluate_high_risk(&rm_cmd, &cfg, Some(&notepad), &UiaQueryOutcome::Empty, None).is_none());
 
         // 7. `format-table` in PowerShell -> MUST NOT HIT disk `format`
         let fmt_table = Action::TypeText {
             text: "Get-Process | Format-Table -AutoSize".to_string(),
             submit: true,
         };
-        assert!(evaluate_high_risk(&fmt_table, &cfg, Some(&wt), None, None).is_none());
+        assert!(evaluate_high_risk(&fmt_table, &cfg, Some(&wt), &UiaQueryOutcome::Empty, None).is_none());
 
-        // 8. `reg delete` / `rmdir /s` / `del /f` -> HIT
+        // 8. `reg delete`, `rmdir /s`, `del /f`, full path & cmd /c wrapper -> HIT (P0-02)
         assert!(match_dangerous_terminal_cmd("reg delete HKCU\\Software\\Test /f").is_some());
-        assert!(match_dangerous_terminal_cmd("rmdir /s /q C:\\old").is_some());
+        assert!(match_dangerous_terminal_cmd("C:\\Windows\\System32\\reg.exe delete HKCU\\Test /f").is_some());
+        assert!(match_dangerous_terminal_cmd("cmd /c rmdir /s /q C:\\old").is_some());
         assert!(match_dangerous_terminal_cmd("del /f /q secret.txt").is_some());
     }
 
@@ -1379,27 +1534,27 @@ mod tests {
 
     #[test]
     fn completion_verification_fast_path_and_five_states_and_limit() {
-        // Simple 1-2 step task with screen_changed=true and no privacy hit -> fast-path skip
-        assert!(!should_verify_completion("completed", 2, false, true, true, 0));
+        // Simple 1-2 step settled task with screen_changed=true, ok=true, no privacy -> fast-path skip
+        assert!(!should_verify_completion("completed", 2, false, true, true, true, true, 0));
+        // Unsettled screen -> MUST verify even at step <= 2 (P2-01)
+        assert!(should_verify_completion("completed", 2, false, true, false, true, true, 0));
         // Blocked status -> skip
-        assert!(!should_verify_completion("blocked", 5, false, true, true, 0));
+        assert!(!should_verify_completion("blocked", 5, false, true, true, true, true, 0));
         // Multi-step task with planner enabled -> verify
-        assert!(should_verify_completion("completed", 3, false, true, true, 0));
+        assert!(should_verify_completion("completed", 3, false, true, true, true, true, 0));
         // Planner disabled -> skip
-        assert!(!should_verify_completion("completed", 5, false, true, false, 0));
-        // Reached reject limit (>= 2) -> skip
-        assert!(!should_verify_completion("completed", 5, false, true, true, 2));
+        assert!(!should_verify_completion("completed", 5, false, true, true, true, false, 0));
+        // Reached reject limit (>= 2) -> skip planner call (runner escalates directly to AskUser!)
+        assert!(!should_verify_completion("completed", 5, false, true, true, true, true, 2));
 
-        // 1. Completed -> Accept
+        // 1. Completed -> Accept(verified: true)
         let completed = VerifyResult {
             verdict: VerifyVerdict::Completed,
             reason: "结果已显示".to_string(),
         };
         assert_eq!(
-            decide_verify_outcome(Some(&completed), 0),
-            VerifyDecision::Accept {
-                reached_limit: false
-            }
+            decide_verify_outcome(Some(&completed), 0, None),
+            VerifyDecision::Accept { verified: true }
         );
 
         // 2. Incomplete -> Reject & bump count 0 -> 1
@@ -1407,7 +1562,7 @@ mod tests {
             verdict: VerifyVerdict::Incomplete,
             reason: "未按回车".to_string(),
         };
-        match decide_verify_outcome(Some(&incomplete), 0) {
+        match decide_verify_outcome(Some(&incomplete), 0, None) {
             VerifyDecision::RejectAndRetry {
                 verdict_code,
                 new_reject_count,
@@ -1419,12 +1574,18 @@ mod tests {
             other => panic!("expected RejectAndRetry, got {other:?}"),
         }
 
+        // 2b. Repeated identical reject reason -> escalate immediately to AskUser (DESIGN.md §4.2, P0-05)
+        assert!(matches!(
+            decide_verify_outcome(Some(&incomplete), 1, Some("未按回车")),
+            VerifyDecision::AskUser { .. }
+        ));
+
         // 3. StaleScreen -> Reject & bump count 1 -> 2
         let stale = VerifyResult {
             verdict: VerifyVerdict::StaleScreen,
             reason: "页面仍在转圈".to_string(),
         };
-        match decide_verify_outcome(Some(&stale), 1) {
+        match decide_verify_outcome(Some(&stale), 1, Some("未按回车")) {
             VerifyDecision::RejectAndRetry {
                 verdict_code,
                 new_reject_count,
@@ -1442,7 +1603,7 @@ mod tests {
             reason: "弹窗挡住了结果".to_string(),
         };
         assert!(matches!(
-            decide_verify_outcome(Some(&insuf), 0),
+            decide_verify_outcome(Some(&insuf), 0, None),
             VerifyDecision::RejectAndRetry {
                 verdict_code: "verify_insufficient_evidence",
                 ..
@@ -1455,27 +1616,23 @@ mod tests {
             reason: "需要验证码".to_string(),
         };
         assert_eq!(
-            decide_verify_outcome(Some(&needs_user), 0),
+            decide_verify_outcome(Some(&needs_user), 0, None),
             VerifyDecision::AskUser {
                 reason: "需要验证码".to_string()
             }
         );
 
-        // 6. Timeout / None -> degrade and Accept
+        // 6. Timeout / None -> degrade and Accept(verified: false)
         assert_eq!(
-            decide_verify_outcome(None, 0),
-            VerifyDecision::Accept {
-                reached_limit: false
-            }
+            decide_verify_outcome(None, 0, None),
+            VerifyDecision::Accept { verified: false }
         );
 
-        // 7. Reject limit reached (>= 2) -> forced Accept with reached_limit=true
-        assert_eq!(
-            decide_verify_outcome(Some(&incomplete), MAX_VERIFY_REJECTS),
-            VerifyDecision::Accept {
-                reached_limit: true
-            }
-        );
+        // 7. Reject limit reached (>= 2) -> MUST escalate to AskUser (NEVER force completed, P0-05!)
+        assert!(matches!(
+            decide_verify_outcome(Some(&incomplete), MAX_VERIFY_REJECTS, None),
+            VerifyDecision::AskUser { .. }
+        ));
     }
 
     // ---- Stagnation Tracker Tests ----

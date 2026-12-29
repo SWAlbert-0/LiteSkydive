@@ -289,7 +289,12 @@ pub fn move_mouse_relative(_dx: i32, _dy: i32) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn click_mouse<F>(button: &str, clicks: u32, is_cancelled: F) -> Result<(), String>
+pub fn click_mouse<F>(
+    button: &str,
+    clicks: u32,
+    expected_pos: Option<(i32, i32)>,
+    is_cancelled: F,
+) -> Result<(), String>
 where
     F: Fn() -> bool,
 {
@@ -310,6 +315,13 @@ where
     for idx in 0..count {
         if is_cancelled() {
             return Err("动作已取消".to_string());
+        }
+        // P1-09B: verify cursor position right before EVERY MouseDown (catches small human drift during multi-clicks)
+        if let Some((px, py)) = expected_pos {
+            let (now_x, now_y) = get_cursor_pos();
+            if (now_x - px).abs() + (now_y - py).abs() > 24 {
+                return Err("动作已取消（点击前检测到光标位置偏移）".to_string());
+            }
         }
         let down = INPUT {
             r#type: INPUT_MOUSE,
@@ -349,7 +361,12 @@ where
 }
 
 #[cfg(not(windows))]
-pub fn click_mouse<F>(_button: &str, _clicks: u32, is_cancelled: F) -> Result<(), String>
+pub fn click_mouse<F>(
+    _button: &str,
+    _clicks: u32,
+    _expected_pos: Option<(i32, i32)>,
+    is_cancelled: F,
+) -> Result<(), String>
 where
     F: Fn() -> bool,
 {
@@ -611,7 +628,7 @@ pub fn parse_key_name(name: &str) -> Option<u16> {
         "esc" | "escape" => 0x1B,
         "tab" => 0x09,
         "space" => 0x20,
-        "backspace" | "bs" => 0x08,
+        "backspace" | "back" | "bs" => 0x08,
         "delete" | "del" => 0x2E,
         "insert" | "ins" => 0x2D,
         "home" => 0x24,
@@ -663,12 +680,16 @@ where
         return Ok(());
     }
 
+    // P1-09C: release all already-pressed keys on any mid-chord SendInput error or cancellation
     for &vk in &vks {
         if is_cancelled() {
             release_all_held_keys();
             return Err("动作已取消".to_string());
         }
-        send_vk_scancode(vk, false)?;
+        if let Err(e) = send_vk_scancode(vk, false) {
+            release_all_held_keys();
+            return Err(e);
+        }
         if let Ok(mut guard) = held_keys().lock() {
             if !guard.contains(&vk) {
                 guard.push(vk);
@@ -917,7 +938,7 @@ mod tests {
 
     #[test]
     fn click_mouse_aborts_immediately_before_mousedown_when_cancelled() {
-        let err = click_mouse("left", 3, || true).unwrap_err();
+        let err = click_mouse("left", 3, None, || true).unwrap_err();
         assert_eq!(err, "动作已取消");
     }
 

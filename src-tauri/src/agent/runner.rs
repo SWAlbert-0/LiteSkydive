@@ -29,16 +29,25 @@ use crate::model::{Action, SessionEvent, TokenUsage, ToolReceipt, TurnContext};
 use crate::platform::capture::{self, MonitorInfo};
 use crate::platform::input;
 use crate::platform::privilege;
-use crate::platform::uia;
+use crate::platform::uia::{self, ElementInfo, UiaQueryOutcome};
 use crate::telemetry;
 use crate::telemetry::trace::TraceRecorder;
+
+const MAX_PLANNER_CONSULTS_PER_TASK: u32 = 6;
+const FIRST_EVENT_TIMEOUT_SECS: u64 = 10;
+const TURN_HARD_DEADLINE_SECS: u64 = 16;
 
 /// Control commands delivered from UI/Hooks into the live dual-channel task runner.
 #[derive(Debug, Clone)]
 pub enum RunnerCommand {
     Steer(String),
     Resume,
-    PromptResolved { id: String, choice: String },
+    PromptResolved {
+        id: String,
+        choice: String,
+        /// Exact immutable revision returned by `AgentController::resolve_prompt` (P0-01).
+        resolved_revision: u64,
+    },
     Interrupt,
     Stop,
 }
@@ -104,6 +113,10 @@ struct PendingHighRisk {
     paused_at: Instant,
     paused_revision: u64,
     paused_interruption_seq: u64,
+    /// Snapshot of original target window & UIA element verified right before approved execution (P0-01).
+    target_hwnd: Option<isize>,
+    target_exe: String,
+    target_uia: Option<ElementInfo>,
     model_note: String,
 }
 
@@ -115,6 +128,39 @@ struct PendingVerifyFinish {
 enum PendingBudgetKind {
     Steps,
     Cost(BudgetExceedKind),
+}
+
+/// Single authoritative pending prompt state (P1-02): eliminates fragmented `Option` fields
+/// so replacing a card (e.g. Privacy overriding HighRisk) ALWAYS settles the replaced `call_id`.
+enum PendingInteraction {
+    HighRisk(PendingHighRisk),
+    VerifyNeedsUser(PendingVerifyFinish),
+    AskUser { call_id: String },
+    Privacy,
+    Budget(PendingBudgetKind),
+    ContentFilter,
+    Timeout,
+    ManualPause,
+}
+
+struct ActivePrompt {
+    id: String,
+    kind: PendingInteraction,
+}
+
+/// Extracts any unsettled `call_id` from a replaced/cancelled prompt into `unanswered_call_ids` (P1-02).
+fn settle_replaced_prompt(
+    old: Option<ActivePrompt>,
+    unanswered_call_ids: &mut Vec<String>,
+) {
+    if let Some(prompt) = old {
+        match prompt.kind {
+            PendingInteraction::HighRisk(hr) => unanswered_call_ids.push(hr.call_id),
+            PendingInteraction::VerifyNeedsUser(vf) => unanswered_call_ids.push(vf.call_id),
+            PendingInteraction::AskUser { call_id } => unanswered_call_ids.push(call_id),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -170,9 +216,39 @@ async fn capture_safe_jpeg_bytes(
     .map_err(|e| SafeCaptureError::Failed(format!("采屏线程异常: {e}")))?
     .map_err(SafeCaptureError::Failed)?;
 
-    // Post-capture privacy re-check: discard immediately if privacy tripped mid-capture
     check_privacy_gate(cfg, agent, allow_privacy_once, task_id)?;
     Ok(jpg)
+}
+
+/// Verifies whether the desktop target captured when a high-risk prompt was shown is still
+/// unchanged when the user approves (P0-01: prevents executing against a switched window/tab).
+fn high_risk_target_still_matches(
+    hr: &PendingHighRisk,
+    current_fg: Option<&privilege::ForegroundWindowInfo>,
+    current_uia: Option<&ElementInfo>,
+) -> bool {
+    if let Some(orig_hwnd) = hr.target_hwnd {
+        let Some(fg) = current_fg else {
+            return false;
+        };
+        if fg.hwnd != orig_hwnd {
+            return false;
+        }
+        if !hr.target_exe.is_empty() && !fg.exe_name.eq_ignore_ascii_case(&hr.target_exe) {
+            return false;
+        }
+    }
+    if let Some(orig_uia) = hr.target_uia.as_ref() {
+        if !orig_uia.name.is_empty() || !orig_uia.automation_id.is_empty() {
+            let Some(cur) = current_uia else {
+                return false;
+            };
+            if cur.name != orig_uia.name || cur.automation_id != orig_uia.automation_id {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Spawns Channel 1 (Continuous Hot-Stream Capture) feeding frames into `session`.
@@ -250,7 +326,6 @@ fn spawn_hot_stream(
             };
             let min_interval = Duration::from_millis((1000.0 / target_fps) as u64);
 
-            // P1-07: rate-limit ACTUAL screen captures via `last_capture_at` (not `last_pushed_at`)
             if !window_switched && last_capture_at.elapsed() < min_interval {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -269,7 +344,6 @@ fn spawn_hot_stream(
             }
 
             if let Ok(Ok((rgb, cap_ms))) = raw_cap {
-                // P0-03: post-capture privacy re-check before caching or encoding
                 if check_privacy_gate(
                     &cfg,
                     &agent,
@@ -300,7 +374,6 @@ fn spawn_hot_stream(
                     || cache_empty;
 
                 if !should_push {
-                    // Static screen: skip expensive JPEG encoding completely (P1-07)
                     continue;
                 }
 
@@ -365,7 +438,7 @@ fn pill_hwnd_of(app: &AppHandle) -> Option<isize> {
 }
 
 /// Runs the complete Dual-Channel execution loop with M3 on-demand Planner, conditional verification,
-/// dual-signal high-risk confirmation, cost/step budget guardrails, and P0/P1 turn-fencing.
+/// dual-signal high-risk confirmation, cost/step budget guardrails, and full P0/P1 safety fences.
 pub async fn run_task(
     app: AppHandle,
     task_id: u64,
@@ -395,6 +468,8 @@ pub async fn run_task(
     let mut steer_history = String::new();
     let mut recent_step_summaries: Vec<String> = Vec::new();
     let mut step_num: u32 = 0;
+    let mut total_model_turns: u32 = 0;
+    let mut planner_consult_count: u32 = 0;
     let mut max_steps: u32 = cfg.max_steps_per_task.max(5);
     let mut total_in_tokens: u64 = 0;
     let mut total_out_tokens: u64 = 0;
@@ -407,21 +482,29 @@ pub async fn run_task(
     let mut consecutive_text_nudges: u32 = 0;
     let mut reconnect_attempts: u32 = 0;
 
-    // P0-01: Immutable turn identity tracking
+    // P0-01 / P0-04: Immutable turn identity tracking
     let mut turn_seq: u64 = 0;
     let mut active_turn = TurnContext::default();
 
-    // M3 state: stagnation, completion verification, high-risk confirmation, and cost budget guard
+    // P1-07: Two-stage + absolute turn deadlines (subtitles cannot infinitely extend a step)
+    let mut turn_started = Instant::now();
+    let mut first_event_received = false;
+    let mut first_event_deadline = Instant::now() + Duration::from_secs(FIRST_EVENT_TIMEOUT_SECS);
+    let mut turn_hard_deadline = Instant::now() + Duration::from_secs(TURN_HARD_DEADLINE_SECS);
+
+    // M3 state: stagnation, completion verification, unified active prompt, budget guard
     let mut stagnation = StagnationTracker::default();
     let mut verify_reject_count: u32 = 0;
+    let mut last_verify_reject_reason: Option<String> = None;
     let mut last_action_screen_changed = false;
+    let mut last_action_settled = false;
+    let mut last_action_ok = false;
     let mut budget_guard = BudgetGuard::new(cfg.max_task_cost_cny, cfg.max_daily_cost_cny);
-    let mut pending_budget_kind: Option<PendingBudgetKind> = None;
-    let mut pending_high_risk: Option<PendingHighRisk> = None;
-    let mut pending_verify_finish: Option<PendingVerifyFinish> = None;
+    let mut active_prompt: Option<ActivePrompt> = None;
     let mut terminal_input_buf = String::new();
     let mut last_terminal_hwnd: Option<isize> = None;
     let mut my_overlay_gen: Option<u64> = None;
+    let mut disconnected_while_paused = false;
 
     let sys_prompt = build_controller_system_prompt(&goal, &steer_history);
     let connected = match open_controller_session(&cfg, sys_prompt).await {
@@ -433,7 +516,14 @@ pub async fn run_task(
         }
     };
 
+    // P2-03: verify task is STILL active after async connect before touching Overlay or hot-stream!
+    if !agent.is_active_task(task_id) {
+        let _ = connected.session.close().await;
+        return;
+    }
+
     let mut session: Arc<dyn ModelSession> = connected.session;
+    session.bind_privacy_shield_flag(agent.privacy_shield_flag());
     let mut events_rx = connected.events;
     let protocol_id = session.protocol_id().to_string();
 
@@ -467,8 +557,10 @@ pub async fn run_task(
         show_subtitles: cfg.show_subtitles,
         opacity: cfg.overlay_opacity,
     };
-    if let Ok((_, gen)) = show_overlay_ext(&app, &cfg, &init_dir) {
-        my_overlay_gen = Some(gen);
+    if agent.is_active_task(task_id) {
+        if let Ok((_, gen)) = show_overlay_ext(&app, &cfg, &init_dir) {
+            my_overlay_gen = Some(gen);
+        }
     }
 
     let (priv_tx, mut priv_rx) = mpsc::unbounded_channel::<String>();
@@ -481,17 +573,13 @@ pub async fn run_task(
         allow_privacy_once.clone(),
     );
 
-    let mut turn_started = Instant::now();
     let mut awaiting_model: bool;
     let mut timeout_retried = false;
     let mut final_outcome = "stopped";
-    let mut pending_ask_call_id: Option<String> = None;
-    let mut pending_prompt_kind: Option<String> = None;
-    let mut pending_prompt_id: Option<String> = None;
     let mut unanswered_call_ids: Vec<String> = Vec::new();
     let mut desync_rebuild_count: u32 = 0;
 
-    // Allocates a fresh TurnContext bound to the current Agent revision (P0-01)
+    // Allocates a fresh TurnContext bound to the current Agent revision and resets turn deadlines (P0-01, P1-07)
     macro_rules! alloc_turn {
         () => {{
             turn_seq = turn_seq.wrapping_add(1).max(1);
@@ -499,11 +587,15 @@ pub async fn run_task(
                 revision: agent.current_revision(),
                 turn_id: turn_seq,
             };
+            turn_started = Instant::now();
+            first_event_received = false;
+            first_event_deadline = turn_started + Duration::from_secs(FIRST_EVENT_TIMEOUT_SECS);
+            turn_hard_deadline = turn_started + Duration::from_secs(TURN_HARD_DEADLINE_SECS);
             active_turn
         }};
     }
 
-    // Flush any tool calls that arrived while paused/superseded so FC history never lacks outputs.
+    // Flush any tool calls that arrived while paused/superseded so FC history never lacks outputs (P1-03).
     macro_rules! flush_unanswered_outputs {
         () => {{
             if !unanswered_call_ids.is_empty() {
@@ -514,12 +606,27 @@ pub async fn run_task(
                         receipt_json: "{\"ok\":false,\"code\":\"cancelled\",\"detail\":\"该动作已被用户暂停或新指令取代，未执行\"}".to_string(),
                     })
                     .collect();
-                let _ = session.deliver_tool_outputs_only(outputs).await;
+                if let Err(e) = session.deliver_tool_outputs_only(outputs).await {
+                    tracing::warn!(task_id = task_id, error = %e, "补发未回答工具回执失败，标记会话需重建");
+                    disconnected_while_paused = true;
+                }
             }
         }};
     }
 
-    // Helper macro to pause immediately with a privacy prompt card and purge cached pixels (P0-03).
+    // Atomically replaces active_prompt while settling any previous prompt's call_id (P1-02).
+    macro_rules! set_active_prompt {
+        ($id:expr, $interaction:expr) => {{
+            let old = active_prompt.replace(ActivePrompt {
+                id: $id,
+                kind: $interaction,
+            });
+            settle_replaced_prompt(old, &mut unanswered_call_ids);
+            flush_unanswered_outputs!();
+        }};
+    }
+
+    // Pause immediately with a privacy prompt card, settling any superseded prompt and purging cached pixels (P0-03, P1-02).
     macro_rules! trigger_privacy_pause {
         ($matched:expr) => {{
             let matched_str: String = $matched;
@@ -529,8 +636,7 @@ pub async fn run_task(
             let _ = session.interrupt().await;
             awaiting_model = false;
             let card_id = uuid::Uuid::new_v4().to_string();
-            pending_prompt_kind = Some("privacy".to_string());
-            pending_prompt_id = Some(card_id.clone());
+            set_active_prompt!(card_id.clone(), PendingInteraction::Privacy);
             let card = UserPromptCard {
                 id: card_id,
                 kind: "privacy".to_string(),
@@ -550,7 +656,7 @@ pub async fn run_task(
         }};
     }
 
-    // Helper macro to record model/planner usage and return current daily total cost.
+    // Record model/planner usage and return current daily total cost.
     macro_rules! record_usage_only {
         ($provider_id:expr, $model_name:expr, $usage:expr) => {{
             let u: TokenUsage = $usage;
@@ -569,7 +675,7 @@ pub async fn run_task(
                     tracing::debug!(
                         provider = $provider_id,
                         model = $model_name,
-                        "模型单价未知，费用熔断依赖步数护栏兜底"
+                        "模型单价未知，费用熔断依赖步数/回合护栏兜底"
                     );
                 }
             }
@@ -578,63 +684,106 @@ pub async fn run_task(
         }};
     }
 
-    // Helper macro to check task & daily cost guardrails and pause with budget prompt if exceeded.
-    macro_rules! check_cost_budget_now {
-        ($today_cost_cny:expr) => {{
-            let today_cny: f64 = $today_cost_cny;
-            if pending_prompt_kind.is_none() && agent.snapshot().pause_reason.is_none() {
-                if let Some(exceed) = budget_guard.check_exceeded(total_cost_cny, today_cny) {
-                    let _ = session.interrupt().await;
-                    awaiting_model = false;
-                    let card_id = uuid::Uuid::new_v4().to_string();
-                    pending_prompt_kind = Some("budget".to_string());
-                    pending_prompt_id = Some(card_id.clone());
-                    pending_budget_kind = Some(PendingBudgetKind::Cost(exceed.clone()));
-                    let (title, detail) = match &exceed {
-                        BudgetExceedKind::TaskCost {
-                            current_cny,
-                            limit_cny,
-                        } => (
-                            format!("单任务费用已达上限（¥{current_cny:.3} / ¥{limit_cny:.2}）"),
-                            format!(
-                                "当前任务已消耗约 {} Tokens（估算 ¥{current_cny:.3}），当日累计 ¥{today_cny:.3}。是否临时提高本次上限继续？",
-                                total_in_tokens + total_out_tokens
-                            ),
-                        ),
-                        BudgetExceedKind::DailyCost {
-                            current_cny,
-                            limit_cny,
-                        } => (
-                            format!("当日累计费用已达上限（¥{current_cny:.3} / ¥{limit_cny:.2}）"),
-                            format!(
-                                "今日累计消耗估算 ¥{current_cny:.3}（本任务 ¥{total_cost_cny:.3}）。是否临时提高本次上限继续？"
-                            ),
-                        ),
-                    };
-                    let card = UserPromptCard {
-                        id: card_id,
-                        kind: "budget".to_string(),
-                        title,
-                        detail,
-                        risk_level: "medium".to_string(),
-                        options: vec![
-                            UserPromptOption {
-                                id: "stop".to_string(),
-                                label: "停止任务".to_string(),
-                                style: "secondary".to_string(),
-                            },
-                            UserPromptOption {
-                                id: "continue".to_string(),
-                                label: "继续追加（本次临时提高上限）".to_string(),
-                                style: "primary".to_string(),
-                            },
-                        ],
-                    };
-                    if let Some(rt) = agent.pause_with_prompt(task_id, "budget", card) {
-                        show_pill_ext(&app, false);
-                        broadcast_runtime_state_ext(&app, &rt);
-                    }
-                }
+    // Pause with a budget prompt card for a given `BudgetExceedKind` (returns true if triggered).
+    macro_rules! pause_for_cost_exceed {
+        ($exceed:expr, $today_cny:expr) => {{
+            let exceed_val: BudgetExceedKind = $exceed;
+            let today_val: f64 = $today_cny;
+            let _ = session.interrupt().await;
+            awaiting_model = false;
+            let card_id = uuid::Uuid::new_v4().to_string();
+            set_active_prompt!(
+                card_id.clone(),
+                PendingInteraction::Budget(PendingBudgetKind::Cost(exceed_val.clone()))
+            );
+            let (title, detail) = match &exceed_val {
+                BudgetExceedKind::TaskCost {
+                    current_cny,
+                    limit_cny,
+                } => (
+                    format!("单任务费用已达上限（¥{current_cny:.3} / ¥{limit_cny:.2}）"),
+                    format!(
+                        "当前任务已消耗约 {} Tokens（估算 ¥{current_cny:.3}），当日累计 ¥{today_val:.3}。是否临时提高本次上限继续？",
+                        total_in_tokens + total_out_tokens
+                    ),
+                ),
+                BudgetExceedKind::DailyCost {
+                    current_cny,
+                    limit_cny,
+                } => (
+                    format!("当日累计费用已达上限（¥{current_cny:.3} / ¥{limit_cny:.2}）"),
+                    format!(
+                        "今日累计消耗估算 ¥{current_cny:.3}（本任务 ¥{total_cost_cny:.3}）。是否临时提高本次上限继续？"
+                    ),
+                ),
+            };
+            let card = UserPromptCard {
+                id: card_id,
+                kind: "budget".to_string(),
+                title,
+                detail,
+                risk_level: "medium".to_string(),
+                options: vec![
+                    UserPromptOption {
+                        id: "stop".to_string(),
+                        label: "停止任务".to_string(),
+                        style: "secondary".to_string(),
+                    },
+                    UserPromptOption {
+                        id: "continue".to_string(),
+                        label: "继续追加（本次临时提高上限）".to_string(),
+                        style: "primary".to_string(),
+                    },
+                ],
+            };
+            if let Some(rt) = agent.pause_with_prompt(task_id, "budget", card) {
+                show_pill_ext(&app, false);
+                broadcast_runtime_state_ext(&app, &rt);
+            }
+        }};
+    }
+
+    // Helper macro: pause with `VerifyNeedsUser` card for `Action::Finish` (P0-05)
+    macro_rules! pause_for_verify_user {
+        ($call_id:expr, $summary:expr, $reason:expr) => {{
+            awaiting_model = false;
+            let card_id = uuid::Uuid::new_v4().to_string();
+            let summary_val: String = $summary;
+            let reason_val: String = $reason;
+            set_active_prompt!(
+                card_id.clone(),
+                PendingInteraction::VerifyNeedsUser(PendingVerifyFinish {
+                    call_id: $call_id,
+                    summary: summary_val.clone(),
+                })
+            );
+            let card = UserPromptCard {
+                id: card_id,
+                kind: "ask_user".to_string(),
+                title: "任务完成状态需要你确认".to_string(),
+                detail: format!("核验意见：{reason_val}（主控总结：{summary_val}）"),
+                risk_level: "info".to_string(),
+                options: vec![
+                    UserPromptOption {
+                        id: "confirm_complete".to_string(),
+                        label: "已完成，结束任务".to_string(),
+                        style: "primary".to_string(),
+                    },
+                    UserPromptOption {
+                        id: "continue_fix".to_string(),
+                        label: "尚未完成，继续执行".to_string(),
+                        style: "secondary".to_string(),
+                    },
+                    UserPromptOption {
+                        id: "stop".to_string(),
+                        label: "停止任务".to_string(),
+                        style: "secondary".to_string(),
+                    },
+                ],
+            };
+            if let Some(rt) = agent.pause_with_prompt(task_id, "confirmation", card) {
+                show_pill_ext(&app, false);
+                broadcast_runtime_state_ext(&app, &rt);
             }
         }};
     }
@@ -644,7 +793,17 @@ pub async fn run_task(
     match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
         Ok(jpg) => {
             let init_b64 = BASE64.encode(&jpg);
-            let _ = session.push_frame(init_b64, true).await;
+            if let Err(e) = session.push_frame(init_b64, true).await {
+                hot_stream.stop();
+                let _ = session.close().await;
+                let rt = agent.fail_task(task_id, &format!("压缩或缓存初始画面失败: {e}"));
+                trace.finalize("failed", 0, 0.0);
+                if let Some(gen) = my_overlay_gen {
+                    hide_overlay_if_gen_ext(&app, &cfg, gen);
+                }
+                broadcast_runtime_state_ext(&app, &rt);
+                return;
+            }
             let turn = alloc_turn!();
             if let Err(e) = session
                 .send_user_text(
@@ -664,7 +823,6 @@ pub async fn run_task(
                 broadcast_runtime_state_ext(&app, &rt);
                 return;
             }
-            turn_started = Instant::now();
             awaiting_model = true;
         }
         Err(SafeCaptureError::PrivacyBlacklist(matched)) => {
@@ -701,10 +859,18 @@ pub async fn run_task(
             break;
         }
 
-        let timeout_dur = if awaiting_model && agent.snapshot().pause_reason.is_none() {
-            Duration::from_secs(10)
+        // P1-07: strict two-stage + absolute turn deadline (never extended indefinitely by subtitles)
+        let effective_deadline = if awaiting_model
+            && !disconnected_while_paused
+            && agent.snapshot().pause_reason.is_none()
+        {
+            if first_event_received {
+                turn_hard_deadline
+            } else {
+                first_event_deadline.min(turn_hard_deadline)
+            }
         } else {
-            Duration::from_secs(3600)
+            Instant::now() + Duration::from_secs(3600)
         };
 
         tokio::select! {
@@ -731,8 +897,34 @@ pub async fn run_task(
                         stagnation.reset_counters();
                         steer_history.push_str(&format!("- 用户中途补充/纠偏：{steer_text}\n"));
                         append_scratchpad(&mut scratchpad, &format!("- 用户纠偏要求：{steer_text}"));
-                        pending_prompt_kind = None;
-                        pending_prompt_id = None;
+
+                        let prev_prompt = active_prompt.take();
+                        if disconnected_while_paused {
+                            settle_replaced_prompt(prev_prompt, &mut unanswered_call_ids);
+                            unanswered_call_ids.clear();
+                            let turn = alloc_turn!();
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("用户中途纠偏指令（优先级最高）：{steer_text}\n请结合最新桌面截图立即调整后续操作。"), turn).await {
+                                Ok((s, ev, hs)) => {
+                                    session = s; events_rx = ev; hot_stream = hs;
+                                    disconnected_while_paused = false;
+                                    awaiting_model = true; timeout_retried = false;
+                                }
+                                Err(RebuildError::PrivacyBlacklist(m)) => {
+                                    trigger_privacy_pause!(m);
+                                }
+                                Err(RebuildError::PrivacyShieldOrPaused) => {
+                                    awaiting_model = false;
+                                }
+                                Err(RebuildError::Fatal(e)) => {
+                                    let rt = agent.fail_task(task_id, &format!("纠偏重连失败: {e}"));
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                    final_outcome = "failed";
+                                    break 'main_loop;
+                                }
+                            }
+                            show_pill_ext(&app, false);
+                            continue;
+                        }
 
                         let safe_jpg = match capture_safe_jpeg_bytes(
                             &cfg,
@@ -744,20 +936,14 @@ pub async fn run_task(
                         {
                             Ok(j) => j,
                             Err(SafeCaptureError::PrivacyBlacklist(m)) => {
-                                if let Some(hr) = pending_high_risk.take() {
-                                    unanswered_call_ids.push(hr.call_id);
-                                }
-                                if let Some(vf) = pending_verify_finish.take() {
-                                    unanswered_call_ids.push(vf.call_id);
-                                }
-                                if let Some(cid) = pending_ask_call_id.take() {
-                                    unanswered_call_ids.push(cid);
-                                }
+                                settle_replaced_prompt(prev_prompt, &mut unanswered_call_ids);
                                 flush_unanswered_outputs!();
                                 trigger_privacy_pause!(m);
                                 continue;
                             }
                             Err(_) => {
+                                settle_replaced_prompt(prev_prompt, &mut unanswered_call_ids);
+                                flush_unanswered_outputs!();
                                 awaiting_model = false;
                                 continue;
                             }
@@ -766,66 +952,70 @@ pub async fn run_task(
                         let _ = session.push_frame(b64.clone(), true).await;
                         let turn = alloc_turn!();
 
-                        if let Some(hr) = pending_high_risk.take() {
-                            update_subtitle(&app, &cfg, "收到用户纠偏指令，已取消待确认的高危动作…");
-                            flush_unanswered_outputs!();
-                            let receipt = ToolReceipt {
-                                ok: false,
-                                code: "steered_by_user".to_string(),
-                                detail: format!("用户未放行该高危操作，并改为下达新指令：{steer_text}"),
-                                latency_ms: 0,
-                                screen_changed: false,
-                            };
-                            let _ = session.send_tool_results(
-                                vec![ToolResultPayload {
-                                    call_id: hr.call_id,
-                                    receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
-                                }],
-                                b64,
-                                None,
-                                format!("用户取消了刚才待确认的高危动作，并下达新纠偏指令：{steer_text}。请结合最新画面调整方案。"),
-                                turn,
-                            ).await;
-                        } else if let Some(vf) = pending_verify_finish.take() {
-                            flush_unanswered_outputs!();
-                            let receipt = ToolReceipt {
-                                ok: false,
-                                code: "user_steered".to_string(),
-                                detail: format!("用户对完成核验给出补充纠偏要求：{steer_text}"),
-                                latency_ms: 0,
-                                screen_changed: false,
-                            };
-                            let _ = session.send_tool_results(
-                                vec![ToolResultPayload {
-                                    call_id: vf.call_id,
-                                    receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
-                                }],
-                                b64,
-                                None,
-                                format!("用户补充要求：{steer_text}。请基于最新画面继续执行。"),
-                                turn,
-                            ).await;
-                        } else if let Some(call_id) = pending_ask_call_id.take() {
-                            flush_unanswered_outputs!();
-                            let receipt = serde_json::json!({
-                                "ok": true, "code": "user_replied", "detail": format!("用户回复/纠偏：{steer_text}")
-                            });
-                            let _ = session.send_tool_results(
-                                vec![ToolResultPayload { call_id, receipt_json: receipt.to_string() }],
-                                b64,
-                                None,
-                                format!("用户已回答/补充要求：{steer_text}。请结合最新画面继续任务。"),
-                                turn,
-                            ).await;
-                        } else {
-                            flush_unanswered_outputs!();
-                            let _ = session.send_user_text(
-                                format!("用户中途纠偏指令（优先级最高）：{steer_text}\n请结合最新桌面截图立即调整后续操作。"),
-                                true,
-                                turn,
-                            ).await;
+                        match prev_prompt.map(|p| p.kind) {
+                            Some(PendingInteraction::HighRisk(hr)) => {
+                                update_subtitle(&app, &cfg, "收到用户纠偏指令，已取消待确认的高危动作…");
+                                flush_unanswered_outputs!();
+                                let receipt = ToolReceipt {
+                                    ok: false,
+                                    code: "steered_by_user".to_string(),
+                                    detail: format!("用户未放行该高危操作，并改为下达新指令：{steer_text}"),
+                                    latency_ms: 0,
+                                    screen_changed: false,
+                                };
+                                let _ = session.send_tool_results(
+                                    vec![ToolResultPayload {
+                                        call_id: hr.call_id,
+                                        receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
+                                    }],
+                                    b64,
+                                    None,
+                                    format!("用户取消了刚才待确认的高危动作，并下达新纠偏指令：{steer_text}。请结合最新画面调整方案。"),
+                                    turn,
+                                ).await;
+                            }
+                            Some(PendingInteraction::VerifyNeedsUser(vf)) => {
+                                flush_unanswered_outputs!();
+                                let receipt = ToolReceipt {
+                                    ok: false,
+                                    code: "user_steered".to_string(),
+                                    detail: format!("用户对完成核验给出补充纠偏要求：{steer_text}"),
+                                    latency_ms: 0,
+                                    screen_changed: false,
+                                };
+                                let _ = session.send_tool_results(
+                                    vec![ToolResultPayload {
+                                        call_id: vf.call_id,
+                                        receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
+                                    }],
+                                    b64,
+                                    None,
+                                    format!("用户补充要求：{steer_text}。请基于最新画面继续执行。"),
+                                    turn,
+                                ).await;
+                            }
+                            Some(PendingInteraction::AskUser { call_id }) => {
+                                flush_unanswered_outputs!();
+                                let receipt = serde_json::json!({
+                                    "ok": true, "code": "user_replied", "detail": format!("用户回复/纠偏：{steer_text}")
+                                });
+                                let _ = session.send_tool_results(
+                                    vec![ToolResultPayload { call_id, receipt_json: receipt.to_string() }],
+                                    b64,
+                                    None,
+                                    format!("用户已回答/补充要求：{steer_text}。请结合最新画面继续任务。"),
+                                    turn,
+                                ).await;
+                            }
+                            _ => {
+                                flush_unanswered_outputs!();
+                                let _ = session.send_user_text(
+                                    format!("用户中途纠偏指令（优先级最高）：{steer_text}\n请结合最新桌面截图立即调整后续操作。"),
+                                    true,
+                                    turn,
+                                ).await;
+                            }
                         }
-                        turn_started = Instant::now();
                         awaiting_model = true;
                         timeout_retried = false;
                         consecutive_recoverable_errors = 0;
@@ -833,32 +1023,27 @@ pub async fn run_task(
                         show_pill_ext(&app, false);
                     }
                     Some(RunnerCommand::Resume) => {
-                        let need_rebuild = matches!(
-                            pending_prompt_kind.as_deref(),
-                            Some("content_filter" | "timeout")
-                        );
-                        pending_prompt_kind = None;
-                        pending_prompt_id = None;
+                        let prev = active_prompt.take();
+                        let need_rebuild = disconnected_while_paused
+                            || matches!(
+                                prev.as_ref().map(|p| &p.kind),
+                                Some(PendingInteraction::ContentFilter | PendingInteraction::Timeout)
+                            );
+                        settle_replaced_prompt(prev, &mut unanswered_call_ids);
                         stagnation.reset_counters();
-                        if let Some(hr) = pending_high_risk.take() {
-                            unanswered_call_ids.push(hr.call_id);
-                        }
-                        if let Some(vf) = pending_verify_finish.take() {
-                            unanswered_call_ids.push(vf.call_id);
-                        }
-                        if let Some(cid) = pending_ask_call_id.take() {
-                            unanswered_call_ids.push(cid);
-                        }
+
                         if !need_rebuild && awaiting_model && agent.snapshot().pause_reason.is_none() {
                             tracing::info!(task_id = task_id, "忽略重复的 Resume（当前已有回合在等待模型响应）");
                             continue;
                         }
                         if need_rebuild {
+                            unanswered_call_ids.clear();
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "用户已手动处理敏感步骤或超时，请基于最新桌面画面继续执行原任务。".to_string(), turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "用户已恢复任务，请基于最新桌面画面继续执行原任务。".to_string(), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
-                                    turn_started = Instant::now(); awaiting_model = true; timeout_retried = false;
+                                    disconnected_while_paused = false;
+                                    awaiting_model = true; timeout_retried = false;
                                 }
                                 Err(RebuildError::PrivacyBlacklist(m)) => {
                                     trigger_privacy_pause!(m);
@@ -875,6 +1060,9 @@ pub async fn run_task(
                             }
                         } else {
                             flush_unanswered_outputs!();
+                            if disconnected_while_paused {
+                                continue;
+                            }
                             tokio::time::sleep(Duration::from_millis(80)).await;
                             match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
                                 Ok(jpg) => {
@@ -886,7 +1074,6 @@ pub async fn run_task(
                                         true,
                                         turn,
                                     ).await;
-                                    turn_started = Instant::now();
                                     awaiting_model = true;
                                     timeout_retried = false;
                                 }
@@ -899,29 +1086,100 @@ pub async fn run_task(
                             }
                         }
                     }
-                    Some(RunnerCommand::PromptResolved { id, choice }) => {
-                        // P0-01: verify prompt ID matches the active pending card before acting
-                        if let Some(expected_id) = pending_prompt_id.as_deref() {
-                            if expected_id != id {
-                                tracing::warn!(
-                                    task_id = task_id,
-                                    expected = %expected_id,
-                                    got = %id,
-                                    "忽略已过期或不匹配的 PromptResolved 事件"
-                                );
-                                continue;
-                            }
+                    Some(RunnerCommand::PromptResolved { id, choice, resolved_revision }) => {
+                        // P0-01: verify prompt ID strictly matches current active_prompt
+                        let Some(prompt) = active_prompt.as_ref() else {
+                            continue;
+                        };
+                        if prompt.id != id {
+                            tracing::warn!(
+                                task_id = task_id,
+                                expected = %prompt.id,
+                                got = %id,
+                                "忽略已过期或不匹配的 PromptResolved 事件"
+                            );
+                            continue;
                         }
-                        pending_prompt_id = None;
-                        let kind = pending_prompt_kind.take().unwrap_or_default();
+                        let interaction = active_prompt.take().unwrap().kind;
                         if choice == "stop" {
                             let rt = agent.emergency_stop("用户在询问卡选择停止");
                             broadcast_runtime_state_ext(&app, &rt);
                             final_outcome = "stopped";
                             break 'main_loop;
                         }
-                        match kind.as_str() {
-                            "privacy" => {
+
+                        // P1-01: if WS disconnected while paused, handle approval/grant then rebuild cleanly once
+                        if disconnected_while_paused {
+                            let rebuild_note = match interaction {
+                                PendingInteraction::Privacy => {
+                                    if choice == "allow_once" {
+                                        allow_privacy_once.store(true, Ordering::Release);
+                                    }
+                                    "隐私暂停已解除且连接已重建，请基于当前最新画面继续执行任务。".to_string()
+                                }
+                                PendingInteraction::Budget(kind) => match kind {
+                                    PendingBudgetKind::Cost(exceed) => {
+                                        let new_lim = budget_guard.grant_extension(&exceed);
+                                        let today_cny = telemetry::load_usage_stats().today_cost_cny;
+                                        if let Some(other) = budget_guard.check_exceeded(total_cost_cny, today_cny) {
+                                            pause_for_cost_exceed!(other, today_cny);
+                                            continue;
+                                        }
+                                        format!("用户已批准提高费用上限至 ¥{new_lim:.2}，请基于最新画面继续完成任务。")
+                                    }
+                                    PendingBudgetKind::Steps => {
+                                        max_steps = max_steps.saturating_add(15);
+                                        "用户已批准追加 15 步预算，请基于最新画面继续完成任务。".to_string()
+                                    }
+                                },
+                                PendingInteraction::VerifyNeedsUser(vf) => {
+                                    if choice == "confirm_complete" {
+                                        let rt = agent.finish_task(task_id, "completed", &vf.summary);
+                                        broadcast_runtime_state_ext(&app, &rt);
+                                        final_outcome = "completed";
+                                        break 'main_loop;
+                                    }
+                                    last_verify_reject_reason = None;
+                                    "用户确认任务尚未完成，请观察最新桌面画面继续补齐缺失步骤。".to_string()
+                                }
+                                PendingInteraction::HighRisk(hr) => {
+                                    if choice == "approve" {
+                                        format!("用户已批准刚才的高危操作（{}），但期间连接曾断开，请结合最新画面重新核实目标后再发起。", hr.action.short_label())
+                                    } else {
+                                        format!("用户拒绝了高危操作（{}），请改用安全替代方案。", hr.action.short_label())
+                                    }
+                                }
+                                PendingInteraction::AskUser { .. } => {
+                                    format!("用户已回复：{choice}。请结合最新桌面画面继续完成任务。")
+                                }
+                                _ => format!("原任务目标：{goal}。连接已恢复，请基于最新桌面画面继续执行。"),
+                            };
+                            unanswered_call_ids.clear();
+                            let turn = alloc_turn!();
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, rebuild_note, turn).await {
+                                Ok((s, ev, hs)) => {
+                                    session = s; events_rx = ev; hot_stream = hs;
+                                    disconnected_while_paused = false;
+                                    awaiting_model = true; timeout_retried = false;
+                                }
+                                Err(RebuildError::PrivacyBlacklist(m)) => {
+                                    trigger_privacy_pause!(m);
+                                }
+                                Err(RebuildError::PrivacyShieldOrPaused) => {
+                                    awaiting_model = false;
+                                }
+                                Err(RebuildError::Fatal(e)) => {
+                                    let rt = agent.fail_task(task_id, &format!("恢复重连失败: {e}"));
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                    final_outcome = "failed";
+                                    break 'main_loop;
+                                }
+                            }
+                            continue;
+                        }
+
+                        match interaction {
+                            PendingInteraction::Privacy => {
                                 if choice == "allow_once" {
                                     allow_privacy_once.store(true, Ordering::Release);
                                 }
@@ -936,7 +1194,6 @@ pub async fn run_task(
                                             true,
                                             turn,
                                         ).await;
-                                        turn_started = Instant::now();
                                         awaiting_model = true;
                                         timeout_retried = false;
                                     }
@@ -948,10 +1205,18 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            "budget" => {
-                                let resume_msg = match pending_budget_kind.take() {
-                                    Some(PendingBudgetKind::Cost(exceed)) => {
+                            PendingInteraction::Budget(bkind) => {
+                                let resume_msg = match bkind {
+                                    PendingBudgetKind::Cost(exceed) => {
                                         let new_lim = budget_guard.grant_extension(&exceed);
+                                        // P1-05: re-check ALL budget limits (e.g. DailyCost after granting TaskCost!)
+                                        let today_cny = telemetry::load_usage_stats().today_cost_cny;
+                                        if let Some(other_exceed) =
+                                            budget_guard.check_exceeded(total_cost_cny, today_cny)
+                                        {
+                                            pause_for_cost_exceed!(other_exceed, today_cny);
+                                            continue;
+                                        }
                                         match exceed {
                                             BudgetExceedKind::TaskCost { .. } => {
                                                 format!("用户已批准临时提高单任务费用上限至 ¥{new_lim:.2}，请基于最新画面继续完成任务。")
@@ -961,7 +1226,7 @@ pub async fn run_task(
                                             }
                                         }
                                     }
-                                    Some(PendingBudgetKind::Steps) | None => {
+                                    PendingBudgetKind::Steps => {
                                         max_steps = max_steps.saturating_add(15);
                                         "用户已批准追加 15 步预算，请基于最新画面继续完成任务。".to_string()
                                     }
@@ -973,7 +1238,6 @@ pub async fn run_task(
                                         let _ = session.push_frame(b64, true).await;
                                         let turn = alloc_turn!();
                                         let _ = session.send_user_text(resume_msg, true, turn).await;
-                                        turn_started = Instant::now();
                                         awaiting_model = true;
                                         timeout_retried = false;
                                     }
@@ -985,10 +1249,7 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            "confirmation" => {
-                                let Some(hr) = pending_high_risk.take() else {
-                                    continue;
-                                };
+                            PendingInteraction::HighRisk(hr) => {
                                 if choice == "approve" {
                                     let snap_now = agent.snapshot();
                                     if !snap_now.active || snap_now.task_id != Some(task_id) || snap_now.privacy_shield {
@@ -996,18 +1257,45 @@ pub async fn run_task(
                                         flush_unanswered_outputs!();
                                         continue;
                                     }
+                                    // P0-01: verify elapsed <= 15s, no external interruption, immutable resolved_revision,
+                                    // AND original foreground HWND + UIA element still match!
                                     let elapsed = hr.paused_at.elapsed();
                                     let interrupted_during_prompt =
-                                        agent.interruption_seq() != hr.paused_interruption_seq;
-                                    if elapsed > Duration::from_secs(15) || interrupted_during_prompt {
-                                        update_subtitle(&app, &cfg, "高危确认已超时或期间发生中断，正在请主控重新核实…");
+                                        agent.interruption_seq() != hr.paused_interruption_seq
+                                            || agent.current_revision() != resolved_revision;
+                                    let cur_fg = uia::foreground_context();
+                                    let cur_uia = match &hr.action {
+                                        Action::Click { x, y, .. } if hr.target_uia.is_some() => {
+                                            let (px, py) = input::normalized_to_physical(&monitor, *x, *y);
+                                            tokio::task::spawn_blocking(move || uia::element_info_at_point(px, py))
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                        }
+                                        _ => None,
+                                    };
+                                    let target_unchanged = high_risk_target_still_matches(
+                                        &hr,
+                                        cur_fg.as_ref(),
+                                        cur_uia.as_ref(),
+                                    );
+
+                                    if elapsed > Duration::from_secs(15)
+                                        || interrupted_during_prompt
+                                        || !target_unchanged
+                                    {
+                                        update_subtitle(&app, &cfg, "高危确认期间窗口/目标已变化或超时，正在请主控重新核实…");
                                         flush_unanswered_outputs!();
                                         let receipt = ToolReceipt {
                                             ok: false,
                                             code: "approved_but_stale".to_string(),
-                                            detail: "用户已批准该高危操作，但等待确认超过 15 秒或期间发生过接管/状态变化，画面可能已改变。请基于最新画面重新核实目标后再发起该动作。".to_string(),
+                                            detail: "用户已批准该高危操作，但等待期间超过 15 秒、发生中断或前台目标窗口/控件已变化，为防止误操作已取消本次旧坐标执行。请基于最新画面重新核实后再发起。".to_string(),
                                             latency_ms: 0,
                                             screen_changed: false,
+                                        };
+                                        let payload = ToolResultPayload {
+                                            call_id: hr.call_id,
+                                            receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
                                         };
                                         match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
                                             Ok(jpg) => {
@@ -1015,37 +1303,26 @@ pub async fn run_task(
                                                 let _ = session.push_frame(b64.clone(), true).await;
                                                 let turn = alloc_turn!();
                                                 let _ = session.send_tool_results(
-                                                    vec![ToolResultPayload {
-                                                        call_id: hr.call_id,
-                                                        receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
-                                                    }],
+                                                    vec![payload],
                                                     b64,
                                                     None,
-                                                    "用户已批准，但期间画面可能已变化，请基于最新桌面截图重新确认坐标后再执行。".to_string(),
+                                                    "用户已批准，但目标窗口或控件在确认期间已变化，请基于最新桌面截图重新核实目标后再执行。".to_string(),
                                                     turn,
                                                 ).await;
-                                                turn_started = Instant::now();
                                                 awaiting_model = true;
                                                 timeout_retried = false;
                                             }
                                             Err(SafeCaptureError::PrivacyBlacklist(m)) => {
-                                                let _ = session.deliver_tool_outputs_only(vec![ToolResultPayload {
-                                                    call_id: hr.call_id,
-                                                    receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
-                                                }]).await;
+                                                let _ = session.deliver_tool_outputs_only(vec![payload]).await;
                                                 trigger_privacy_pause!(m);
                                             }
                                             Err(_) => {
-                                                let _ = session.deliver_tool_outputs_only(vec![ToolResultPayload {
-                                                    call_id: hr.call_id,
-                                                    receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
-                                                }]).await;
+                                                let _ = session.deliver_tool_outputs_only(vec![payload]).await;
                                                 awaiting_model = false;
                                             }
                                         }
                                     } else {
-                                        // Execute the exact approved action using the CURRENT fresh post-resolve revision
-                                        let fresh_rev = agent.current_revision();
+                                        // P0-01: pass immutable `resolved_revision` directly into execute_primitive!
                                         step_num += 1;
                                         let step_sub = format!("已放行高危操作（步骤 {step_num}）：{}", hr.action.short_label());
                                         update_subtitle(&app, &cfg, &step_sub);
@@ -1070,7 +1347,7 @@ pub async fn run_task(
 
                                         let outcome = execute_primitive(
                                             &hr.action,
-                                            fresh_rev,
+                                            resolved_revision,
                                             &cfg,
                                             &agent,
                                             &monitor,
@@ -1093,6 +1370,8 @@ pub async fn run_task(
                                         hot_stream.mark_action_burst();
                                         update_terminal_buffer(&hr.action, &mut terminal_input_buf, &mut last_terminal_hwnd);
                                         last_action_screen_changed = outcome.receipt.screen_changed;
+                                        last_action_settled = outcome.settled;
+                                        last_action_ok = outcome.receipt.ok;
                                         stagnation.record_step(&hr.action, outcome.receipt.screen_changed);
 
                                         let frame_after_name = outcome.frame_after_jpeg.as_deref().and_then(|bytes| {
@@ -1124,7 +1403,7 @@ pub async fn run_task(
 
                                         trace.record_step(
                                             step_num,
-                                            fresh_rev,
+                                            resolved_revision,
                                             hr.reason.clone(),
                                             hr.action.clone(),
                                             format!("approved_by_user:{}", outcome.guard_verdict),
@@ -1141,7 +1420,7 @@ pub async fn run_task(
                                             call_id: hr.call_id,
                                             receipt_json: serde_json::to_string(&outcome.receipt).unwrap_or_default(),
                                         };
-                                        if agent.current_revision() != fresh_rev
+                                        if agent.current_revision() != resolved_revision
                                             || agent.snapshot().pause_reason.is_some()
                                             || agent.snapshot().privacy_shield
                                             || !agent.is_active_task(task_id)
@@ -1180,12 +1459,10 @@ pub async fn run_task(
                                             note,
                                             turn,
                                         ).await;
-                                        turn_started = Instant::now();
                                         awaiting_model = true;
                                         timeout_retried = false;
                                     }
                                 } else {
-                                    // User rejected high-risk action: never execute physical input
                                     update_subtitle(&app, &cfg, "用户已拒绝高危操作，请主控改用安全方案…");
                                     let receipt = ToolReceipt {
                                         ok: false,
@@ -1228,7 +1505,6 @@ pub async fn run_task(
                                                 "用户拒绝了该高危操作，严禁再次重复尝试同一动作；请改用安全替代方案，或调用 ask_user/finish。".to_string(),
                                                 turn,
                                             ).await;
-                                            turn_started = Instant::now();
                                             awaiting_model = true;
                                             timeout_retried = false;
                                         }
@@ -1243,17 +1519,14 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            "verify_needs_user" => {
-                                let Some(vf) = pending_verify_finish.take() else {
-                                    continue;
-                                };
+                            PendingInteraction::VerifyNeedsUser(vf) => {
                                 if choice == "confirm_complete" {
                                     let rt = agent.finish_task(task_id, "completed", &vf.summary);
                                     broadcast_runtime_state_ext(&app, &rt);
                                     final_outcome = "completed";
                                     break 'main_loop;
                                 } else {
-                                    verify_reject_count += 1;
+                                    last_verify_reject_reason = None;
                                     flush_unanswered_outputs!();
                                     let receipt = ToolReceipt {
                                         ok: false,
@@ -1278,7 +1551,6 @@ pub async fn run_task(
                                                 "用户已确认任务仍未完成，请观察最新桌面画面继续补做。".to_string(),
                                                 turn,
                                             ).await;
-                                            turn_started = Instant::now();
                                             awaiting_model = true;
                                             timeout_retried = false;
                                         }
@@ -1293,9 +1565,9 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            "content_filter" | "timeout" => {
-                                // P0-05: timeout prompt rebuilds a clean session and resets timeout_retried
-                                let note = if kind == "timeout" {
+                            PendingInteraction::ContentFilter | PendingInteraction::Timeout => {
+                                let is_timeout = matches!(interaction, PendingInteraction::Timeout);
+                                let note = if is_timeout {
                                     format!("原任务目标：{goal}。连接已重置恢复，请基于最新桌面画面与已完成进度继续执行。")
                                 } else {
                                     "用户已手动处理敏感步骤，请基于最新桌面画面继续执行任务。".to_string()
@@ -1304,7 +1576,7 @@ pub async fn run_task(
                                 match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, note, turn).await {
                                     Ok((s, ev, hs)) => {
                                         session = s; events_rx = ev; hot_stream = hs;
-                                        turn_started = Instant::now(); awaiting_model = true; timeout_retried = false;
+                                        awaiting_model = true; timeout_retried = false;
                                     }
                                     Err(RebuildError::PrivacyBlacklist(m)) => {
                                         trigger_privacy_pause!(m);
@@ -1320,7 +1592,7 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            "manual_pause" => {
+                            PendingInteraction::ManualPause => {
                                 flush_unanswered_outputs!();
                                 tokio::time::sleep(Duration::from_millis(80)).await;
                                 match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
@@ -1333,7 +1605,6 @@ pub async fn run_task(
                                             true,
                                             turn,
                                         ).await;
-                                        turn_started = Instant::now();
                                         awaiting_model = true;
                                         timeout_retried = false;
                                     }
@@ -1345,63 +1616,59 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            "ask_user" => {
-                                if let Some(call_id) = pending_ask_call_id.take() {
-                                    flush_unanswered_outputs!();
-                                    let receipt = serde_json::json!({
-                                        "ok": true, "code": "user_replied", "detail": format!("用户选择/回复：{choice}")
-                                    });
-                                    let payload = ToolResultPayload {
-                                        call_id,
-                                        receipt_json: receipt.to_string(),
-                                    };
-                                    match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
-                                        Ok(jpg) => {
-                                            let b64 = BASE64.encode(&jpg);
-                                            let _ = session.push_frame(b64.clone(), true).await;
-                                            let turn = alloc_turn!();
-                                            let _ = session.send_tool_results(
-                                                vec![payload],
-                                                b64,
-                                                None,
-                                                format!("用户已回复：{choice}。请结合最新画面继续完成任务。"),
-                                                turn,
-                                            ).await;
-                                            turn_started = Instant::now();
-                                            awaiting_model = true;
-                                            timeout_retried = false;
-                                        }
-                                        Err(SafeCaptureError::PrivacyBlacklist(m)) => {
-                                            let _ = session.deliver_tool_outputs_only(vec![payload]).await;
-                                            trigger_privacy_pause!(m);
-                                        }
-                                        Err(_) => {
-                                            let _ = session.deliver_tool_outputs_only(vec![payload]).await;
-                                            awaiting_model = false;
-                                        }
+                            PendingInteraction::AskUser { call_id } => {
+                                flush_unanswered_outputs!();
+                                let receipt = serde_json::json!({
+                                    "ok": true, "code": "user_replied", "detail": format!("用户选择/回复：{choice}")
+                                });
+                                let payload = ToolResultPayload {
+                                    call_id,
+                                    receipt_json: receipt.to_string(),
+                                };
+                                match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
+                                    Ok(jpg) => {
+                                        let b64 = BASE64.encode(&jpg);
+                                        let _ = session.push_frame(b64.clone(), true).await;
+                                        let turn = alloc_turn!();
+                                        let _ = session.send_tool_results(
+                                            vec![payload],
+                                            b64,
+                                            None,
+                                            format!("用户已回复：{choice}。请结合最新画面继续完成任务。"),
+                                            turn,
+                                        ).await;
+                                        awaiting_model = true;
+                                        timeout_retried = false;
+                                    }
+                                    Err(SafeCaptureError::PrivacyBlacklist(m)) => {
+                                        let _ = session.deliver_tool_outputs_only(vec![payload]).await;
+                                        trigger_privacy_pause!(m);
+                                    }
+                                    Err(_) => {
+                                        let _ = session.deliver_tool_outputs_only(vec![payload]).await;
+                                        awaiting_model = false;
                                     }
                                 }
                             }
-                            _ => {}
                         }
                     }
                 }
             }
 
             Some(matched) = priv_rx.recv() => {
-                if pending_prompt_kind.as_deref() != Some("privacy") {
+                if !matches!(active_prompt.as_ref().map(|p| &p.kind), Some(PendingInteraction::Privacy)) {
                     trigger_privacy_pause!(matched);
                 }
             }
 
-            ev = tokio::time::timeout(timeout_dur, events_rx.recv()) => {
+            ev = tokio::time::timeout_at(effective_deadline.into(), events_rx.recv()), if !disconnected_while_paused => {
                 match ev {
                     Err(_elapsed) => {
                         if !awaiting_model || agent.snapshot().pause_reason.is_some() {
                             continue;
                         }
                         if !timeout_retried {
-                            tracing::warn!(task_id = task_id, "模型回合 10s 无事件，关闭旧连接并重建干净会话恢复");
+                            tracing::warn!(task_id = task_id, first_event = first_event_received, "模型回合触发超时截止，重建干净会话恢复");
                             timeout_retried = true;
                             update_subtitle(&app, &cfg, "当前回合响应超时，正在重建干净会话恢复…");
                             let notes = format!("{}\n{}", steer_history, scratchpad);
@@ -1409,7 +1676,6 @@ pub async fn run_task(
                             match rebuild_clean_session(&cfg, &agent, task_id, &goal, &notes, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("原任务目标：{goal}。请基于最新桌面画面和已完成进度，立即调用一个工具继续执行。"), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
-                                    turn_started = Instant::now();
                                     awaiting_model = true;
                                     continue;
                                 }
@@ -1426,62 +1692,46 @@ pub async fn run_task(
                                 }
                             }
                         }
-                        // P0-05: explicitly stop awaiting and bind "timeout" prompt kind & id
                         awaiting_model = false;
-                        pending_prompt_kind = Some("timeout".to_string());
-                        pending_prompt_id = await_pause_on_timeout(&app, &agent, task_id).await;
+                        if let Some(card_id) = await_pause_on_timeout(&app, &agent, task_id).await {
+                            set_active_prompt!(card_id, PendingInteraction::Timeout);
+                        }
                     }
 
-                    Ok(None) => {
+                    Ok(None) | Ok(Some(SessionEvent::StreamClosed(_))) => {
+                        let reason = match ev {
+                            Ok(Some(SessionEvent::StreamClosed(r))) => r,
+                            _ => "通道已关闭".to_string(),
+                        };
+                        tracing::warn!("ModelSession stream closed: {reason}");
+                        let snap = agent.snapshot();
+                        // P1-01: if disconnected while paused / waiting on user prompt, DO NOT burn reconnect_attempts or fail task!
+                        if snap.pause_reason.is_some() || snap.privacy_shield || active_prompt.is_some() {
+                            tracing::info!(task_id = task_id, "暂停态发生连接断开，挂起等待恢复时一次性重建（不消耗重连配额）");
+                            hot_stream.stop();
+                            let _ = session.close().await;
+                            disconnected_while_paused = true;
+                            awaiting_model = false;
+                            continue;
+                        }
                         if reconnect_attempts < 2 && agent.is_active_task(task_id) {
                             reconnect_attempts += 1;
-                            update_subtitle(&app, &cfg, &format!("连接中断，正在自动重连（第 {reconnect_attempts} 次）…"));
+                            update_subtitle(&app, &cfg, &format!("连接断开（{reason}），正在自动重连（第 {reconnect_attempts} 次）…"));
                             let turn = alloc_turn!();
                             match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "连接已恢复，请基于最新提交的桌面画面和任务进度继续执行原任务。".to_string(), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
-                                    turn_started = Instant::now(); awaiting_model = true; timeout_retried = false;
+                                    awaiting_model = true; timeout_retried = false;
                                 }
                                 Err(RebuildError::PrivacyBlacklist(m)) => {
                                     trigger_privacy_pause!(m);
                                 }
                                 Err(RebuildError::PrivacyShieldOrPaused) => {
+                                    disconnected_while_paused = true;
                                     awaiting_model = false;
                                 }
                                 Err(RebuildError::Fatal(e)) => {
                                     let rt = agent.fail_task(task_id, &format!("自动重连失败: {e}"));
-                                    broadcast_runtime_state_ext(&app, &rt);
-                                    final_outcome = "failed";
-                                    break 'main_loop;
-                                }
-                            }
-                        } else {
-                            let rt = agent.fail_task(task_id, "实时模型连接已断开，自动重连未恢复");
-                            broadcast_runtime_state_ext(&app, &rt);
-                            final_outcome = "failed";
-                            break 'main_loop;
-                        }
-                    }
-
-                    Ok(Some(SessionEvent::StreamClosed(reason))) => {
-                        tracing::warn!("ModelSession stream closed: {reason}");
-                        if reconnect_attempts < 2 && agent.is_active_task(task_id) {
-                            reconnect_attempts += 1;
-                            update_subtitle(&app, &cfg, &format!("连接断开（{reason}），正在自动重连…"));
-                            let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "连接已恢复，请基于最新提交的桌面画面和任务进度继续执行原任务。".to_string(), turn).await {
-                                Ok((s, ev, hs)) => {
-                                    session = s; events_rx = ev; hot_stream = hs;
-                                    turn_started = Instant::now(); awaiting_model = true; timeout_retried = false;
-                                }
-                                Err(RebuildError::PrivacyBlacklist(m)) => {
-                                    trigger_privacy_pause!(m);
-                                }
-                                Err(RebuildError::PrivacyShieldOrPaused) => {
-                                    awaiting_model = false;
-                                }
-                                Err(RebuildError::Fatal(e)) => {
-                                    let rt = agent.fail_task(task_id, &format!("连接已关闭且重连失败: {e}"));
                                     broadcast_runtime_state_ext(&app, &rt);
                                     final_outcome = "failed";
                                     break 'main_loop;
@@ -1496,19 +1746,28 @@ pub async fn run_task(
                     }
 
                     Ok(Some(SessionEvent::RecoverableError(err_msg))) => {
-                        let rt_snap = agent.snapshot();
-                        if rt_snap.pause_reason.is_some() || rt_snap.privacy_shield || !rt_snap.active {
-                            tracing::info!(error = %err_msg, "任务处于暂停态，忽略打断产生的服务端回报错误");
-                            continue;
-                        }
-                        tracing::warn!("Recoverable ModelSession error (active): {err_msg}");
                         let is_desync = {
                             let m = err_msg.to_ascii_lowercase();
                             m.contains("queue overflow")
                                 || m.contains("already has an active response")
                                 || m.contains("committing input audio")
                                 || m.contains("response.cancel 超时")
+                                || m.contains("status=incomplete")
                         };
+                        let rt_snap = agent.snapshot();
+                        if rt_snap.pause_reason.is_some() || rt_snap.privacy_shield || !rt_snap.active {
+                            if is_desync {
+                                // P1-01 / §6.1: mark desynced paused session for clean rebuild on next resume
+                                tracing::warn!(error = %err_msg, "暂停态收到会话失步信号，标记恢复时重建干净会话");
+                                hot_stream.stop();
+                                let _ = session.close().await;
+                                disconnected_while_paused = true;
+                            } else {
+                                tracing::info!(error = %err_msg, "任务处于暂停态，忽略打断产生的服务端回报错误");
+                            }
+                            continue;
+                        }
+                        tracing::warn!("Recoverable ModelSession error (active): {err_msg}");
                         consecutive_recoverable_errors += 1;
                         let limit = if is_desync { 3 } else { 2 };
                         if consecutive_recoverable_errors <= limit && desync_rebuild_count < 4 {
@@ -1519,7 +1778,7 @@ pub async fn run_task(
                             match rebuild_clean_session(&cfg, &agent, task_id, &goal, &notes, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("原任务目标：{goal}。请结合上述已完成步骤记录和最新桌面画面，直接执行下一步操作。"), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
-                                    turn_started = Instant::now(); awaiting_model = true; timeout_retried = false;
+                                    awaiting_model = true; timeout_retried = false;
                                     continue;
                                 }
                                 Err(RebuildError::PrivacyBlacklist(m)) => {
@@ -1527,6 +1786,7 @@ pub async fn run_task(
                                     continue;
                                 }
                                 Err(RebuildError::PrivacyShieldOrPaused) => {
+                                    disconnected_while_paused = true;
                                     awaiting_model = false;
                                     continue;
                                 }
@@ -1539,8 +1799,7 @@ pub async fn run_task(
                         desync_rebuild_count = 0;
                         awaiting_model = false;
                         let card_id = uuid::Uuid::new_v4().to_string();
-                        pending_prompt_kind = Some("manual_pause".to_string());
-                        pending_prompt_id = Some(card_id.clone());
+                        set_active_prompt!(card_id.clone(), PendingInteraction::ManualPause);
                         let card = UserPromptCard {
                             id: card_id,
                             kind: "ask_user".to_string(),
@@ -1553,13 +1812,13 @@ pub async fn run_task(
                             ],
                         };
                         let rt = agent.pause_with_prompt(task_id, "manual", card).unwrap_or_else(|| agent.pause_manual(task_id, &format!("模型连接波动：{err_msg}")));
-                        tracing::info!(task_id = task_id, has_prompt = rt.pending_prompt.is_some(), "模型波动暂停询问卡已设置");
                         show_pill_ext(&app, false);
                         broadcast_runtime_state_ext(&app, &rt);
                     }
 
                     Ok(Some(SessionEvent::Subtitle(sub))) => {
-                        timeout_retried = false;
+                        // P1-07: mark first event received, but NEVER reset `timeout_retried` or extend `turn_hard_deadline`!
+                        first_event_received = true;
                         update_subtitle(&app, &cfg, &sub);
                     }
 
@@ -1569,15 +1828,20 @@ pub async fn run_task(
                             &cfg.controller_model,
                             u
                         );
-                        check_cost_budget_now!(today_cny);
+                        if active_prompt.is_none() && agent.snapshot().pause_reason.is_none() {
+                            if let Some(exceed) =
+                                budget_guard.check_exceeded(total_cost_cny, today_cny)
+                            {
+                                pause_for_cost_exceed!(exceed, today_cny);
+                            }
+                        }
                     }
 
                     Ok(Some(SessionEvent::ContentFiltered { detail })) => {
                         let _ = session.interrupt().await;
                         awaiting_model = false;
                         let card_id = uuid::Uuid::new_v4().to_string();
-                        pending_prompt_kind = Some("content_filter".to_string());
-                        pending_prompt_id = Some(card_id.clone());
+                        set_active_prompt!(card_id.clone(), PendingInteraction::ContentFilter);
                         let card = UserPromptCard {
                             id: card_id,
                             kind: "content_filter".to_string(),
@@ -1595,14 +1859,17 @@ pub async fn run_task(
                         }
                     }
 
-                    Ok(Some(SessionEvent::MalformedAction { call_id, name, error, sibling_call_ids, turn })) => {
-                        // P0-01: reject stale-turn malformed events (still reply outputs for all call_ids)
+                    Ok(Some(SessionEvent::MalformedAction { call_id, name, error, sibling_call_ids, turn, usage })) => {
+                        if let Some(u) = usage {
+                            let _ = record_usage_only!(&cfg.controller_provider, &cfg.controller_model, u);
+                        }
                         if is_stale_turn(turn, active_turn, agent.current_revision()) {
                             unanswered_call_ids.push(call_id);
                             unanswered_call_ids.extend(sibling_call_ids);
                             flush_unanswered_outputs!();
                             continue;
                         }
+                        total_model_turns += 1;
                         consecutive_malformed += 1;
                         if consecutive_malformed >= 3 {
                             awaiting_model = false;
@@ -1624,7 +1891,6 @@ pub async fn run_task(
                                 call_id,
                                 receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
                             }];
-                            // P1-02: ensure every sibling call_id in a mixed valid+malformed batch gets an output
                             for sib_id in sibling_call_ids {
                                 payloads.push(ToolResultPayload {
                                     call_id: sib_id,
@@ -1643,7 +1909,6 @@ pub async fn run_task(
                                         "上一次工具参数不合法，请修正参数并调用一个正确的工具。".to_string(),
                                         next_turn,
                                     ).await;
-                                    turn_started = Instant::now();
                                     awaiting_model = true;
                                 }
                                 Err(SafeCaptureError::PrivacyBlacklist(m)) => {
@@ -1658,35 +1923,50 @@ pub async fn run_task(
                         }
                     }
 
-                    Ok(Some(SessionEvent::ToolCallsBatch { calls, model_note, turn })) => {
+                    Ok(Some(SessionEvent::ToolCallsBatch { calls, model_note, turn, usage })) => {
+                        // P1-05: account atomic usage BEFORE deciding execution (eliminates Usage vs ToolCallsBatch race!)
+                        let atomic_today_cny = usage.map(|u| {
+                            record_usage_only!(&cfg.controller_provider, &cfg.controller_model, u)
+                        });
+
                         tracing::info!(
                             task_id = task_id,
                             count = calls.len(),
                             labels = ?calls.iter().map(|c| c.action.short_label()).collect::<Vec<_>>(),
-                            turn_rev = turn.revision,
-                            turn_id = turn.turn_id,
+                            turn = ?turn,
                             curr_rev = agent.current_revision(),
                             active_turn_id = active_turn.turn_id,
                             pause = ?agent.snapshot().pause_reason,
                             "收到模型工具调用批次"
                         );
 
-                        // P0-01: HARD TURN-IDENTITY FENCE — late events from superseded turns NEVER adopt the new Revision!
+                        // P0-01 / P0-04: STRICT TURN-IDENTITY FENCE — reject BOTH stale turns AND unbound `None` turns!
                         if is_stale_turn(turn, active_turn, agent.current_revision()) {
                             tracing::warn!(
                                 task_id = task_id,
-                                event_rev = turn.revision,
-                                event_turn = turn.turn_id,
+                                event_turn = ?turn,
                                 curr_rev = agent.current_revision(),
                                 active_turn = active_turn.turn_id,
-                                "拦截过期模型回合的 ToolCallsBatch，补取消回执并丢弃，零物理执行"
+                                "拦截过期或未绑定回合身份的 ToolCallsBatch，补取消回执并零物理执行"
                             );
                             for c in calls {
                                 unanswered_call_ids.push(c.call_id);
                             }
                             flush_unanswered_outputs!();
+                            // If turn was completely unbound while we were awaiting a response, rebuild cleanly
+                            if turn.is_none() && awaiting_model && agent.snapshot().pause_reason.is_none() {
+                                let rebuild_turn = alloc_turn!();
+                                if let Ok((s, ev, hs)) = rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "检测到协议回合身份失步，已重建干净会话，请基于最新桌面画面继续执行。".to_string(), rebuild_turn).await {
+                                    session = s; events_rx = ev; hot_stream = hs;
+                                }
+                            }
                             continue;
                         }
+
+                        // Guaranteed `Some(bound_turn)` after passing `is_stale_turn`
+                        let bound_turn = turn.unwrap();
+                        let expected_rev = bound_turn.revision;
+                        total_model_turns += 1;
 
                         consecutive_malformed = 0;
                         consecutive_recoverable_errors = 0;
@@ -1708,7 +1988,22 @@ pub async fn run_task(
                             continue;
                         }
 
-                        if step_num >= max_steps {
+                        // P1-05: check cost budget atomically right here so all `calls` are settled cleanly before pausing!
+                        if let Some(today_cny) = atomic_today_cny {
+                            if let Some(exceed) =
+                                budget_guard.check_exceeded(total_cost_cny, today_cny)
+                            {
+                                for c in calls {
+                                    unanswered_call_ids.push(c.call_id);
+                                }
+                                flush_unanswered_outputs!();
+                                pause_for_cost_exceed!(exceed, today_cny);
+                                continue;
+                            }
+                        }
+
+                        // P1-04: hard cap on both executed steps AND total model turns (blocks infinite unknown-price consult loops!)
+                        if step_num >= max_steps || total_model_turns > max_steps.saturating_add(10) {
                             for c in &calls {
                                 unanswered_call_ids.push(c.call_id.clone());
                             }
@@ -1716,13 +2011,14 @@ pub async fn run_task(
                             let _ = session.interrupt().await;
                             awaiting_model = false;
                             let card_id = uuid::Uuid::new_v4().to_string();
-                            pending_prompt_kind = Some("budget".to_string());
-                            pending_prompt_id = Some(card_id.clone());
-                            pending_budget_kind = Some(PendingBudgetKind::Steps);
+                            set_active_prompt!(
+                                card_id.clone(),
+                                PendingInteraction::Budget(PendingBudgetKind::Steps)
+                            );
                             let card = UserPromptCard {
                                 id: card_id,
                                 kind: "budget".to_string(),
-                                title: format!("已达到单任务步数上限（{step_num} 步）"),
+                                title: format!("已达到单任务步数/回合上限（{step_num} 步 / {total_model_turns} 回合）"),
                                 detail: format!(
                                     "当前累计约 {} Tokens（估算 ¥{:.3}），是否追加 15 步继续执行？",
                                     total_in_tokens + total_out_tokens,
@@ -1741,13 +2037,6 @@ pub async fn run_task(
                             continue;
                         }
 
-                        // Execute strictly single-lane (P1-08: one physical/visual action per turn;
-                        // any extra speculative calls in the same batch get explicit skipped receipts)
-                        let expected_rev = if turn.revision != 0 {
-                            turn.revision
-                        } else {
-                            snap.revision
-                        };
                         let mut tool_results: Vec<ToolResultPayload> = Vec::new();
                         let mut last_roi_b64: Option<String> = None;
                         let mut last_post_action_jpg: Option<Vec<u8>> = None;
@@ -1755,6 +2044,7 @@ pub async fn run_task(
                         let mut stagnation_reason: Option<String> = None;
                         let mut extra_next_turn_note: Option<String> = None;
                         let mut privacy_hit_in_batch: Option<String> = None;
+                        let mut planner_today_cny_to_check: Option<f64> = None;
 
                         let mut calls_iter = calls.into_iter();
                         while let Some(call) = calls_iter.next() {
@@ -1767,39 +2057,54 @@ pub async fn run_task(
                                 break;
                             }
 
-                            // ---- Action::Finish (with Conditional Completion Verification) ----
+                            // ---- Action::Finish (with Conditional Completion Verification, P0-05) ----
                             if let Action::Finish { status, summary } = &call.action {
                                 let status = status.clone();
                                 let summary = summary.clone();
+
+                                // P0-05 (DESIGN.md §4.2): after 2 failed verifications, 3rd finish claim MUST ask user!
+                                if status == "completed"
+                                    && cfg.planner_enabled
+                                    && verify_reject_count >= MAX_VERIFY_REJECTS
+                                {
+                                    if !tool_results.is_empty() {
+                                        let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                    }
+                                    for rem in calls_iter {
+                                        unanswered_call_ids.push(rem.call_id);
+                                    }
+                                    pause_for_verify_user!(
+                                        call.call_id,
+                                        summary,
+                                        format!("已连续 {verify_reject_count} 次未通过自动完成核验，为避免假完成或死循环，请人工确认是否已真正达成")
+                                    );
+                                    aborted_batch = true;
+                                    break;
+                                }
+
                                 let need_verify = should_verify_completion(
                                     &status,
                                     step_num,
                                     privacy_touched,
                                     last_action_screen_changed,
+                                    last_action_settled,
+                                    last_action_ok,
                                     cfg.planner_enabled,
                                     verify_reject_count,
                                 );
 
                                 if !need_verify {
-                                    let hit_verify_limit = status == "completed"
-                                        && cfg.planner_enabled
-                                        && verify_reject_count >= MAX_VERIFY_REJECTS;
-                                    let final_summary = if hit_verify_limit {
-                                        format!("{summary}（已达复核次数上限，按模型当前结果结束，请核对）")
-                                    } else {
-                                        summary.clone()
-                                    };
                                     final_outcome = if status == "blocked" { "blocked" } else { "completed" };
                                     trace.record_step(
                                         step_num + 1,
                                         expected_rev,
                                         call.reason.clone(),
                                         call.action.clone(),
-                                        if hit_verify_limit { "accepted_verify_limit".to_string() } else { "allowed".to_string() },
+                                        "allowed".to_string(),
                                         ToolReceipt {
                                             ok: true,
                                             code: final_outcome.to_string(),
-                                            detail: final_summary.clone(),
+                                            detail: summary.clone(),
                                             latency_ms: 0,
                                             screen_changed: false,
                                         },
@@ -1812,26 +2117,27 @@ pub async fn run_task(
                                     if !tool_results.is_empty() {
                                         let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                     }
-                                    let rt = agent.finish_task(task_id, final_outcome, &final_summary);
+                                    let rt = agent.finish_task(task_id, final_outcome, &summary);
                                     broadcast_runtime_state_ext(&app, &rt);
                                     break 'main_loop;
                                 }
 
-                                // Conditional verification via Planner
+                                // Conditional verification via Planner (P1-06: full capture + Planner inside interruptible future)
                                 if let Some(rt) = agent.set_planner_wait(task_id, Some("正在复核任务完成状态…".to_string())) {
                                     broadcast_runtime_state_ext(&app, &rt);
                                 }
                                 update_subtitle(&app, &cfg, "正在复核任务完成状态…");
 
-                                let _ = run_interruptible_future(
+                                let settle_ok = run_interruptible_future(
                                     &agent,
                                     task_id,
                                     expected_rev,
                                     tokio::time::sleep(Duration::from_millis(450)),
                                 )
-                                .await;
+                                .await
+                                .is_some();
 
-                                if agent.current_revision() != expected_rev || !agent.is_active_task(task_id) {
+                                if !settle_ok || agent.current_revision() != expected_rev || !agent.is_active_task(task_id) {
                                     if let Some(rt) = agent.set_planner_wait(task_id, None) {
                                         broadcast_runtime_state_ext(&app, &rt);
                                     }
@@ -1843,17 +2149,33 @@ pub async fn run_task(
                                     break;
                                 }
 
-                                // P0-03: privacy-gated screenshot for verifier
-                                let fresh_jpg = match capture_safe_jpeg_bytes(
-                                    &cfg,
+                                let cap_res = run_interruptible_future(
                                     &agent,
-                                    allow_privacy_once.load(Ordering::Acquire),
                                     task_id,
+                                    expected_rev,
+                                    capture_safe_jpeg_bytes(
+                                        &cfg,
+                                        &agent,
+                                        allow_privacy_once.load(Ordering::Acquire),
+                                        task_id,
+                                    ),
                                 )
-                                .await
-                                {
-                                    Ok(j) => Some(j),
-                                    Err(SafeCaptureError::PrivacyBlacklist(m)) => {
+                                .await;
+
+                                let fresh_jpg = match cap_res {
+                                    None => {
+                                        if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                            broadcast_runtime_state_ext(&app, &rt);
+                                        }
+                                        unanswered_call_ids.push(call.call_id);
+                                        for rem in calls_iter {
+                                            unanswered_call_ids.push(rem.call_id);
+                                        }
+                                        aborted_batch = true;
+                                        break;
+                                    }
+                                    Some(Ok(j)) => Some(j),
+                                    Some(Err(SafeCaptureError::PrivacyBlacklist(m))) => {
                                         if let Some(rt) = agent.set_planner_wait(task_id, None) {
                                             broadcast_runtime_state_ext(&app, &rt);
                                         }
@@ -1865,7 +2187,7 @@ pub async fn run_task(
                                         aborted_batch = true;
                                         break;
                                     }
-                                    Err(SafeCaptureError::PrivacyShield | SafeCaptureError::Inactive) => {
+                                    Some(Err(SafeCaptureError::PrivacyShield | SafeCaptureError::Inactive)) => {
                                         if let Some(rt) = agent.set_planner_wait(task_id, None) {
                                             broadcast_runtime_state_ext(&app, &rt);
                                         }
@@ -1876,8 +2198,25 @@ pub async fn run_task(
                                         aborted_batch = true;
                                         break;
                                     }
-                                    Err(SafeCaptureError::Failed(_)) => None,
+                                    Some(Err(SafeCaptureError::Failed(_))) => None,
                                 };
+
+                                // P0-03: verify privacy gate right before building PlannerContext (protects foreground_title too)
+                                if let Err(pe) = check_privacy_gate(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id) {
+                                    if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                        broadcast_runtime_state_ext(&app, &rt);
+                                    }
+                                    unanswered_call_ids.push(call.call_id);
+                                    for rem in calls_iter {
+                                        unanswered_call_ids.push(rem.call_id);
+                                    }
+                                    if let SafeCaptureError::PrivacyBlacklist(m) = pe {
+                                        privacy_hit_in_batch = Some(m);
+                                    }
+                                    aborted_batch = true;
+                                    break;
+                                }
+
                                 let fresh_b64 = fresh_jpg.as_deref().map(|j| BASE64.encode(j));
                                 let pctx = build_planner_context(
                                     &goal,
@@ -1912,31 +2251,35 @@ pub async fn run_task(
 
                                 if let Some(ref vo) = verify_outcome {
                                     if let Some(u) = vo.usage.clone() {
-                                        let _ = record_usage_only!(
+                                        let today = record_usage_only!(
                                             &cfg.planner_provider,
                                             &cfg.planner_model,
                                             u
                                         );
+                                        planner_today_cny_to_check = Some(today);
                                     }
-                                    tracing::info!(
-                                        task_id = task_id,
-                                        verdict = ?vo.data.verdict,
-                                        latency_ms = vo.latency_ms,
-                                        used_vision = vo.used_vision,
-                                        reason = %vo.data.reason,
-                                        "完成核验 Planner 返回结果"
-                                    );
+                                    if let Some(ref vr) = vo.data {
+                                        tracing::info!(
+                                            task_id = task_id,
+                                            verdict = ?vr.verdict,
+                                            latency_ms = vo.latency_ms,
+                                            used_vision = vo.used_vision,
+                                            reason = %vr.reason,
+                                            "完成核验 Planner 返回结果"
+                                        );
+                                    }
                                 }
 
                                 match decide_verify_outcome(
-                                    verify_outcome.as_ref().map(|o| &o.data),
+                                    verify_outcome.as_ref().and_then(|o| o.data.as_ref()),
                                     verify_reject_count,
+                                    last_verify_reject_reason.as_deref(),
                                 ) {
-                                    VerifyDecision::Accept { reached_limit } => {
-                                        let final_summary = if reached_limit {
-                                            format!("{summary}（已达复核次数上限，按模型当前结果结束，请核对）")
-                                        } else {
+                                    VerifyDecision::Accept { verified } => {
+                                        let final_summary = if verified {
                                             summary.clone()
+                                        } else {
+                                            format!("{summary}（复核服务暂不可用，按主控结果结束，请核对）")
                                         };
                                         final_outcome = "completed";
                                         trace.record_step(
@@ -1944,7 +2287,7 @@ pub async fn run_task(
                                             expected_rev,
                                             call.reason.clone(),
                                             call.action.clone(),
-                                            "verify_completed".to_string(),
+                                            if verified { "verify_completed".to_string() } else { "verify_unavailable_accepted".to_string() },
                                             ToolReceipt {
                                                 ok: true,
                                                 code: "completed".to_string(),
@@ -1968,9 +2311,11 @@ pub async fn run_task(
                                     VerifyDecision::RejectAndRetry {
                                         verdict_code,
                                         detail,
+                                        reject_reason,
                                         new_reject_count,
                                     } => {
                                         verify_reject_count = new_reject_count;
+                                        last_verify_reject_reason = Some(reject_reason);
                                         let receipt = ToolReceipt {
                                             ok: false,
                                             code: verdict_code.to_string(),
@@ -2020,49 +2365,14 @@ pub async fn run_task(
                                         for rem in calls_iter {
                                             unanswered_call_ids.push(rem.call_id);
                                         }
-                                        awaiting_model = false;
-                                        let card_id = uuid::Uuid::new_v4().to_string();
-                                        pending_verify_finish = Some(PendingVerifyFinish {
-                                            call_id: call.call_id,
-                                            summary: summary.clone(),
-                                        });
-                                        pending_prompt_kind = Some("verify_needs_user".to_string());
-                                        pending_prompt_id = Some(card_id.clone());
-                                        let card = UserPromptCard {
-                                            id: card_id,
-                                            kind: "ask_user".to_string(),
-                                            title: "任务完成状态需要你确认".to_string(),
-                                            detail: format!("核验意见：{reason}（主控总结：{summary}）"),
-                                            risk_level: "info".to_string(),
-                                            options: vec![
-                                                UserPromptOption {
-                                                    id: "confirm_complete".to_string(),
-                                                    label: "已完成，结束任务".to_string(),
-                                                    style: "primary".to_string(),
-                                                },
-                                                UserPromptOption {
-                                                    id: "continue_fix".to_string(),
-                                                    label: "尚未完成，继续执行".to_string(),
-                                                    style: "secondary".to_string(),
-                                                },
-                                                UserPromptOption {
-                                                    id: "stop".to_string(),
-                                                    label: "停止任务".to_string(),
-                                                    style: "secondary".to_string(),
-                                                },
-                                            ],
-                                        };
-                                        if let Some(rt) = agent.pause_with_prompt(task_id, "confirmation", card) {
-                                            show_pill_ext(&app, false);
-                                            broadcast_runtime_state_ext(&app, &rt);
-                                        }
+                                        pause_for_verify_user!(call.call_id, summary, reason);
                                         aborted_batch = true;
                                         break;
                                     }
                                 }
                             }
 
-                            // ---- Action::ConsultPlanner (Controller主动咨询 Planner) ----
+                            // ---- Action::ConsultPlanner (Controller主动咨询 Planner, P1-04 capped) ----
                             if let Action::ConsultPlanner { question } = &call.action {
                                 if !cfg.planner_enabled {
                                     let receipt = ToolReceipt {
@@ -2085,21 +2395,60 @@ pub async fn run_task(
                                     break;
                                 }
 
+                                if planner_consult_count >= MAX_PLANNER_CONSULTS_PER_TASK {
+                                    let receipt = ToolReceipt {
+                                        ok: false,
+                                        code: "planner_consult_limit".to_string(),
+                                        detail: format!("本任务主动咨询规划模型次数已达上限（{MAX_PLANNER_CONSULTS_PER_TASK} 次），请直接基于当前画面操作或调用 ask_user/finish。"),
+                                        latency_ms: 0,
+                                        screen_changed: false,
+                                    };
+                                    tool_results.push(ToolResultPayload {
+                                        call_id: call.call_id,
+                                        receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
+                                    });
+                                    for rem in calls_iter {
+                                        tool_results.push(ToolResultPayload {
+                                            call_id: rem.call_id,
+                                            receipt_json: "{\"ok\":false,\"code\":\"skipped_single_action_per_turn\",\"detail\":\"每轮仅执行一个工具，后续动作未执行\"}".to_string(),
+                                        });
+                                    }
+                                    break;
+                                }
+
+                                planner_consult_count += 1;
                                 if let Some(rt) = agent.set_planner_wait(task_id, Some("正在咨询规划模型…".to_string())) {
                                     broadcast_runtime_state_ext(&app, &rt);
                                 }
                                 update_subtitle(&app, &cfg, "正在咨询规划模型…");
 
-                                let fresh_jpg = match capture_safe_jpeg_bytes(
-                                    &cfg,
+                                let cap_res = run_interruptible_future(
                                     &agent,
-                                    allow_privacy_once.load(Ordering::Acquire),
                                     task_id,
+                                    expected_rev,
+                                    capture_safe_jpeg_bytes(
+                                        &cfg,
+                                        &agent,
+                                        allow_privacy_once.load(Ordering::Acquire),
+                                        task_id,
+                                    ),
                                 )
-                                .await
-                                {
-                                    Ok(j) => Some(j),
-                                    Err(SafeCaptureError::PrivacyBlacklist(m)) => {
+                                .await;
+
+                                let fresh_jpg = match cap_res {
+                                    None => {
+                                        if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                            broadcast_runtime_state_ext(&app, &rt);
+                                        }
+                                        unanswered_call_ids.push(call.call_id);
+                                        for rem in calls_iter {
+                                            unanswered_call_ids.push(rem.call_id);
+                                        }
+                                        aborted_batch = true;
+                                        break;
+                                    }
+                                    Some(Ok(j)) => Some(j),
+                                    Some(Err(SafeCaptureError::PrivacyBlacklist(m))) => {
                                         if let Some(rt) = agent.set_planner_wait(task_id, None) {
                                             broadcast_runtime_state_ext(&app, &rt);
                                         }
@@ -2111,7 +2460,7 @@ pub async fn run_task(
                                         aborted_batch = true;
                                         break;
                                     }
-                                    Err(SafeCaptureError::PrivacyShield | SafeCaptureError::Inactive) => {
+                                    Some(Err(SafeCaptureError::PrivacyShield | SafeCaptureError::Inactive)) => {
                                         if let Some(rt) = agent.set_planner_wait(task_id, None) {
                                             broadcast_runtime_state_ext(&app, &rt);
                                         }
@@ -2122,8 +2471,24 @@ pub async fn run_task(
                                         aborted_batch = true;
                                         break;
                                     }
-                                    Err(SafeCaptureError::Failed(_)) => None,
+                                    Some(Err(SafeCaptureError::Failed(_))) => None,
                                 };
+
+                                if let Err(pe) = check_privacy_gate(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id) {
+                                    if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                        broadcast_runtime_state_ext(&app, &rt);
+                                    }
+                                    unanswered_call_ids.push(call.call_id);
+                                    for rem in calls_iter {
+                                        unanswered_call_ids.push(rem.call_id);
+                                    }
+                                    if let SafeCaptureError::PrivacyBlacklist(m) = pe {
+                                        privacy_hit_in_batch = Some(m);
+                                    }
+                                    aborted_batch = true;
+                                    break;
+                                }
+
                                 let fresh_b64 = fresh_jpg.as_deref().map(|j| BASE64.encode(j));
                                 let pctx = build_planner_context(
                                     &goal,
@@ -2159,30 +2524,41 @@ pub async fn run_task(
                                 let receipt = match consult_res {
                                     Some(out) => {
                                         if let Some(u) = out.usage {
-                                            let _ = record_usage_only!(
+                                            let today = record_usage_only!(
                                                 &cfg.planner_provider,
                                                 &cfg.planner_model,
                                                 u
                                             );
+                                            planner_today_cny_to_check = Some(today);
                                         }
-                                        let formatted = out.data.format_for_controller();
-                                        let short_note: String = formatted.chars().take(180).collect();
-                                        append_scratchpad(
-                                            &mut scratchpad,
-                                            &format!("- Planner建议：{short_note}"),
-                                        );
-                                        tracing::info!(
-                                            task_id = task_id,
-                                            latency_ms = out.latency_ms,
-                                            used_vision = out.used_vision,
-                                            "主控主动咨询 Planner 成功"
-                                        );
-                                        ToolReceipt {
-                                            ok: true,
-                                            code: "ok".to_string(),
-                                            detail: formatted,
-                                            latency_ms: out.latency_ms,
-                                            screen_changed: false,
+                                        if let Some(advice) = out.data {
+                                            let formatted = advice.format_for_controller();
+                                            let short_note: String = formatted.chars().take(180).collect();
+                                            append_scratchpad(
+                                                &mut scratchpad,
+                                                &format!("- Planner建议：{short_note}"),
+                                            );
+                                            tracing::info!(
+                                                task_id = task_id,
+                                                latency_ms = out.latency_ms,
+                                                used_vision = out.used_vision,
+                                                "主控主动咨询 Planner 成功"
+                                            );
+                                            ToolReceipt {
+                                                ok: true,
+                                                code: "ok".to_string(),
+                                                detail: formatted,
+                                                latency_ms: out.latency_ms,
+                                                screen_changed: false,
+                                            }
+                                        } else {
+                                            ToolReceipt {
+                                                ok: false,
+                                                code: "planner_parse_failed".to_string(),
+                                                detail: "规划模型返回格式无法解析，请直接结合当前最新桌面画面自行决策。".to_string(),
+                                                latency_ms: out.latency_ms,
+                                                screen_changed: false,
+                                            }
                                         }
                                     }
                                     None => ToolReceipt {
@@ -2232,9 +2608,12 @@ pub async fn run_task(
                                 }
                                 awaiting_model = false;
                                 let card_id = uuid::Uuid::new_v4().to_string();
-                                pending_ask_call_id = Some(call.call_id.clone());
-                                pending_prompt_kind = Some("ask_user".to_string());
-                                pending_prompt_id = Some(card_id.clone());
+                                set_active_prompt!(
+                                    card_id.clone(),
+                                    PendingInteraction::AskUser {
+                                        call_id: call.call_id.clone()
+                                    }
+                                );
                                 let mut card_opts: Vec<UserPromptOption> = if options.is_empty() {
                                     vec![UserPromptOption { id: "已处理，请继续".to_string(), label: "已处理，继续".to_string(), style: "primary".to_string() }]
                                 } else {
@@ -2260,7 +2639,7 @@ pub async fn run_task(
                                 break;
                             }
 
-                            // ---- Dual-Signal High-Risk Action Guard BEFORE physical execution ----
+                            // ---- Dual-Signal High-Risk Action Guard BEFORE physical execution (P0-01, P0-02) ----
                             if matches!(
                                 call.action,
                                 Action::Click { .. } | Action::TypeText { .. } | Action::PressKey { .. }
@@ -2272,21 +2651,20 @@ pub async fn run_task(
                                         last_terminal_hwnd = Some(f.hwnd);
                                     }
                                 }
-                                let uia_info = match &call.action {
+                                let uia_outcome = match &call.action {
                                     Action::Click { x, y, .. } => {
                                         let (px, py) = input::normalized_to_physical(&monitor, *x, *y);
-                                        tokio::task::spawn_blocking(move || uia::element_info_at_point(px, py))
+                                        tokio::task::spawn_blocking(move || uia::query_element_at_point(px, py))
                                             .await
-                                            .ok()
-                                            .flatten()
+                                            .unwrap_or(UiaQueryOutcome::Unavailable)
                                     }
-                                    _ => None,
+                                    _ => UiaQueryOutcome::Empty,
                                 };
                                 if let Some(hit) = evaluate_high_risk(
                                     &call.action,
                                     &cfg,
                                     fg.as_ref(),
-                                    uia_info.as_ref(),
+                                    &uia_outcome,
                                     Some(terminal_input_buf.as_str()),
                                 ) {
                                     tracing::info!(
@@ -2305,8 +2683,10 @@ pub async fn run_task(
                                     let _ = session.interrupt().await;
                                     awaiting_model = false;
 
-                                    if let Some(gen) = show_high_risk_overlay(&app, &cfg, &monitor, &call.action, &hit) {
-                                        my_overlay_gen = Some(gen);
+                                    if agent.is_active_task(task_id) {
+                                        if let Some(gen) = show_high_risk_overlay(&app, &cfg, &monitor, &call.action, &hit) {
+                                            my_overlay_gen = Some(gen);
+                                        }
                                     }
 
                                     let card_id = uuid::Uuid::new_v4().to_string();
@@ -2332,18 +2712,22 @@ pub async fn run_task(
                                     if let Some(rt) = agent.pause_with_prompt(task_id, "confirmation", card) {
                                         let paused_rev = rt.revision;
                                         let paused_iseq = agent.interruption_seq();
-                                        pending_prompt_kind = Some("confirmation".to_string());
-                                        pending_prompt_id = Some(card_id);
-                                        pending_high_risk = Some(PendingHighRisk {
-                                            call_id: call.call_id,
-                                            action: call.action,
-                                            reason: call.reason,
-                                            hit,
-                                            paused_at: Instant::now(),
-                                            paused_revision: paused_rev,
-                                            paused_interruption_seq: paused_iseq,
-                                            model_note: model_note.clone(),
-                                        });
+                                        set_active_prompt!(
+                                            card_id,
+                                            PendingInteraction::HighRisk(PendingHighRisk {
+                                                call_id: call.call_id,
+                                                action: call.action,
+                                                reason: call.reason,
+                                                hit,
+                                                paused_at: Instant::now(),
+                                                paused_revision: paused_rev,
+                                                paused_interruption_seq: paused_iseq,
+                                                target_hwnd: fg.as_ref().map(|f| f.hwnd),
+                                                target_exe: fg.as_ref().map(|f| f.exe_name.clone()).unwrap_or_default(),
+                                                target_uia: uia_outcome.as_info().cloned(),
+                                                model_note: model_note.clone(),
+                                            })
+                                        );
                                         show_pill_ext(&app, false);
                                         broadcast_runtime_state_ext(&app, &rt);
                                     } else {
@@ -2412,6 +2796,8 @@ pub async fn run_task(
 
                             if !matches!(call.action, Action::Wait { .. } | Action::RequestZoom { .. }) {
                                 last_action_screen_changed = outcome.receipt.screen_changed;
+                                last_action_settled = outcome.settled;
+                                last_action_ok = outcome.receipt.ok;
                             }
                             if let Some(stag) = stagnation.record_step(&call.action, outcome.receipt.screen_changed) {
                                 stagnation_reason = Some(stag);
@@ -2464,11 +2850,9 @@ pub async fn run_task(
                                 receipt_json: serde_json::to_string(&outcome.receipt).unwrap_or_default(),
                             });
 
-                            // P1-08: completely replace observation for this executed action (never leak stale ROI)
                             last_roi_b64 = outcome.roi_image_b64;
                             last_post_action_jpg = outcome.frame_after_jpeg;
 
-                            // Stop if Revision changed mid-execution
                             if agent.current_revision() != expected_rev {
                                 for rem in calls_iter {
                                     unanswered_call_ids.push(rem.call_id);
@@ -2477,8 +2861,6 @@ pub async fn run_task(
                                 break;
                             }
 
-                            // P1-08: strictly enforce 1 action per turn — any extra speculative calls in the same
-                            // response receive an explicit skipped receipt so the model always sees fresh pixels first
                             for rem in calls_iter {
                                 tool_results.push(ToolResultPayload {
                                     call_id: rem.call_id,
@@ -2497,9 +2879,7 @@ pub async fn run_task(
                             continue;
                         }
 
-                        if pending_ask_call_id.is_some()
-                            || pending_high_risk.is_some()
-                            || pending_verify_finish.is_some()
+                        if active_prompt.is_some()
                             || agent.snapshot().pause_reason.is_some()
                             || agent.snapshot().privacy_shield
                         {
@@ -2519,10 +2899,31 @@ pub async fn run_task(
                             continue;
                         }
 
-                        // ---- Engineering-layer Stagnation Auto-Planner Rescue ----
+                        // ---- Engineering-layer Stagnation Auto-Planner Rescue (P0-03 privacy-checked!) ----
                         let mut planner_rescue_note: Option<String> = None;
                         if let Some(stag_reason) = stagnation_reason {
                             if cfg.planner_enabled && stagnation.can_auto_invoke_planner(step_num) {
+                                // P0-03: check privacy BEFORE capturing or sending foreground_title to Planner!
+                                match check_privacy_gate(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id) {
+                                    Err(SafeCaptureError::PrivacyBlacklist(m)) => {
+                                        if !tool_results.is_empty() {
+                                            let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                        }
+                                        flush_unanswered_outputs!();
+                                        trigger_privacy_pause!(m);
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        if !tool_results.is_empty() {
+                                            let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                        }
+                                        flush_unanswered_outputs!();
+                                        awaiting_model = false;
+                                        continue;
+                                    }
+                                    Ok(()) => {}
+                                }
+
                                 if let Some(rt) = agent.set_planner_wait(
                                     task_id,
                                     Some("正在咨询规划模型破局…".to_string()),
@@ -2531,25 +2932,72 @@ pub async fn run_task(
                                 }
                                 update_subtitle(&app, &cfg, "正在咨询规划模型破局…");
 
-                                let rescue_b64 = match &last_post_action_jpg {
-                                    Some(j) => Some(BASE64.encode(j)),
-                                    None => capture_safe_jpeg_bytes(
-                                        &cfg,
+                                let rescue_jpg = match last_post_action_jpg.clone() {
+                                    Some(j) => Some(j),
+                                    None => match run_interruptible_future(
                                         &agent,
-                                        allow_privacy_once.load(Ordering::Acquire),
                                         task_id,
+                                        expected_rev,
+                                        capture_safe_jpeg_bytes(
+                                            &cfg,
+                                            &agent,
+                                            allow_privacy_once.load(Ordering::Acquire),
+                                            task_id,
+                                        ),
                                     )
                                     .await
-                                    .ok()
-                                    .map(|j| BASE64.encode(&j)),
+                                    {
+                                        Some(Ok(j)) => Some(j),
+                                        Some(Err(SafeCaptureError::PrivacyBlacklist(m))) => {
+                                            if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                                broadcast_runtime_state_ext(&app, &rt);
+                                            }
+                                            if !tool_results.is_empty() {
+                                                let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                            }
+                                            flush_unanswered_outputs!();
+                                            trigger_privacy_pause!(m);
+                                            continue;
+                                        }
+                                        Some(Err(SafeCaptureError::PrivacyShield | SafeCaptureError::Inactive))
+                                        | None => {
+                                            if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                                broadcast_runtime_state_ext(&app, &rt);
+                                            }
+                                            if !tool_results.is_empty() {
+                                                let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                            }
+                                            awaiting_model = false;
+                                            continue;
+                                        }
+                                        Some(Err(SafeCaptureError::Failed(_))) => None,
+                                    },
                                 };
+
+                                // Final privacy check before constructing PlannerContext (protects foreground_title)
+                                if let Err(pe) = check_privacy_gate(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id) {
+                                    if let Some(rt) = agent.set_planner_wait(task_id, None) {
+                                        broadcast_runtime_state_ext(&app, &rt);
+                                    }
+                                    if !tool_results.is_empty() {
+                                        let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                    }
+                                    flush_unanswered_outputs!();
+                                    if let SafeCaptureError::PrivacyBlacklist(m) = pe {
+                                        trigger_privacy_pause!(m);
+                                    } else {
+                                        awaiting_model = false;
+                                    }
+                                    continue;
+                                }
+
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
                                     &scratchpad,
                                     &recent_step_summaries,
                                     &format!("停滞自动救场：{stag_reason}"),
-                                    rescue_b64,
+                                    rescue_jpg.as_deref().map(|j| BASE64.encode(j)),
                                 );
 
                                 let rescue_res = run_interruptible_future(
@@ -2576,27 +3024,34 @@ pub async fn run_task(
 
                                 if let Some(out) = rescue_res {
                                     if let Some(u) = out.usage {
-                                        let _ = record_usage_only!(
+                                        let today = record_usage_only!(
                                             &cfg.planner_provider,
                                             &cfg.planner_model,
                                             u
                                         );
+                                        planner_today_cny_to_check = Some(today);
                                     }
-                                    let formatted = out.data.format_for_controller();
-                                    let short_note: String = formatted.chars().take(180).collect();
-                                    append_scratchpad(
-                                        &mut scratchpad,
-                                        &format!("- 破局建议：{short_note}"),
-                                    );
-                                    tracing::info!(
-                                        task_id = task_id,
-                                        step = step_num,
-                                        latency_ms = out.latency_ms,
-                                        "停滞自动调用 Planner 破局成功"
-                                    );
-                                    planner_rescue_note = Some(format!(
-                                        "【停滞自动破局建议（来自规划模型）】\n{formatted}\n请立即采纳上述策略更换操作路径，切勿重复旧坐标。"
-                                    ));
+                                    if let Some(advice) = out.data {
+                                        let formatted = advice.format_for_controller();
+                                        let short_note: String = formatted.chars().take(180).collect();
+                                        append_scratchpad(
+                                            &mut scratchpad,
+                                            &format!("- 破局建议：{short_note}"),
+                                        );
+                                        tracing::info!(
+                                            task_id = task_id,
+                                            step = step_num,
+                                            latency_ms = out.latency_ms,
+                                            "停滞自动调用 Planner 破局成功"
+                                        );
+                                        planner_rescue_note = Some(format!(
+                                            "【停滞自动破局建议（来自规划模型）】\n{formatted}\n请立即采纳上述策略更换操作路径，切勿重复旧坐标。"
+                                        ));
+                                    } else {
+                                        planner_rescue_note = Some(format!(
+                                            "【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
+                                        ));
+                                    }
                                 } else {
                                     planner_rescue_note = Some(format!(
                                         "【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
@@ -2610,9 +3065,36 @@ pub async fn run_task(
                             }
                         }
 
+                        // P1-04: check cost budget AFTER Planner calls before starting the next controller turn!
+                        if let Some(today_cny) = planner_today_cny_to_check {
+                            if let Some(exceed) =
+                                budget_guard.check_exceeded(total_cost_cny, today_cny)
+                            {
+                                if !tool_results.is_empty() {
+                                    let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                }
+                                flush_unanswered_outputs!();
+                                pause_for_cost_exceed!(exceed, today_cny);
+                                continue;
+                            }
+                        }
+
                         if !tool_results.is_empty() {
                             flush_unanswered_outputs!();
-                            // P1-04: Do NOT blindly drain events_rx (lifecycle events like StreamClosed/ContentFiltered must never be dropped!)
+                            // P0-03: final privacy check before sending post-action frame over the wire
+                            match check_privacy_gate(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id) {
+                                Err(SafeCaptureError::PrivacyBlacklist(m)) => {
+                                    let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                    trigger_privacy_pause!(m);
+                                    continue;
+                                }
+                                Err(_) => {
+                                    let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                    awaiting_model = false;
+                                    continue;
+                                }
+                                Ok(()) => {}
+                            }
                             let post_b64 = match last_post_action_jpg {
                                 Some(j) => BASE64.encode(&j),
                                 None => match capture_safe_jpeg_bytes(
@@ -2652,7 +3134,6 @@ pub async fn run_task(
                             if let Err(e) = session.send_tool_results(tool_results, post_b64, last_roi_b64, note, next_turn).await {
                                 tracing::warn!("回传工具结果发送失败: {e}");
                             }
-                            turn_started = Instant::now();
                             awaiting_model = true;
                             consecutive_recoverable_errors = 0;
                             desync_rebuild_count = 0;
@@ -2665,7 +3146,6 @@ pub async fn run_task(
                                     let _ = session.push_frame(b64, true).await;
                                     let next_turn = alloc_turn!();
                                     let _ = session.send_user_text(rescue, true, next_turn).await;
-                                    turn_started = Instant::now();
                                     awaiting_model = true;
                                 }
                                 Err(SafeCaptureError::PrivacyBlacklist(m)) => {
@@ -2680,16 +3160,26 @@ pub async fn run_task(
                         }
                     }
 
-                    Ok(Some(SessionEvent::TurnFinished { summary, turn })) => {
+                    Ok(Some(SessionEvent::TurnFinished { summary, turn, usage })) => {
+                        if let Some(u) = usage {
+                            let today_cny = record_usage_only!(&cfg.controller_provider, &cfg.controller_model, u);
+                            if active_prompt.is_none() && agent.snapshot().pause_reason.is_none() {
+                                if let Some(exceed) = budget_guard.check_exceeded(total_cost_cny, today_cny) {
+                                    pause_for_cost_exceed!(exceed, today_cny);
+                                    continue;
+                                }
+                            }
+                        }
                         if is_stale_turn(turn, active_turn, agent.current_revision()) {
                             tracing::debug!(
                                 task_id = task_id,
-                                event_turn = turn.turn_id,
+                                event_turn = ?turn,
                                 active_turn = active_turn.turn_id,
-                                "忽略过期回合的 TurnFinished 事件"
+                                "忽略过期或未绑定的 TurnFinished 事件"
                             );
                             continue;
                         }
+                        total_model_turns += 1;
                         tracing::info!(task_id = task_id, summary = %summary, awaiting_model = awaiting_model, nudges = consecutive_text_nudges, "模型回合结束未调用工具");
                         if !summary.is_empty() {
                             update_subtitle(&app, &cfg, &summary);
@@ -2707,7 +3197,6 @@ pub async fn run_task(
                                             true,
                                             next_turn,
                                         ).await;
-                                        turn_started = Instant::now();
                                     }
                                     Err(SafeCaptureError::PrivacyBlacklist(m)) => {
                                         trigger_privacy_pause!(m);
@@ -2720,8 +3209,7 @@ pub async fn run_task(
                                 consecutive_text_nudges = 0;
                                 awaiting_model = false;
                                 let card_id = uuid::Uuid::new_v4().to_string();
-                                pending_prompt_kind = Some("manual_pause".to_string());
-                                pending_prompt_id = Some(card_id.clone());
+                                set_active_prompt!(card_id.clone(), PendingInteraction::ManualPause);
                                 let card = UserPromptCard {
                                     id: card_id,
                                     kind: "ask_user".to_string(),
@@ -2758,7 +3246,6 @@ pub async fn run_task(
 
     hot_stream.stop();
     let _ = session.close().await;
-    // P2-02: only hide overlay if it still belongs to this task's generation
     if let Some(gen) = my_overlay_gen {
         hide_overlay_if_gen_ext(&app, &cfg, gen);
     }
@@ -2769,6 +3256,7 @@ pub async fn run_task(
         task_id = task_id,
         final_outcome = final_outcome,
         steps = step_num,
+        turns = total_model_turns,
         tokens = total_tokens,
         cost_cny = total_cost_cny,
         "任务结束"
@@ -2796,12 +3284,19 @@ pub async fn run_task(
     }
 }
 
-/// Checks whether a server turn event belongs to a superseded Revision or Turn ID (P0-01).
-fn is_stale_turn(event_turn: TurnContext, active_turn: TurnContext, current_revision: u64) -> bool {
-    if event_turn.revision == 0 && event_turn.turn_id == 0 {
-        return false;
+/// Checks whether a server turn event is unbound (`None` / `{0,0}`) or belongs to a superseded Revision or Turn ID (P0-01, P0-04).
+fn is_stale_turn(
+    event_turn: Option<TurnContext>,
+    active_turn: TurnContext,
+    current_revision: u64,
+) -> bool {
+    let Some(t) = event_turn else {
+        return true;
+    };
+    if t.revision == 0 || t.turn_id == 0 {
+        return true;
     }
-    event_turn.revision != current_revision || event_turn.turn_id != active_turn.turn_id
+    t.revision != current_revision || t.turn_id != active_turn.turn_id
 }
 
 fn append_scratchpad(scratchpad: &mut String, line: &str) {
@@ -2935,8 +3430,8 @@ fn show_high_risk_overlay(
     show_overlay_ext(app, cfg, &directive).ok().map(|(_, gen)| gen)
 }
 
-/// Runs an async future (such as an on-demand Planner HTTP call) while monitoring `agent`
-/// every 80ms so stop, human takeover, or steering aborts the wait in < 100ms.
+/// Runs an async future while checking `agent` BEFORE first poll and every 80ms so stop,
+/// human takeover, or steering aborts immediately (< 100ms) without even starting an expired HTTP request (P1-06).
 async fn run_interruptible_future<F, T>(
     agent: &Arc<AgentController>,
     task_id: u64,
@@ -2946,17 +3441,20 @@ async fn run_interruptible_future<F, T>(
 where
     F: Future<Output = T>,
 {
+    if !agent.is_active_task(task_id) || agent.current_revision() != expected_rev {
+        return None;
+    }
     tokio::pin!(fut);
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.tick().await; // consume immediate zero-delay tick
     loop {
         tokio::select! {
-            biased;
-            res = &mut fut => return Some(res),
             _ = ticker.tick() => {
                 if !agent.is_active_task(task_id) || agent.current_revision() != expected_rev {
                     return None;
                 }
             }
+            res = &mut fut => return Some(res),
         }
     }
 }
@@ -2991,9 +3489,30 @@ async fn rebuild_clean_session(
     old_hot.stop();
     let _ = old_session.close().await;
 
-    // P0-03: respect pause / privacy state BEFORE opening or sending frames on a rebuilt session
+    // P0-03: check pause / privacy state BEFORE opening the new connection
     let snap = agent.snapshot();
     if !snap.active || snap.task_id != Some(task_id) || snap.privacy_shield || snap.pause_reason.is_some() {
+        return Err(RebuildError::PrivacyShieldOrPaused);
+    }
+
+    let fresh_prompt = build_controller_system_prompt(goal, progress_notes);
+    let new_conn = open_controller_session(cfg, fresh_prompt)
+        .await
+        .map_err(RebuildError::Fatal)?;
+    let session = new_conn.session;
+    session.bind_privacy_shield_flag(agent.privacy_shield_flag());
+    let events_rx = new_conn.events;
+
+    // P0-03: RE-CHECK task, revision, pause, and privacy AFTER the multi-second WS handshake
+    // before capturing or transmitting ANY pixels on the new connection!
+    let snap_after = agent.snapshot();
+    if !snap_after.active
+        || snap_after.task_id != Some(task_id)
+        || snap_after.privacy_shield
+        || snap_after.pause_reason.is_some()
+        || agent.current_revision() != turn.revision
+    {
+        let _ = session.close().await;
         return Err(RebuildError::PrivacyShieldOrPaused);
     }
 
@@ -3007,22 +3526,19 @@ async fn rebuild_clean_session(
     {
         Ok(j) => j,
         Err(SafeCaptureError::PrivacyBlacklist(m)) => {
+            let _ = session.close().await;
             return Err(RebuildError::PrivacyBlacklist(m));
         }
         Err(SafeCaptureError::PrivacyShield | SafeCaptureError::Inactive) => {
+            let _ = session.close().await;
             return Err(RebuildError::PrivacyShieldOrPaused);
         }
         Err(SafeCaptureError::Failed(e)) => {
-            return Err(RebuildError::Fatal(format!("重连前采屏失败: {e}")));
+            let _ = session.close().await;
+            return Err(RebuildError::Fatal(format!("重连后采屏失败: {e}")));
         }
     };
 
-    let fresh_prompt = build_controller_system_prompt(goal, progress_notes);
-    let new_conn = open_controller_session(cfg, fresh_prompt)
-        .await
-        .map_err(RebuildError::Fatal)?;
-    let session = new_conn.session;
-    let events_rx = new_conn.events;
     let mut hot_stream = spawn_hot_stream(
         session.clone(),
         cfg.clone(),
@@ -3034,7 +3550,6 @@ async fn rebuild_clean_session(
 
     let b64 = BASE64.encode(&fresh_jpg);
     if let Err(e) = session.push_frame(b64, true).await {
-        // P1-06: explicitly clean up newly created hot_stream & session on failure
         hot_stream.stop();
         let _ = session.close().await;
         return Err(RebuildError::Fatal(e));
@@ -3057,7 +3572,7 @@ async fn await_pause_on_timeout(
         id: card_id.clone(),
         kind: "ask_user".to_string(),
         title: "模型响应超时（已暂停保护任务）".to_string(),
-        detail: "当前网络/模型服务连续 20 秒无响应。可点「重试继续」重新连接，或直接输入新指令纠偏。".to_string(),
+        detail: "当前网络/模型服务连续无响应。可点「重试继续」重新连接，或直接输入新指令纠偏。".to_string(),
         risk_level: "medium".to_string(),
         options: vec![
             UserPromptOption { id: "stop".to_string(), label: "停止任务".to_string(), style: "secondary".to_string() },
@@ -3094,34 +3609,117 @@ fn update_subtitle(app: &AppHandle, cfg: &AppConfig, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::privilege::{ForegroundWindowInfo, WindowRect};
 
     #[test]
-    fn stale_turn_fence_rejects_old_revision_and_old_turn_id() {
+    fn stale_turn_fence_rejects_none_zero_and_mismatched_turns() {
         let active = TurnContext {
             revision: 12,
             turn_id: 4,
         };
         // Exact match -> allowed
-        assert!(!is_stale_turn(active, active, 12));
+        assert!(!is_stale_turn(Some(active), active, 12));
+        // P0-04: unbound None or {0,0} MUST be rejected!
+        assert!(is_stale_turn(None, active, 12));
+        assert!(is_stale_turn(Some(TurnContext::default()), active, 12));
         // Old revision arriving after steer -> REJECTED (P0-01)
         assert!(is_stale_turn(
-            TurnContext {
+            Some(TurnContext {
                 revision: 10,
                 turn_id: 3
-            },
+            }),
             active,
             12
         ));
         // Same revision but older turn_id -> REJECTED
         assert!(is_stale_turn(
-            TurnContext {
+            Some(TurnContext {
                 revision: 12,
                 turn_id: 3
-            },
+            }),
             active,
             12
         ));
         // Revision bumped since turn started -> REJECTED
-        assert!(is_stale_turn(active, active, 13));
+        assert!(is_stale_turn(Some(active), active, 13));
+    }
+
+    #[test]
+    fn high_risk_target_verification_blocks_switched_window_or_changed_button() {
+        let hr = PendingHighRisk {
+            call_id: "c1".to_string(),
+            action: Action::Click {
+                x: 500.0,
+                y: 500.0,
+                button: "left".to_string(),
+                clicks: 1,
+            },
+            reason: "点击支付".to_string(),
+            hit: HighRiskHit {
+                category: crate::agent::guard::HighRiskCategory::Payment,
+                title: "支付确认".to_string(),
+                detail: "test".to_string(),
+                target_label: "支付".to_string(),
+            },
+            paused_at: Instant::now(),
+            paused_revision: 5,
+            paused_interruption_seq: 2,
+            target_hwnd: Some(1001),
+            target_exe: "chrome.exe".to_string(),
+            target_uia: Some(ElementInfo {
+                name: "提交订单".to_string(),
+                automation_id: "pay-btn".to_string(),
+                control_type_name: "Button".to_string(),
+            }),
+            model_note: String::new(),
+        };
+
+        let same_win = ForegroundWindowInfo {
+            hwnd: 1001,
+            pid: 1,
+            title: "收银台".to_string(),
+            exe_name: "chrome.exe".to_string(),
+            rect: WindowRect { x: 0, y: 0, width: 1000, height: 800 },
+            is_elevated: false,
+        };
+        let other_win = ForegroundWindowInfo {
+            hwnd: 2002,
+            pid: 2,
+            title: "微信".to_string(),
+            exe_name: "WeChat.exe".to_string(),
+            rect: WindowRect { x: 0, y: 0, width: 1000, height: 800 },
+            is_elevated: false,
+        };
+        let same_btn = ElementInfo {
+            name: "提交订单".to_string(),
+            automation_id: "pay-btn".to_string(),
+            control_type_name: "Button".to_string(),
+        };
+        let diff_btn = ElementInfo {
+            name: "删除全部".to_string(),
+            automation_id: "del-btn".to_string(),
+            control_type_name: "Button".to_string(),
+        };
+
+        // Matching window + matching UIA button -> allowed
+        assert!(high_risk_target_still_matches(&hr, Some(&same_win), Some(&same_btn)));
+        // P0-01: user switched to Window B during confirmation -> BLOCKED!
+        assert!(!high_risk_target_still_matches(&hr, Some(&other_win), Some(&same_btn)));
+        // Same window, different element under coordinates (e.g. switched tab/scrolled) -> BLOCKED!
+        assert!(!high_risk_target_still_matches(&hr, Some(&same_win), Some(&diff_btn)));
+        assert!(!high_risk_target_still_matches(&hr, Some(&same_win), None));
+    }
+
+    #[test]
+    fn settle_replaced_prompt_never_drops_superseded_call_id() {
+        let mut unanswered = Vec::new();
+        let replaced = Some(ActivePrompt {
+            id: "p1".to_string(),
+            kind: PendingInteraction::AskUser {
+                call_id: "call_ask_1".to_string(),
+            },
+        });
+        settle_replaced_prompt(replaced, &mut unanswered);
+        assert_eq!(unanswered, vec!["call_ask_1".to_string()]);
     }
 }

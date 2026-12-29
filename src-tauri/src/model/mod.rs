@@ -166,7 +166,10 @@ pub enum SessionEvent {
     ToolCallsBatch {
         calls: Vec<ProposedToolCall>,
         model_note: String,
-        turn: TurnContext,
+        /// `None` if server response could not be bound to a locally issued turn (P0-04).
+        turn: Option<TurnContext>,
+        /// Usage atomically attached to this `response.done` (P1-05).
+        usage: Option<TokenUsage>,
     },
     MalformedAction {
         call_id: String,
@@ -175,11 +178,13 @@ pub enum SessionEvent {
         /// Sibling `call_id`s from the same server response that must still receive
         /// cancellation outputs so function-call history never leaks unanswered IDs.
         sibling_call_ids: Vec<String>,
-        turn: TurnContext,
+        turn: Option<TurnContext>,
+        usage: Option<TokenUsage>,
     },
     TurnFinished {
         summary: String,
-        turn: TurnContext,
+        turn: Option<TurnContext>,
+        usage: Option<TokenUsage>,
     },
     Usage(TokenUsage),
     ContentFiltered {

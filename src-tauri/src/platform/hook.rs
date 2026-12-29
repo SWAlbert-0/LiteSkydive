@@ -309,6 +309,7 @@ fn fallback_esc_poll_loop(ctrl: Arc<HookControl>) {
             if last_press_ms != 0 && t.saturating_sub(last_press_ms) <= DOUBLE_ESC_WINDOW_MS {
                 last_press_ms = 0;
                 ctrl.esc_pairs.fetch_add(1, Ordering::Relaxed);
+                HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
                 release_all_held_keys();
                 let _ = ctrl
                     .tx

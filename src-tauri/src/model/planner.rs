@@ -110,7 +110,8 @@ pub struct VerifyResult {
 
 #[derive(Debug, Clone)]
 pub struct PlannerCallOutcome<T> {
-    pub data: T,
+    /// `None` if JSON parsing failed while HTTP call still succeeded (so `usage` can still be accounted, P1-04).
+    pub data: Option<T>,
     pub usage: Option<TokenUsage>,
     pub latency_ms: u64,
     pub used_vision: bool,
@@ -223,27 +224,31 @@ pub fn build_planner_request_body(
     body
 }
 
-/// Detects HTTP 400 responses indicating the target model does not accept image/vision inputs.
+/// Detects HTTP 400/422 responses specifically indicating the target model does not accept image/vision inputs.
+/// Avoids matching unrelated parameter errors like `"does not support parameter reasoning_effort"` (P2-02).
 pub fn is_vision_unsupported_error(status_code: u16, body: &str) -> bool {
     if status_code != 400 && status_code != 422 {
         return false;
     }
     let lower = body.to_ascii_lowercase();
-    lower.contains("image")
+    let mentions_media = lower.contains("image_url")
+        || lower.contains("image")
         || lower.contains("vision")
         || lower.contains("modality")
         || lower.contains("multimodal")
-        || lower.contains("image_url")
-        || lower.contains("content must be a string")
-        || lower.contains("does not support")
         || lower.contains("unsupported media")
+        || lower.contains("content must be a string");
+    mentions_media
 }
 
 /// Extracts the first balanced JSON object `{...}` from a model reply, tolerating markdown
-/// ```` ```json ... ``` ```` code fences, `<think>...</think>` blocks, and surrounding prose.
+/// ```` ```json ... ``` ```` code fences, closed `<think>...</think>` blocks, and surrounding prose.
+/// Rejects unclosed `<think>` blocks so preliminary hypotheses are never mistaken for final verdicts (P2-04).
 pub fn extract_first_json_object(raw: &str) -> Option<&str> {
-    // Skip any leading `<think>...</think>` reasoning block if closed
-    let search_slice = if let Some(close_idx) = raw.find("</think>") {
+    let search_slice = if let Some(open_idx) = raw.find("<think>") {
+        let close_idx = raw[open_idx..].find("</think>")?;
+        &raw[open_idx + close_idx + "</think>".len()..]
+    } else if let Some(close_idx) = raw.find("</think>") {
         &raw[close_idx + "</think>".len()..]
     } else {
         raw
@@ -319,14 +324,10 @@ fn find_planner_provider<'a>(cfg: &'a AppConfig) -> Option<&'a ProviderProfile> 
     Some(provider)
 }
 
-fn cap_screenshot_b64(b64: &str) -> String {
-    if let Ok(bytes) = BASE64.decode(b64) {
-        if bytes.len() <= 180_000 {
-            return b64.to_string();
-        }
-        return BASE64.encode(ensure_jpeg_within_limit(&bytes));
-    }
-    b64.to_string()
+fn cap_screenshot_b64(b64: &str) -> Option<String> {
+    let bytes = BASE64.decode(b64).ok()?;
+    let capped = ensure_jpeg_within_limit(&bytes).ok()?;
+    Some(BASE64.encode(capped))
 }
 
 fn extract_assistant_text(resp_json: &Value) -> Option<String> {
@@ -388,14 +389,27 @@ async fn execute_planner_call<T: DeserializeOwned>(
     let api_key = provider.api_key.trim().to_string();
     let provider_id = provider.id.clone();
 
-    let capped_image = screenshot_jpeg_b64
+    let raw_image = screenshot_jpeg_b64
         .filter(|s| !s.trim().is_empty())
-        .map(cap_screenshot_b64);
-    let initial_use_vision =
-        capped_image.is_some() && model_supports_vision(&provider_id, &model);
+        .map(|s| s.to_string());
+    let model_wants_vision = model_supports_vision(&provider_id, &model);
 
+    // P1-06: start hard 7s deadline BEFORE JPEG re-compression and offload compression to spawn_blocking
     let started = Instant::now();
     let fut = async {
+        let capped_image = if model_wants_vision {
+            match raw_image {
+                Some(img_b64) => tokio::task::spawn_blocking(move || cap_screenshot_b64(&img_b64))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let initial_use_vision = capped_image.is_some();
+
         let client = planner_http_client();
         let mut use_vision = initial_use_vision;
 
@@ -468,16 +482,15 @@ async fn execute_planner_call<T: DeserializeOwned>(
                 }
             };
 
-            let assistant_text = extract_assistant_text(&resp_json)?;
             let usage = extract_usage(&resp_json);
-            let parsed = match parse_planner_json::<T>(&assistant_text) {
-                Some(data) => data,
-                None => {
+            let parsed = extract_assistant_text(&resp_json).and_then(|assistant_text| {
+                let res = parse_planner_json::<T>(&assistant_text);
+                if res.is_none() {
                     let preview: String = assistant_text.chars().take(200).collect();
-                    tracing::warn!(preview = %preview, "Planner JSON 输出解析失败，降级忽略");
-                    return None;
+                    tracing::warn!(preview = %preview, "Planner JSON 输出解析失败，降级忽略（仍保留费用统计）");
                 }
-            };
+                res
+            });
 
             return Some(PlannerCallOutcome {
                 data: parsed,
@@ -616,6 +629,9 @@ mod tests {
         assert!(parse_planner_json::<VerifyResult>("抱歉，我无法判断。").is_none());
         assert!(parse_planner_json::<VerifyResult>("{\"verdict\":\"unknown_state\"}").is_none());
         assert!(parse_planner_json::<PlannerAdvice>("{broken json").is_none());
+        // P2-04: unclosed <think> hypothesis must NOT be parsed as final verdict
+        let unclosed_think = "<think>先假设完成：{\"verdict\":\"completed\",\"reason\":\"初步假设\"} 还要再确认";
+        assert!(parse_planner_json::<VerifyResult>(unclosed_think).is_none());
     }
 
     #[test]
@@ -693,5 +709,10 @@ mod tests {
         ));
         assert!(!is_vision_unsupported_error(500, "image server error"));
         assert!(!is_vision_unsupported_error(400, "invalid api key"));
+        // P2-02: unrelated parameter error must NOT trigger vision fallback
+        assert!(!is_vision_unsupported_error(
+            400,
+            r#"{"error":{"message":"This model does not support parameter reasoning_effort"}}"#
+        ));
     }
 }
