@@ -31,6 +31,7 @@ enum OutboundCmd {
     /// Only deliver pending tool outputs (no commit, no response.create).
     DeliverOutputsOnly(Vec<ToolResultPayload>),
     Cancel,
+    SessionUpdate(Value),
     Close,
 }
 
@@ -201,6 +202,9 @@ impl QwenRealtimeSession {
                 "modalities": ["text"],
                 "instructions": system_prompt,
                 "turn_detection": Value::Null,
+                // Pure-text desktop mode uses silent audio anchors only — disable server ASR
+                // to avoid wasting server transcription turns and turn-queue slots.
+                "input_audio_transcription": Value::Null,
                 "tools": qwen_tool_definitions(),
                 "tool_choice": "auto",
                 "max_tokens": 4096
@@ -299,7 +303,7 @@ impl QwenRealtimeSession {
                             };
                             let mut all_outputs = std::mem::take(&mut pending_pre_outputs);
                             all_outputs.extend(tool_outputs);
-                            tracing::info!(target: "qwen_wire", "FLUSH StartTurn: {} tool_outputs, has_visual={}, cancel_expired={}", all_outputs.len(), visual_b64.is_some(), cancel_expired);
+                            tracing::debug!(target: "qwen_wire", "FLUSH StartTurn: {} tool_outputs, has_visual={}, cancel_expired={}", all_outputs.len(), visual_b64.is_some(), cancel_expired);
                             let mut send_ok = true;
                             for tr in all_outputs {
                                 let payload = json!({
@@ -397,6 +401,9 @@ impl QwenRealtimeSession {
                                 // Also suppress any already-queued turn on explicit user pause
                                 pending_turn = None;
                             }
+                            Some(OutboundCmd::SessionUpdate(val)) => {
+                                let _ = send_raw(&mut ws_sink, val.to_string()).await;
+                            }
                             Some(OutboundCmd::Close) | None => {
                                 let _ = ws_sink.close().await;
                                 break;
@@ -445,7 +452,7 @@ impl QwenRealtimeSession {
                                     } else if t == "response.function_call_arguments.done" {
                                         val.get("name").and_then(|s| s.as_str()).unwrap_or("")
                                     } else { "" };
-                                    tracing::info!(target: "qwen_wire", "RECV {} ({}) id={}", t, extra, val.get("event_id").and_then(|e| e.as_str()).unwrap_or(""));
+                                    tracing::debug!(target: "qwen_wire", "RECV {} ({}) id={}", t, extra, val.get("event_id").and_then(|e| e.as_str()).unwrap_or(""));
                                 }
                                 _ => {}
                             }
@@ -585,6 +592,25 @@ impl ModelSession for QwenRealtimeSession {
             return Ok(());
         }
         let _ = self.cmd_tx.send(OutboundCmd::Cancel);
+        Ok(())
+    }
+
+    async fn set_transcription_enabled(&self, enabled: bool) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("WebSocket 会话已关闭".to_string());
+        }
+        let value = if enabled {
+            json!({ "model": "qwen3-asr-flash-realtime" })
+        } else {
+            Value::Null
+        };
+        let update = json!({
+            "type": "session.update",
+            "session": { "input_audio_transcription": value }
+        });
+        self.cmd_tx
+            .send(OutboundCmd::SessionUpdate(update))
+            .map_err(|_| "更新音频转录配置失败：通道已关闭".to_string())?;
         Ok(())
     }
 

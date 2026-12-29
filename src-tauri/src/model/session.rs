@@ -41,6 +41,13 @@ pub trait ModelSession: Send + Sync {
     /// Cancels any in-flight model generation immediately (Revision fencing / emergency stop).
     async fn interrupt(&self) -> Result<(), String>;
 
+    /// Dynamically toggles server-side audio transcription (ASR) without reconnecting.
+    /// - Text-only mode (default): `false` (avoid wasting server ASR turns on silent audio anchors).
+    /// - Future microphone voice mode: dynamically enable when live transcript UI captions are needed.
+    async fn set_transcription_enabled(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Cleanly shuts down the underlying transport.
     async fn close(&self) -> Result<(), String>;
 }
