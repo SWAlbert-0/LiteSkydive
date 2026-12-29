@@ -18,7 +18,13 @@
   - 自适应 `wait` 与动作后稳定采样（前景窗口切换快速通道 + 像素稳定检测）；
   - 双光标轨迹模式配置开关（`visual_lead` 视觉先行 / `sync_parallel` 同步双驱动，默认 `visual_lead`，在设置页「悬浮层外观」可调）；
   - 模型无关本地轨迹导出（`traces/<task-id>/{meta.json,trace.jsonl,frames/}`）与 Token/费用统计面板。
-- **M3 状态**：Antigravity 接手开发，分支 `feat/m3-safety-planner`（用户已向 Antigravity 提供了完整 M3 开发提示词，包含 Planner、完成核验、双信号高危确认、预算护栏要求）。`main` 当前也在 `7770ab9`。
+- **M3 已完成**：Git 标签 `milestone-m3`（commit `f094d00`），已合入 `main`。
+  - 按需 Planner（控时 7s 硬超时、自动多模态/纯文本降级、`consult_planner` 原语与停滞自动救场）；
+  - 条件式完成核验（1~2 步稳态直通、5 态判定、防死循环上限转人工确认）；
+  - Win32 UIA 单点查询（独立 MTA 线程 + 18ms 超时 + 三态结果）与双信号高危确认栅栏（支付/删文件/发消息/终端高危命令，审批绑定不可变 Revision + 目标窗口/标题/UIA + 外部物理活动检测）；
+  - 单任务/单日费用预算熔断与回合/咨询次数上限；
+  - 完整收口两轮 GPT 6.3 独立 Code Review 意见（严格 `Option<TurnContext>` + `response.id` 绑定、实时隐私断流、Hook 原子取消、统一 `ActivePrompt` 状态机、两段式 + 绝对截止超时、内部 JPEG `≤180KB` / WS 帧 `≤260KB` 硬限制），实机验收通过。
+- **M4 待启动**：计划从 `main` 切 `feat/m4-memory-usage`（实施前已在 `docs/DESIGN.md` V1.1 完成记忆体系设计升级，M4 能力目前为设计目标与待实施内容）。
 
 ---
 
@@ -27,7 +33,7 @@
 1. **Qwen-Omni Realtime 协议铁律**（官方文档 `client-events` 实测确认）：
    - `session.tools` 是嵌套格式 `{type:"function", function:{name, description, parameters}}`，不是 OpenAI 扁平格式；`session.update` 后须等服务端 `session.updated` 再发输入。
    - `input_image_buffer.append` 前必须至少发过一次 `input_audio_buffer.append`；图像随 `input_audio_buffer.commit` 一起提交（Manual 模式）；空音频缓冲区 commit 会报错，所以我们用 **400ms PCM16 静音（12,800 字节）** 作锚点。
-   - 单帧 WebSocket 消息上限 **262144 字节**（图片编码后须 ≤190KB 原始字节，`ensure_jpeg_within_limit` 已兜底）。
+   - 单帧 WebSocket 消息服务端上限 **262,144 字节**（协议侧建议原始图片 ≤190KB；M3 工程内部已收紧为 **`≤180KB` JPEG 原始字节** 与 **`≤260KB` WS 帧**双重硬限制，`ensure_jpeg_within_limit` 已兜底）。
    - Qwen 未 commit 的图像帧模型看不到；因此热流只刷新本地缓存槽 `push_frame`，在发起回合/回传工具结果时才 commit 最新新鲜帧。
    - `response.cancel` 没有活跃响应时会返回服务端 error（已做良性过滤）；服务端 `response.created` 偶发排队可达 ~4.9s，所以超时预算不能设 5s（现为 10s + 换干净会话恢复）。
    - 纯文字模式 `input_audio_transcription: null` 后，回合耗时实测从 ~2.1s 降到 **0.73–1.0s**，且消除了无打断下的 `Turn queue overflow`。
@@ -46,7 +52,7 @@
 ## 三、环境与运行注意事项
 
 - **Node / 包管理**：使用 `npm`（已生成并提交 `package-lock.json`）。构建命令：`npm run build`（`tsc && vite build`）。
-- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M2 基线 **22 个测试全过，0 warning**）。
+- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M3 合入基线为 **44 个测试全过，0 warning**）。
 - **开发启动**：推荐用户在**自己的 PowerShell 终端**运行 `npm run tauri dev`。在 Claude Code 后台任务里跑容易因系统内存不足被后台空闲回收机制杀掉。
 - **NTFS 权限坑（已清理但需防复发）**：父目录 `D:\Dev\Projects\Personal` 曾被 Codex Windows 沙箱写入 `Low Mandatory Level` 继承标签，导致编译出的 `liteskydive.exe` 被系统强制低完整性运行（WebView2 `os error 5` / `0x8000FFFF`、无法注入输入）。已用管理员 PowerShell `icacls /reset` 清理，当前项目为正常 `Medium` 完整性。**不要再用会改写 ACL 的沙箱跑该项目**；GPT 6.3 只以只读方式审查代码。
 - **代理网络**：本机运行 Clash Verge（TUN + fake-IP `198.18.x.x`，系统代理 `127.0.0.1:7897`），已做对照测试确认 `dashscope.aliyuncs.com` 经代理和直连都 ~1s/回合正常，无需绕过。
@@ -63,7 +69,7 @@
 ## 四、协作模式交接（重要）
 
 - **原协作约定**：模式 A（主写 + GPT 6.3 独立审查官）。本会话原为主写，**现将会话主写职责整体移交给 Antigravity**。
-- **接下来请按单一写入者原则推进**：
-  1. 用户已把 M2 Code Review 提示词交给 **GPT 6.3**（只读审查 `milestone-m1..milestone-m2`，不会改文件）。Antigravity 继续按 M3 提示词在 `feat/m3-safety-planner` 上开发。
-  2. 当 GPT 6.3 返回 M2 审查意见后，由用户决定何时由 **Antigravity 统一核验修复**（建议单独开 `fix/m2-review-followups` 分支基于 `milestone-m2` 修，验证后与 M3 分支合并，避免一边写 M3 一边改主干造成冲突），**全程保持单一时间只有一个写入者改代码**。
-  3. 后续里程碑按 `docs/DESIGN.md` 第七节 M3 → M4（三层记忆、异步剪枝蒸馏、UI 改版自愈与健康度降级/隔离、完整用量统计）→ M5（MiniCPM-o `fc_duplex` 全双工接入与对比调优、安装包体验收口）推进。
+- **接下来推进节奏（单一写入者原则）**：
+  1. 保持单一写入者（Antigravity 编码实现，GPT 6.3 只读审查 `git diff`）；
+  2. 从 `main`（`milestone-m3`）切 `feat/m4-memory-usage`，按 `docs/DESIGN.md`（V1.1）第六章与第七节分阶段推进 **M4**（M4.1 存储结构与并发保护 → M4.2 分层召回与采纳追踪 → M4.3 Learner 即时学、自然语言主动管理与偏好 → M4.4 失败归因与两级 Session Bypass 自愈 → M4.5 轻量 Dreaming 与防复活调度 → M4.6 极简三标签页记忆管理 UI 与完整用量面板）；
+  3. M4 审查收口并实机验收合入后，进入 **M5**（MiniCPM-o `fc_duplex` 全双工接入与对比调优、安装包体验收口）。
