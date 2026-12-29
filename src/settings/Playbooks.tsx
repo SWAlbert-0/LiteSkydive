@@ -57,9 +57,9 @@ type WorkflowEntry = {
   enabled: boolean;
 };
 
-const lines = (value: string) => value.split("\n").map(s => s.trim()).filter(Boolean);
+const lines = (value: string) => value.split("\n").map((s) => s.trim()).filter(Boolean);
 const csvOrLines = (value: string) =>
-  value.split(/[\n,，]+/).map(s => s.trim()).filter(Boolean);
+  value.split(/[\n,，]+/).map((s) => s.trim()).filter(Boolean);
 
 function healthBadge(meta?: MemoryMeta): { label: string; tone: "warn" | "err" } | null {
   const status = meta?.status ?? "active";
@@ -85,6 +85,7 @@ export function Playbooks() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(true);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [creatingWf, setCreatingWf] = useState(false);
 
   async function refreshAll() {
@@ -98,6 +99,7 @@ export function Playbooks() {
       setWorkflows(nextWfs);
       setStatus("");
       setDeleting(null);
+      setConfirmClearAll(false);
     } catch (error) {
       setStatus(String(error));
     } finally {
@@ -110,7 +112,6 @@ export function Playbooks() {
     try {
       const next = await invoke<Books>("update_playbook", {
         key,
-        original: books[key],
         replacement: replacement ?? null,
       });
       setBooks(next);
@@ -136,10 +137,10 @@ export function Playbooks() {
     }
   }
 
-  async function saveWorkflow(original: WorkflowEntry | null, workflow: WorkflowEntry) {
+  async function saveWorkflow(workflow: WorkflowEntry) {
     setBusy(true);
     try {
-      const next = await invoke<WorkflowEntry[]>("save_workflow", { original, workflow });
+      const next = await invoke<WorkflowEntry[]>("save_workflow", { workflow });
       setWorkflows(next);
       setCreatingWf(false);
       setStatus("工作流已保存，下次匹配触发词生效");
@@ -150,13 +151,28 @@ export function Playbooks() {
     }
   }
 
-  async function removeWorkflow(original: WorkflowEntry) {
+  async function removeWorkflow(wf: WorkflowEntry) {
     setBusy(true);
     try {
-      const next = await invoke<WorkflowEntry[]>("delete_workflow", { original });
+      const next = await invoke<WorkflowEntry[]>("delete_workflow", { id: wf.id });
       setWorkflows(next);
       setDeleting(null);
-      setStatus(`已删除工作流「${original.title}」`);
+      setStatus(`已删除工作流「${wf.title}」`);
+    } catch (error) {
+      setStatus(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearAllMemory() {
+    setBusy(true);
+    try {
+      await invoke("clear_all_memory");
+      setBooks({});
+      setWorkflows([]);
+      setConfirmClearAll(false);
+      setStatus("已清空全部应用记忆与跨应用工作流");
     } catch (error) {
       setStatus(String(error));
     } finally {
@@ -175,7 +191,7 @@ export function Playbooks() {
       <div className="page-header">
         <h1 className="page-title">应用记忆与工作流</h1>
         <p className="page-desc">
-          单应用记忆支持中英文别名、非宿主进程锚点与连续失败自动降权；工作流独立保存在 workflows.json，支持后台自蒸馏沉淀与界面改版自动自愈。
+          单应用记忆支持中英文别名、非宿主进程锚点与连续失败自动降权；工作流保存在 workflows.json，支持后台异步蒸馏、界面改版自动自愈与一键清空。
         </p>
       </div>
 
@@ -221,12 +237,43 @@ export function Playbooks() {
             <RefreshCw size={13} />
             <span>刷新</span>
           </button>
+          {(appEntries.length > 0 || workflows.length > 0) &&
+            (confirmClearAll ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busy}
+                  onClick={handleClearAllMemory}
+                >
+                  确认清空全部
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setConfirmClearAll(false)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={busy}
+                onClick={() => setConfirmClearAll(true)}
+                title="清空全部应用记忆与工作流"
+              >
+                <Trash2 size={13} />
+                <span>一键清空</span>
+              </button>
+            ))}
           {section === "workflows" && (
             <button
               type="button"
               className={`btn ${creatingWf ? "" : "btn-primary"}`}
               disabled={busy}
-              onClick={() => setCreatingWf(v => !v)}
+              onClick={() => setCreatingWf((v) => !v)}
             >
               <Plus size={14} />
               <span>{creatingWf ? "取消新建" : "新建工作流"}</span>
@@ -250,7 +297,7 @@ export function Playbooks() {
               </div>
               <div className="memory-empty-title">暂无单应用记忆</div>
               <p className="memory-empty-desc">
-                完成任意桌面任务后，系统会自动总结对应应用的快捷键、操作路径与非宿主进程锚点，下次执行同类任务自动加速。
+                完成任意多步桌面任务后，系统会在后台自动总结对应应用的快捷键、操作路径与非宿主进程锚点（命中隐私黑名单的任务绝不学习）。
               </p>
             </div>
           ) : (
@@ -279,7 +326,7 @@ export function Playbooks() {
                     <form
                       className="memory-form"
                       key={JSON.stringify(entry)}
-                      onSubmit={e => {
+                      onSubmit={(e) => {
                         e.preventDefault();
                         const form = new FormData(e.currentTarget);
                         void requestBook(key, {
@@ -398,10 +445,10 @@ export function Playbooks() {
             <div className="memory-card" style={{ marginBottom: 14 }}>
               <form
                 className="memory-form create-panel"
-                onSubmit={e => {
+                onSubmit={(e) => {
                   e.preventDefault();
                   const form = new FormData(e.currentTarget);
-                  void saveWorkflow(null, {
+                  void saveWorkflow({
                     id: "",
                     title: String(form.get("title") ?? "").trim(),
                     triggers: csvOrLines(String(form.get("triggers") ?? "")),
@@ -509,7 +556,7 @@ export function Playbooks() {
 
           {workflows.length > 0 && (
             <div className="memory-list">
-              {workflows.map(wf => (
+              {workflows.map((wf) => (
                 <details className="memory-card" key={wf.id}>
                   <summary>
                     <div className="memory-summary-left">
@@ -535,10 +582,10 @@ export function Playbooks() {
                   <form
                     className="memory-form"
                     key={JSON.stringify(wf)}
-                    onSubmit={e => {
+                    onSubmit={(e) => {
                       e.preventDefault();
                       const form = new FormData(e.currentTarget);
-                      void saveWorkflow(wf, {
+                      void saveWorkflow({
                         ...wf,
                         id: wf.id,
                         title: String(form.get("title") ?? "").trim(),

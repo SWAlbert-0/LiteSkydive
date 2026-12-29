@@ -9,38 +9,25 @@ export interface ProviderProfile {
 }
 
 export interface AppConfig {
-  provider: string;
-  workspaceId: string;
-  apiHost: string;
-  openaiCompatibleBase: string;
-  apiKey: string;
   providers: ProviderProfile[];
-  executionEngine: "realtime_stream" | "http_vlm" | string;
-  realtimeProvider: string;
-  realtimeModel: string;
-  realtimeVoice: string;
-  plannerEnabled: boolean;
-  visionEnabled: boolean;
-  autoLearning: boolean;
-  voiceDisabled: boolean;
-  muteVoice: boolean;
-  fastEyeProvider: string;
-  fastEyeModel: string;
-  deepPlannerProvider: string;
-  deepPlannerModel: string;
-  speedTier: "eco" | "balanced" | "fastest" | string;
 
+  controllerProvider: string;
+  controllerModel: string;
+  plannerEnabled: boolean;
+  plannerProvider: string;
+  plannerModel: string;
+  autoLearning: boolean;
+
+  captureMonitor: string;
+  captureMaxWidth: number;
   idleFps: number;
   activeFps: number;
-  captureMaxWidth: number;
   excludeOverlayFromCapture: boolean;
-  captureMonitor?: string;
 
   wakeShortcut: string;
   doubleEscEmergencyStop: boolean;
   physicalMouseOverride: boolean;
   takeoverIdleMs: number;
-  vadMode: "semantic_vad" | "server_vad" | string;
 
   cursorColor: string;
   showEdgeGlow: boolean;
@@ -52,13 +39,27 @@ export interface AppConfig {
   confirmPayment: boolean;
   confirmTerminalCmd: boolean;
   privacyBlacklist: string[];
+  maxStepsPerTask: number;
+  maxTaskCostCny: number;
+  maxDailyCostCny: number;
+
+  traceRecordingEnabled: boolean;
+  maxStoredTraces: number;
 }
 
-export interface ActionConfirmation {
+export interface UserPromptOption {
   id: string;
+  label: string;
+  style?: "primary" | "secondary" | "danger" | string;
+}
+
+export interface UserPromptCard {
+  id: string;
+  kind: "confirmation" | "privacy" | "content_filter" | "budget" | "ask_user" | string;
   title: string;
   detail: string;
-  riskLevel: "high" | "medium" | string;
+  riskLevel: "high" | "medium" | "info" | string;
+  options: UserPromptOption[];
 }
 
 export interface TaskStepLog {
@@ -72,19 +73,27 @@ export interface TaskStepLog {
 export interface RuntimeState {
   active: boolean;
   taskId: number | null;
+  revision: number;
   stopGeneration: number;
-  pauseReason: "typing" | "voice" | "mouse" | "manual" | null;
-  voiceActive: boolean;
+  pauseReason:
+    | "typing"
+    | "mouse"
+    | "manual"
+    | "privacy"
+    | "confirmation"
+    | "content_filter"
+    | "budget"
+    | null;
   commandBarOpen: boolean;
   isElevated: boolean;
   restrictedInput: boolean;
-  mode: "agent" | "guide" | string;
   privacyShield: boolean;
   currentTask: string | null;
-  lastOutcome?: string | null;
+  lastOutcome: "completed" | "failed" | "stopped" | "blocked" | null;
   statusMessage: string;
+  plannerWaitMessage: string | null;
   lastSteps: TaskStepLog[];
-  pendingConfirmation: ActionConfirmation | null;
+  pendingPrompt: UserPromptCard | null;
 }
 
 export interface HighlightBox {
@@ -108,7 +117,6 @@ export interface CursorTrail {
 
 export interface OverlayDirective {
   active: boolean;
-  mode: string;
   cursorX: number | null;
   cursorY: number | null;
   cursorTrail?: CursorTrail | null;
@@ -121,14 +129,16 @@ export interface OverlayDirective {
   opacity: number;
 }
 
+export interface PointerCompletedPayload {
+  trail: CursorTrail;
+  clickRipple: boolean;
+}
+
 export interface ConnectionTestResult {
   ok: boolean;
   latencyMs: number;
   modelsCount: number;
   models: string[];
-  hasRealtimeOmni: boolean;
-  hasFastEye: boolean;
-  hasDeepPlanner: boolean;
   message: string;
 }
 
@@ -143,20 +153,32 @@ export interface MonitorInfo {
 }
 
 export interface CaptureResult {
-  screenX?: number;
-  screenY?: number;
+  screenX: number;
+  screenY: number;
   screenWidth: number;
   screenHeight: number;
   outputWidth: number;
   outputHeight: number;
   captureMs: number;
   encodeMs: number;
+  backend: string;
   dataUrl: string;
 }
 
 export interface HookSignal {
   kind: string;
   detail: string;
+}
+
+export interface HookStatusSnapshot {
+  keyboardRegistered: boolean;
+  mouseRegistered: boolean;
+  escPresses: number;
+  escPairs: number;
+  escPolled: number;
+  escHandled: number;
+  moveReceipts: number;
+  clickReceipts: number;
 }
 
 export interface ModelUsageBucket {

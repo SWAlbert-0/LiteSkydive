@@ -1,0 +1,225 @@
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+use crate::config::ProviderProfile;
+
+/// The 10 orthogonal desktop action primitives (normalized 0..1000 coordinates).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default = "default_left_button")]
+        button: String,
+        #[serde(default = "default_one_click")]
+        clicks: u32,
+    },
+    Move {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        relative: bool,
+    },
+    Drag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_x: i32,
+        delta_y: i32,
+    },
+    TypeText {
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    PressKey {
+        keys: Vec<String>,
+        #[serde(default)]
+        hold_ms: Option<u64>,
+    },
+    Wait {
+        ms: u64,
+        #[serde(default)]
+        reason: String,
+    },
+    RequestZoom {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    AskUser {
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+    Finish {
+        status: String,
+        summary: String,
+    },
+}
+
+fn default_left_button() -> String {
+    "left".to_string()
+}
+
+fn default_one_click() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolReceipt {
+    pub ok: bool,
+    pub code: String,
+    pub detail: String,
+    pub latency_ms: u64,
+    pub screen_changed: bool,
+}
+
+/// Protocol-agnostic events emitted upward from any `ModelSession` adapter (Qwen-Omni / MiniCPM-o / HTTP VLM).
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    Subtitle(String),
+    ActionProposed {
+        call_id: String,
+        action: Action,
+        reason: String,
+    },
+    TurnFinished {
+        summary: String,
+    },
+    Usage(TokenUsage),
+    ContentFiltered {
+        detail: String,
+    },
+    Reconnecting {
+        attempt: u32,
+    },
+    Error(String),
+}
+
+/// Protocol-agnostic session interface to be implemented by Qwen-Omni (M2) and MiniCPM-o (M5).
+#[allow(dead_code)]
+pub trait ModelSession: Send + Sync {
+    fn protocol_id(&self) -> &'static str;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub models_count: usize,
+    pub models: Vec<String>,
+    pub message: String,
+}
+
+/// Provider-agnostic connectivity check & model list fetcher via OpenAI-compatible `GET /models`.
+pub async fn test_provider_connection(provider: &ProviderProfile) -> ConnectionTestResult {
+    let base = provider.api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            models_count: 0,
+            models: Vec::new(),
+            message: "请先填写 OpenAI 兼容接口地址 (Base URL)".to_string(),
+        };
+    }
+
+    if provider.id != "ollama" && provider.api_key.trim().is_empty() {
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            models_count: 0,
+            models: Vec::new(),
+            message: format!("请先填写 {} 的 API Key", provider.name),
+        };
+    }
+
+    let url = format!("{base}/models");
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ConnectionTestResult {
+                ok: false,
+                latency_ms: 0,
+                models_count: 0,
+                models: Vec::new(),
+                message: format!("初始化 HTTP 客户端失败: {e}"),
+            };
+        }
+    };
+
+    let started = Instant::now();
+    let mut req = client.get(&url);
+    if !provider.api_key.trim().is_empty() {
+        req = req.bearer_auth(provider.api_key.trim());
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return ConnectionTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                models_count: 0,
+                models: Vec::new(),
+                message: format!("连接失败: {e}"),
+            };
+        }
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        let preview: String = body.chars().take(180).collect();
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms,
+            models_count: 0,
+            models: Vec::new(),
+            message: format!("接口返回 HTTP {} ({}ms): {}", status.as_u16(), latency_ms, preview),
+        };
+    }
+
+    let mut models: Vec<String> = Vec::new();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+
+    ConnectionTestResult {
+        ok: true,
+        latency_ms,
+        models_count: models.len(),
+        models,
+        message: format!("连接成功 ({}ms)", latency_ms),
+    }
+}

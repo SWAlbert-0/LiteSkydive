@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for LiteSkydive windows","local":true,"windows":["main","pill","overlay"],"permissions":["core:default","core:event:default","core:window:default"]}}

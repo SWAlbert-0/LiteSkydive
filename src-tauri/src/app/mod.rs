@@ -1,0 +1,906 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+use tokio::sync::mpsc;
+
+use crate::agent::{
+    AgentController, HighlightBox, OverlayDirective, PointerCompletedPayload, RuntimeState,
+};
+use crate::config::{self, AppConfig};
+use crate::memory::{self, PlaybookEntry, PlaybookMap, WorkflowEntry};
+use crate::model::{self, ConnectionTestResult};
+use crate::platform::capture::{self, CaptureResult, MonitorInfo};
+use crate::platform::hook::{self, HookControl, HookEvent, HookStatusSnapshot};
+use crate::platform::input::{self, CursorTrail};
+use crate::platform::privilege;
+use crate::platform::window;
+use crate::telemetry::{self, UsageStatsSnapshot};
+
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    pub agent: Arc<AgentController>,
+    pub hooks: Arc<HookControl>,
+    pub overlay_generation: AtomicU64,
+    pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+}
+
+#[cfg(windows)]
+fn hwnd_of(win: &tauri::WebviewWindow) -> Option<isize> {
+    win.hwnd().ok().map(|h| h.0 as isize)
+}
+
+#[cfg(not(windows))]
+fn hwnd_of(_win: &tauri::WebviewWindow) -> Option<isize> {
+    None
+}
+
+fn sync_hook_arming(state: &AppState, rt: &RuntimeState) {
+    let armed_stop = rt.active || rt.pending_prompt.is_some();
+    let armed_takeover = rt.active
+        && rt.pause_reason.is_none()
+        && !rt.privacy_shield
+        && rt.pending_prompt.is_none();
+    state.hooks.armed_for_stop.store(armed_stop, Ordering::Release);
+    state
+        .hooks
+        .armed_for_takeover
+        .store(armed_takeover, Ordering::Release);
+}
+
+fn broadcast_runtime_state(app: &AppHandle, state: &AppState, rt: &RuntimeState) {
+    sync_hook_arming(state, rt);
+    if let Ok(guard) = state.privacy_tray_item.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_checked(rt.privacy_shield);
+        }
+    }
+    let _ = app.emit("runtime-state", rt);
+}
+
+fn apply_window_capture_exclusion(app: &AppHandle, exclude: bool) {
+    for label in ["pill", "overlay"] {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Some(hwnd) = hwnd_of(&win) {
+                if let Err(e) = window::set_exclude_from_capture(hwnd, exclude) {
+                    tracing::warn!("设置窗口 {label} 截屏排除失败: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn align_overlay_to_monitor(app: &AppHandle, selector: &str) -> Result<MonitorInfo, String> {
+    let monitor = capture::resolve_monitor(selector)?;
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_position(PhysicalPosition::new(monitor.x, monitor.y));
+        let _ = overlay.set_size(PhysicalSize::new(
+            monitor.width.max(1) as u32,
+            monitor.height.max(1) as u32,
+        ));
+    }
+    Ok(monitor)
+}
+
+fn position_pill_top_center(app: &AppHandle) {
+    let Ok(primary) = capture::resolve_monitor("primary") else {
+        return;
+    };
+    if let Some(pill) = app.get_webview_window("pill") {
+        let pill_w = pill
+            .outer_size()
+            .map(|s| s.width as i32)
+            .unwrap_or(560);
+        let x = primary.x + ((primary.width - pill_w) / 2).max(0);
+        let y = primary.y + 24;
+        let _ = pill.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+fn show_pill_internal(app: &AppHandle, state: &AppState, focus_input: bool) {
+    if let Some(pill) = app.get_webview_window("pill") {
+        let _ = pill.show();
+        if let Some(hwnd) = hwnd_of(&pill) {
+            window::raise_pill_topmost(hwnd);
+        }
+        if focus_input {
+            let _ = pill.set_focus();
+        }
+    }
+    let rt = state.agent.set_command_bar_open(true);
+    broadcast_runtime_state(app, state, &rt);
+    if focus_input {
+        let _ = app.emit_to("pill", "focus-command-input", true);
+    }
+}
+
+fn hide_pill_internal(app: &AppHandle, state: &AppState) {
+    if let Some(pill) = app.get_webview_window("pill") {
+        let _ = pill.hide();
+    }
+    let rt = state.agent.set_command_bar_open(false);
+    broadcast_runtime_state(app, state, &rt);
+}
+
+fn show_overlay_internal(
+    app: &AppHandle,
+    state: &AppState,
+    cfg: &AppConfig,
+    directive: &OverlayDirective,
+) -> Result<(MonitorInfo, u64), String> {
+    let monitor = align_overlay_to_monitor(app, &cfg.capture_monitor)?;
+    let gen = state.overlay_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_ignore_cursor_events(true);
+        if let Some(hwnd) = hwnd_of(&overlay) {
+            let _ = window::set_overlay_click_through(hwnd);
+            let _ = window::set_exclude_from_capture(hwnd, cfg.exclude_overlay_from_capture);
+            window::show_window_topmost_no_activate(hwnd);
+        } else {
+            let _ = overlay.show();
+        }
+    }
+    let _ = app.emit_to("overlay", "overlay-directive", directive);
+
+    // Ensure Pill stays strictly above Overlay in z-order whenever Pill is open.
+    if state.agent.snapshot().command_bar_open {
+        if let Some(pill) = app.get_webview_window("pill") {
+            if let Some(hwnd) = hwnd_of(&pill) {
+                window::raise_pill_topmost(hwnd);
+            }
+        }
+    }
+    Ok((monitor, gen))
+}
+
+fn hide_overlay_internal(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
+    state.overlay_generation.fetch_add(1, Ordering::AcqRel);
+    let directive = OverlayDirective::inactive_from_config(cfg);
+    let _ = app.emit_to("overlay", "overlay-directive", &directive);
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.hide();
+    }
+}
+
+fn hide_overlay_if_generation(app: &AppHandle, state: &AppState, cfg: &AppConfig, expected_gen: u64) {
+    if state.overlay_generation.load(Ordering::Acquire) == expected_gen {
+        hide_overlay_internal(app, state, cfg);
+    }
+}
+
+// =========================
+// IPC Commands: Config & Providers
+// =========================
+
+#[tauri::command]
+pub fn get_config(state: State<'_, AppState>) -> AppConfig {
+    state.config.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    new_config: AppConfig,
+) -> Result<(), String> {
+    config::save_config(&new_config)?;
+    state
+        .hooks
+        .double_esc_enabled
+        .store(new_config.double_esc_emergency_stop, Ordering::Relaxed);
+    state
+        .hooks
+        .physical_mouse_override
+        .store(new_config.physical_mouse_override, Ordering::Relaxed);
+
+    apply_window_capture_exclusion(&app, new_config.exclude_overlay_from_capture);
+    let _ = align_overlay_to_monitor(&app, &new_config.capture_monitor);
+
+    *state.config.lock().unwrap() = new_config;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn test_provider_connection(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<ConnectionTestResult, String> {
+    let profile = {
+        let cfg = state.config.lock().unwrap();
+        cfg.providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到服务商: {provider_id}"))?
+    };
+
+    let result = model::test_provider_connection(&profile).await;
+    if result.ok && !result.models.is_empty() {
+        let updated_cfg = {
+            let mut cfg = state.config.lock().unwrap();
+            if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == provider_id) {
+                p.cached_models = result.models.clone();
+            }
+            cfg.clone()
+        };
+        let _ = config::save_config(&updated_cfg);
+    }
+    Ok(result)
+}
+
+// =========================
+// IPC Commands: Runtime & Window Control
+// =========================
+
+#[tauri::command]
+pub fn get_runtime_state(state: State<'_, AppState>) -> RuntimeState {
+    state.agent.snapshot()
+}
+
+#[tauri::command]
+pub fn show_command_bar(app: AppHandle, state: State<'_, AppState>) {
+    show_pill_internal(&app, &state, true);
+}
+
+#[tauri::command]
+pub fn hide_command_bar(app: AppHandle, state: State<'_, AppState>) {
+    hide_pill_internal(&app, &state);
+}
+
+#[tauri::command]
+pub fn start_pill_drag(app: AppHandle) -> Result<(), String> {
+    let pill = app
+        .get_webview_window("pill")
+        .ok_or_else(|| "悬浮条窗口未就绪".to_string())?;
+    let hwnd = hwnd_of(&pill).ok_or_else(|| "无法获取悬浮条窗口句柄".to_string())?;
+    window::start_native_drag(hwnd)
+}
+
+#[tauri::command]
+pub fn submit_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task: String,
+) -> Result<RuntimeState, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let rt = state.agent.submit_task_m1(task, &cfg)?;
+    state.hooks.reset_mouse_anchor();
+    broadcast_runtime_state(&app, &state, &rt);
+
+    // Show subtle edge glow & subtitle on overlay during active state
+    let directive = OverlayDirective {
+        active: true,
+        cursor_x: None,
+        cursor_y: None,
+        cursor_trail: None,
+        click_ripple: false,
+        highlight_box: None,
+        subtitle: Some(rt.status_message.clone()),
+        cursor_color: cfg.cursor_color.clone(),
+        show_edge_glow: cfg.show_edge_glow,
+        show_subtitles: cfg.show_subtitles,
+        opacity: cfg.overlay_opacity,
+    };
+    let _ = show_overlay_internal(&app, &state, &cfg, &directive);
+
+    Ok(rt)
+}
+
+#[tauri::command]
+pub fn set_user_typing_pause(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: u64,
+    paused: bool,
+) {
+    if let Some(rt) = state.agent.bump_revision_on_typing(task_id, paused) {
+        broadcast_runtime_state(&app, &state, &rt);
+    }
+}
+
+#[tauri::command]
+pub fn resume_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: Option<u64>,
+) -> Result<RuntimeState, String> {
+    let rt = state.agent.resume_task(task_id)?;
+    state.hooks.reset_mouse_anchor();
+    broadcast_runtime_state(&app, &state, &rt);
+    Ok(rt)
+}
+
+#[tauri::command]
+pub fn emergency_stop(app: AppHandle, state: State<'_, AppState>, reason: String) -> RuntimeState {
+    let rt = state.agent.emergency_stop(&reason);
+    let cfg = state.config.lock().unwrap().clone();
+    hide_overlay_internal(&app, &state, &cfg);
+    broadcast_runtime_state(&app, &state, &rt);
+    rt
+}
+
+#[tauri::command]
+pub fn window_escape_stop(app: AppHandle, state: State<'_, AppState>, generation: u64) {
+    if let Some(rt) = state.agent.window_escape_stop(generation) {
+        state.hooks.record_esc_handled();
+        let cfg = state.config.lock().unwrap().clone();
+        hide_overlay_internal(&app, &state, &cfg);
+        broadcast_runtime_state(&app, &state, &rt);
+    }
+}
+
+#[tauri::command]
+pub fn set_privacy_shield(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> RuntimeState {
+    let rt = state.agent.set_privacy_shield(enabled);
+    if enabled {
+        let cfg = state.config.lock().unwrap().clone();
+        hide_overlay_internal(&app, &state, &cfg);
+    }
+    broadcast_runtime_state(&app, &state, &rt);
+    rt
+}
+
+#[tauri::command]
+pub fn resolve_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    choice: String,
+) -> Result<RuntimeState, String> {
+    let rt = state.agent.resolve_prompt(&id, &choice)?;
+    let cfg = state.config.lock().unwrap().clone();
+    if !rt.active {
+        hide_overlay_internal(&app, &state, &cfg);
+    }
+    broadcast_runtime_state(&app, &state, &rt);
+    Ok(rt)
+}
+
+// =========================
+// IPC Commands: Platform Self-Test & Diagnostics
+// =========================
+
+#[tauri::command]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    capture::list_monitors()
+}
+
+#[tauri::command]
+pub async fn test_capture_screen(state: State<'_, AppState>) -> Result<CaptureResult, String> {
+    let (selector, max_w) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.capture_monitor.clone(), cfg.capture_max_width)
+    };
+    tokio::task::spawn_blocking(move || capture::capture_screen_jpeg(&selector, max_w, 82))
+        .await
+        .map_err(|e| format!("截屏任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn test_send_input(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<String, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let directive = OverlayDirective {
+        active: true,
+        cursor_x: None,
+        cursor_y: None,
+        cursor_trail: None,
+        click_ripple: false,
+        highlight_box: None,
+        subtitle: Some("本地自检：正在平滑移动光标（附带 AI 注入标记）".to_string()),
+        cursor_color: cfg.cursor_color.clone(),
+        show_edge_glow: cfg.show_edge_glow,
+        show_subtitles: cfg.show_subtitles,
+        opacity: cfg.overlay_opacity,
+    };
+    let (monitor, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
+    let (tx, ty) = input::normalized_to_physical(&monitor, 500.0, 500.0);
+
+    // Exercise deterministic pill avoidance if pill covers center target
+    let pill_avoided = app
+        .get_webview_window("pill")
+        .and_then(|p| hwnd_of(&p))
+        .map(|hwnd| window::avoid_pill_if_needed(hwnd, tx, ty, &monitor.as_rect()))
+        .unwrap_or(false);
+
+    let rev_before = state.agent.current_revision();
+    let agent = state.agent.clone();
+    let monitor_clone = monitor.clone();
+    let trail: CursorTrail = tokio::task::spawn_blocking(move || {
+        input::move_mouse_smooth(&monitor_clone, tx, ty, Some(240), || {
+            agent.current_revision() != rev_before
+        })
+    })
+    .await
+    .map_err(|e| format!("输入注入线程异常: {e}"))??;
+
+    // Brief yield so the dedicated low-level hook thread processes the last WM_MOUSEMOVE.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let _ = app.emit_to(
+        "overlay",
+        "overlay-pointer-completed",
+        PointerCompletedPayload {
+            trail,
+            click_ripple: action == "click",
+        },
+    );
+
+    let app_for_hide = app.clone();
+    let cfg_for_hide = cfg.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(950)).await;
+        let st = app_for_hide.state::<AppState>();
+        hide_overlay_if_generation(&app_for_hide, &st, &cfg_for_hide, overlay_gen);
+    });
+
+    let hook_snap = state.hooks.snapshot();
+    Ok(format!(
+        "光标已平滑移动至显示器 {} 中心 ({tx}, {ty}) · 钩子核对 AI 移动 {} 次{}",
+        monitor.index + 1,
+        hook_snap.move_receipts,
+        if pill_avoided { " · 已自动避让悬浮条" } else { "" }
+    ))
+}
+
+#[tauri::command]
+pub fn get_hook_status(state: State<'_, AppState>) -> HookStatusSnapshot {
+    state.hooks.snapshot()
+}
+
+#[tauri::command]
+pub async fn demo_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let monitor = capture::resolve_monitor(&cfg.capture_monitor)?;
+    let w = monitor.width as f64;
+    let h = monitor.height as f64;
+    let trail = CursorTrail {
+        id: 900_001,
+        from_x: w * 0.25,
+        from_y: h * 0.62,
+        ctrl_x: w * 0.42,
+        ctrl_y: h * 0.26,
+        to_x: w * 0.56,
+        to_y: h * 0.45,
+        duration_ms: 480,
+    };
+
+    let directive = OverlayDirective {
+        active: true,
+        cursor_x: Some(trail.to_x),
+        cursor_y: Some(trail.to_y),
+        cursor_trail: None,
+        click_ripple: true,
+        highlight_box: Some(HighlightBox {
+            x: trail.to_x - 84.0,
+            y: trail.to_y - 26.0,
+            width: 168.0,
+            height: 52.0,
+            label: "目标按钮预览".to_string(),
+        }),
+        subtitle: Some("透明覆盖层预览：平滑轨迹、目标高亮与边缘光效".to_string()),
+        cursor_color: cfg.cursor_color.clone(),
+        show_edge_glow: cfg.show_edge_glow,
+        show_subtitles: cfg.show_subtitles,
+        opacity: cfg.overlay_opacity,
+    };
+    let (_m, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
+    let _ = app.emit_to(
+        "overlay",
+        "overlay-pointer-completed",
+        PointerCompletedPayload {
+            trail,
+            click_ripple: true,
+        },
+    );
+
+    let app_hide = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let st = app_hide.state::<AppState>();
+        hide_overlay_if_generation(&app_hide, &st, &cfg, overlay_gen);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_demo_prompt(app: AppHandle, state: State<'_, AppState>) -> RuntimeState {
+    let rt = state.agent.trigger_demo_prompt();
+    let cfg = state.config.lock().unwrap().clone();
+
+    // 1. Show click-through non-activating Overlay FIRST
+    if let Ok(monitor) = capture::resolve_monitor(&cfg.capture_monitor) {
+        let directive = OverlayDirective {
+            active: true,
+            cursor_x: None,
+            cursor_y: None,
+            cursor_trail: None,
+            click_ripple: false,
+            highlight_box: Some(HighlightBox {
+                x: monitor.width as f64 * 0.5 - 90.0,
+                y: monitor.height as f64 * 0.5 - 24.0,
+                width: 180.0,
+                height: 48.0,
+                label: "高危操作确认目标（预览）".to_string(),
+            }),
+            subtitle: Some("高危操作已拦截，等待确认（可双击 Esc 测试急停）".to_string()),
+            cursor_color: "#e11d48".to_string(),
+            show_edge_glow: cfg.show_edge_glow,
+            show_subtitles: cfg.show_subtitles,
+            opacity: cfg.overlay_opacity,
+        };
+        let _ = show_overlay_internal(&app, &state, &cfg, &directive);
+    }
+
+    // 2. Show & raise Pill strictly ABOVE Overlay so confirmation buttons are always clickable
+    show_pill_internal(&app, &state, false);
+    broadcast_runtime_state(&app, &state, &rt);
+
+    rt
+}
+
+#[tauri::command]
+pub fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if privilege::is_process_elevated() {
+        return Ok(());
+    }
+    privilege::restart_as_admin()?;
+    state.hooks.shutdown();
+    app.exit(0);
+    Ok(())
+}
+
+// =========================
+// IPC Commands: Usage & Memory
+// =========================
+
+#[tauri::command]
+pub fn get_usage_stats() -> UsageStatsSnapshot {
+    telemetry::load_usage_stats()
+}
+
+#[tauri::command]
+pub fn reset_usage_stats(app: AppHandle) -> Result<UsageStatsSnapshot, String> {
+    let fresh = telemetry::reset_usage_stats()?;
+    let _ = app.emit("usage-updated", &fresh);
+    Ok(fresh)
+}
+
+#[tauri::command]
+pub fn list_playbooks() -> Result<PlaybookMap, String> {
+    memory::load_playbooks()
+}
+
+#[tauri::command]
+pub fn update_playbook(
+    key: String,
+    replacement: Option<PlaybookEntry>,
+) -> Result<PlaybookMap, String> {
+    memory::update_playbook(key, replacement)
+}
+
+#[tauri::command]
+pub fn reset_playbook_health(key: String) -> Result<PlaybookMap, String> {
+    memory::reset_playbook_health(&key)
+}
+
+#[tauri::command]
+pub fn list_workflows() -> Result<Vec<WorkflowEntry>, String> {
+    memory::load_workflows()
+}
+
+#[tauri::command]
+pub fn save_workflow(workflow: WorkflowEntry) -> Result<Vec<WorkflowEntry>, String> {
+    memory::upsert_workflow(workflow)
+}
+
+#[tauri::command]
+pub fn delete_workflow(id: String) -> Result<Vec<WorkflowEntry>, String> {
+    memory::delete_workflow(&id)
+}
+
+#[tauri::command]
+pub fn clear_all_memory() -> Result<(), String> {
+    memory::clear_all_memory()
+}
+
+// =========================
+// Application Bootstrap & Tray / Global Shortcut / Hook Bridge
+// =========================
+
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cfg = config::load_config();
+    let is_elevated = privilege::is_process_elevated();
+
+    let (hook_tx, mut hook_rx) = mpsc::unbounded_channel::<HookEvent>();
+    let hooks = hook::start_hooks(
+        hook_tx,
+        cfg.double_esc_emergency_stop,
+        cfg.physical_mouse_override,
+    );
+    let restricted_input = hooks.is_restricted_input();
+    let agent = Arc::new(AgentController::new(is_elevated, restricted_input));
+
+    let wake_shortcut_str = cfg.wake_shortcut.clone();
+
+    let app_state = AppState {
+        config: Mutex::new(cfg.clone()),
+        agent,
+        hooks: hooks.clone(),
+        overlay_generation: AtomicU64::new(0),
+        privacy_tray_item: Mutex::new(None),
+    };
+
+    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|app, _shortcut, event| {
+            if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                let state = app.state::<AppState>();
+                let open = state.agent.snapshot().command_bar_open;
+                if open {
+                    hide_pill_internal(app, &state);
+                } else {
+                    show_pill_internal(app, &state, true);
+                }
+            }
+        })
+        .build();
+
+    tauri::Builder::default()
+        .plugin(shortcut_plugin)
+        .manage(app_state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // 1. Configure Overlay click-through + capture exclusion + monitor bounds
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.set_ignore_cursor_events(true);
+                if let Some(hwnd) = hwnd_of(&overlay) {
+                    let _ = window::set_overlay_click_through(hwnd);
+                }
+            }
+            if let Some(pill) = app.get_webview_window("pill") {
+                if let Some(hwnd) = hwnd_of(&pill) {
+                    window::set_pill_tool_style(hwnd);
+                }
+            }
+            apply_window_capture_exclusion(&handle, cfg.exclude_overlay_from_capture);
+            let _ = align_overlay_to_monitor(&handle, &cfg.capture_monitor);
+            position_pill_top_center(&handle);
+
+            // 2. Register global wake shortcut (default Alt+Space)
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let sc = if wake_shortcut_str.trim().is_empty() {
+                    "Alt+Space"
+                } else {
+                    wake_shortcut_str.trim()
+                };
+                if let Err(e) = handle.global_shortcut().register(sc) {
+                    tracing::warn!("注册全局快捷键 {} 失败（可能被其他程序占用）: {}", sc, e);
+                }
+            }
+
+            // 3. Build System Tray
+            let item_pill = MenuItem::with_id(app, "open_pill", "打开悬浮指令条 (Alt+Space)", true, None::<&str>)?;
+            let item_settings = MenuItem::with_id(app, "open_settings", "打开设置面板", true, None::<&str>)?;
+            let item_privacy = CheckMenuItem::with_id(app, "toggle_privacy", "一键隐私遮蔽", true, false, None::<&str>)?;
+            let item_stop = MenuItem::with_id(app, "emergency_stop", "立即停止当前任务", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let item_quit = MenuItem::with_id(app, "quit", "退出 LiteSkydive", true, None::<&str>)?;
+
+            {
+                let state = app.state::<AppState>();
+                *state.privacy_tray_item.lock().unwrap() = Some(item_privacy.clone());
+            }
+
+            let menu = Menu::with_items(
+                app,
+                &[&item_pill, &item_settings, &item_privacy, &item_stop, &sep, &item_quit],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("LiteSkydive — 实时桌面操控智能体")
+                .menu(&menu)
+                .on_menu_event(|app, event| {
+                    let state = app.state::<AppState>();
+                    match event.id.as_ref() {
+                        "open_pill" => show_pill_internal(app, &state, true),
+                        "open_settings" => {
+                            if let Some(main_win) = app.get_webview_window("main") {
+                                let _ = main_win.show();
+                                let _ = main_win.unminimize();
+                                let _ = main_win.set_focus();
+                            }
+                        }
+                        "toggle_privacy" => {
+                            let next = !state.agent.snapshot().privacy_shield;
+                            let rt = state.agent.set_privacy_shield(next);
+                            if next {
+                                let cfg = state.config.lock().unwrap().clone();
+                                hide_overlay_internal(app, &state, &cfg);
+                            }
+                            broadcast_runtime_state(app, &state, &rt);
+                        }
+                        "emergency_stop" => {
+                            let rt = state.agent.emergency_stop("托盘急停");
+                            let cfg = state.config.lock().unwrap().clone();
+                            hide_overlay_internal(app, &state, &cfg);
+                            broadcast_runtime_state(app, &state, &rt);
+                        }
+                        "quit" => {
+                            state.hooks.shutdown();
+                            app.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        let state = app.state::<AppState>();
+                        show_pill_internal(app, &state, true);
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
+
+            // 4. Spawn async hook event bridge (delivers < 100ms emergency stop & physical takeover)
+            let hook_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(ev) = hook_rx.recv().await {
+                    let state = hook_handle.state::<AppState>();
+                    match ev {
+                        HookEvent::DoubleEscEmergencyStop { source } => {
+                            state.hooks.record_esc_handled();
+                            let rt = state.agent.emergency_stop("双击 Esc 急停");
+                            let cfg = state.config.lock().unwrap().clone();
+                            hide_overlay_internal(&hook_handle, &state, &cfg);
+                            broadcast_runtime_state(&hook_handle, &state, &rt);
+                            let _ = hook_handle.emit(
+                                "hook-signal",
+                                hook::HookSignal {
+                                    kind: "emergency_stop".to_string(),
+                                    detail: format!("双击 Esc 急停已触发 (source={source})"),
+                                },
+                            );
+                        }
+                        HookEvent::HumanTakeover { detail } => {
+                            if let Some(rt) = state.agent.handle_human_takeover(&detail) {
+                                show_pill_internal(&hook_handle, &state, false);
+                                broadcast_runtime_state(&hook_handle, &state, &rt);
+                                let _ = hook_handle.emit(
+                                    "hook-signal",
+                                    hook::HookSignal {
+                                        kind: "takeover".to_string(),
+                                        detail,
+                                    },
+                                );
+                            }
+                        }
+                        HookEvent::HumanActivity => {}
+                        HookEvent::Diagnostic(sig) => {
+                            let _ = hook_handle.emit("hook-signal", sig);
+                        }
+                    }
+                }
+            });
+
+            // 5. Spawn idle auto-resume watchdog enforcing all 5 safety invariants (DESIGN.md §5)
+            let resume_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(200));
+                loop {
+                    interval.tick().await;
+                    let state = resume_handle.state::<AppState>();
+                    let takeover_idle_ms = state.config.lock().unwrap().takeover_idle_ms;
+                    let idle_ms = state.hooks.ms_since_last_human_activity();
+                    let any_held = hook::any_physical_key_held();
+                    if let Some(rt) =
+                        state
+                            .agent
+                            .try_idle_auto_resume(takeover_idle_ms, idle_ms, any_held)
+                    {
+                        state.hooks.reset_mouse_anchor();
+                        broadcast_runtime_state(&resume_handle, &state, &rt);
+                        let _ = resume_handle.emit(
+                            "hook-signal",
+                            hook::HookSignal {
+                                kind: "auto_resume".to_string(),
+                                detail: format!("键鼠静止 {}ms 后自动继续任务", takeover_idle_ms),
+                            },
+                        );
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Never destroy any of the three managed windows (e.g. via Alt+F4);
+                // hide cleanly so Pill & Overlay remain reusable for the entire app lifetime.
+                api.prevent_close();
+                let _ = window.hide();
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                match window.label() {
+                    "pill" => {
+                        let rt = if state.agent.snapshot().pending_prompt.is_some()
+                            || state.agent.snapshot().active
+                        {
+                            let stopped = state.agent.emergency_stop("关闭悬浮条");
+                            let cfg = state.config.lock().unwrap().clone();
+                            hide_overlay_internal(app, &state, &cfg);
+                            stopped
+                        } else {
+                            state.agent.set_command_bar_open(false)
+                        };
+                        broadcast_runtime_state(app, &state, &rt);
+                    }
+                    "overlay" => {
+                        let cfg = state.config.lock().unwrap().clone();
+                        hide_overlay_internal(app, &state, &cfg);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            test_provider_connection,
+            get_runtime_state,
+            show_command_bar,
+            hide_command_bar,
+            start_pill_drag,
+            submit_task,
+            set_user_typing_pause,
+            resume_task,
+            emergency_stop,
+            window_escape_stop,
+            set_privacy_shield,
+            resolve_prompt,
+            list_monitors,
+            test_capture_screen,
+            test_send_input,
+            get_hook_status,
+            demo_overlay,
+            trigger_demo_prompt,
+            restart_as_admin,
+            get_usage_stats,
+            reset_usage_stats,
+            list_playbooks,
+            update_playbook,
+            reset_playbook_health,
+            list_workflows,
+            save_workflow,
+            delete_workflow,
+            clear_all_memory,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LiteSkydive");
+}

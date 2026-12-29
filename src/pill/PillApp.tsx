@@ -5,14 +5,11 @@ import {
   Square,
   Play,
   AlertCircle,
-  Check,
-  X,
   ArrowUp,
-  Mic,
   MicOff,
-  Eye,
   MousePointer2,
   GripVertical,
+  ShieldAlert,
 } from "lucide-react";
 import type { RuntimeState } from "../types";
 import { useWindowEscape } from "../useWindowEscape";
@@ -22,8 +19,6 @@ export default function PillApp() {
   useWindowEscape(runtime);
   const [input, setInput] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
-  const [plannerWait, setPlannerWait] = useState<[number, string] | null>(null);
-  const [voiceLine, setVoiceLine] = useState("");
   const [errMsg, setErrMsg] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -31,25 +26,18 @@ export default function PillApp() {
     invoke<RuntimeState>("get_runtime_state").then(setRuntime).catch(console.error);
     const u1 = listen<RuntimeState>("runtime-state", (e) => {
       setRuntime(e.payload);
-      if (
-        e.payload.lastOutcome === "failed" ||
-        (e.payload.lastOutcome == null && e.payload.statusMessage?.startsWith("执行失败"))
-      ) {
+      if (e.payload.lastOutcome === "failed") {
         setErrMsg(e.payload.statusMessage);
       } else if (e.payload.active || e.payload.lastOutcome === "completed") {
         setErrMsg("");
       }
     });
-    const waiting = listen<[number, string]>("planner-wait", (e) => setPlannerWait(e.payload));
-    const u2 = listen<string>("voice-transcript", (e) => setVoiceLine(e.payload));
-    const u3 = listen<boolean>("focus-command-input", () => {
+    const u2 = listen<boolean>("focus-command-input", () => {
       setTimeout(() => inputRef.current?.focus(), 40);
     });
     return () => {
-      waiting.then((f) => f());
       u1.then((f) => f());
       u2.then((f) => f());
-      u3.then((f) => f());
     };
   }, []);
 
@@ -57,12 +45,10 @@ export default function PillApp() {
   const typingPaused = Boolean(runtime?.active && (inputFocused || input.trim().length > 0));
   useEffect(() => {
     if (taskId == null) return;
-    invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) => setErrMsg(String(e)));
+    invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) =>
+      setErrMsg(String(e))
+    );
   }, [taskId, typingPaused]);
-
-  useEffect(() => {
-    if (!runtime?.voiceActive) setVoiceLine("");
-  }, [runtime?.voiceActive]);
 
   function handleStartDrag(e: React.MouseEvent) {
     if (e.button !== 0) return;
@@ -75,8 +61,7 @@ export default function PillApp() {
     if (!task) return;
     setErrMsg("");
     try {
-      // The backend queues the correction and releases the pause together.
-      await invoke("submit_task", { task, taskId: taskId ?? null });
+      await invoke("submit_task", { task });
       setInput("");
       setInputFocused(false);
       inputRef.current?.blur();
@@ -85,47 +70,40 @@ export default function PillApp() {
     }
   }
 
-  async function handleToggleVoice() {
-    setErrMsg("");
-    try {
-      await invoke("toggle_voice");
-    } catch (err) {
-      setErrMsg(String(err));
-    }
-  }
-
   if (!runtime) return null;
 
-  const confirm = runtime.pendingConfirmation;
-  const isGuide = runtime.mode === "guide";
+  const prompt = runtime.pendingPrompt;
   const busy = runtime.active;
-  const manual = runtime.pauseReason === "mouse" || runtime.pauseReason === "manual";
+  const manual =
+    runtime.pauseReason === "mouse" ||
+    runtime.pauseReason === "manual" ||
+    runtime.pauseReason === "content_filter";
   const paused = typingPaused || Boolean(runtime.pauseReason);
-  const pauseText = runtime.pauseReason === "mouse" ? "已手动接管，可输入新指令或点击继续"
-    : runtime.pauseReason === "manual" ? (runtime.statusMessage?.startsWith("已暂停：")
-      ? runtime.statusMessage : "已暂停，点击继续或输入新指令")
-    : runtime.pauseReason === "voice" ? "执行已暂停，正在听取语音指令…"
-    : "已暂停，按回车纠偏，按 Esc 取消输入";
-  const isDefaultIdle =
-    !runtime.statusMessage ||
-    runtime.statusMessage.startsWith("就绪") ||
-    runtime.statusMessage.startsWith("代理执行模式") ||
-    runtime.statusMessage.startsWith("屏幕引导模式");
+  const pauseText =
+    runtime.pauseReason === "mouse"
+      ? "已手动接管，静止后自动继续或点此纠偏"
+      : runtime.pauseReason === "privacy"
+      ? "隐私保护已暂停画面共享"
+      : runtime.pauseReason === "manual"
+      ? runtime.statusMessage || "已暂停，点击继续或输入新指令"
+      : runtime.pauseReason === "confirmation"
+      ? "等待下方确认操作…"
+      : "已暂停，按回车纠偏，按 Esc 取消输入";
+
+  const isDefaultIdle = !runtime.statusMessage || runtime.statusMessage === "就绪";
   const placeholder = errMsg
     ? errMsg
+    : runtime.privacyShield
+    ? "一键隐私遮蔽已开启（全局停采）"
     : paused
     ? pauseText
     : busy
-    ? (plannerWait && plannerWait[0] === taskId && plannerWait[1]) || "执行中 — 点此打字将自动暂停，回车继续..."
-    : voiceLine
-    ? voiceLine
+    ? runtime.plannerWaitMessage || "执行中 — 点此打字将自动暂停，回车继续..."
     : !isDefaultIdle
     ? runtime.statusMessage
-    : isGuide
-    ? "引导模式：问我某个按钮在哪..."
     : runtime.restrictedInput
-    ? "权限受限，建议切换引导模式。急停请点停止按钮"
-    : "输入任务，回车执行...";
+    ? "输入任务，回车执行（权限受限，急停请点右侧停止按钮）"
+    : "输入桌面任务，回车执行...";
 
   return (
     <div
@@ -143,7 +121,6 @@ export default function PillApp() {
         userSelect: "none",
       }}
     >
-      {/* Single Ultra-Compact Skydive Floating Pill (anchored at TOP, exact 54px height) */}
       <form
         onSubmit={handleSubmit}
         style={{
@@ -157,19 +134,18 @@ export default function PillApp() {
           borderRadius: 27,
           background: "rgba(255, 255, 255, 0.96)",
           border: `1px solid ${
-            paused
+            runtime.privacyShield
+              ? "#e11d48"
+              : paused
               ? "#f59e0b"
               : busy
               ? "#16a34a"
-              : runtime.voiceActive
-              ? "#2563eb"
               : "rgba(0, 0, 0, 0.14)"
           }`,
           color: "#111113",
           flexShrink: 0,
         }}
       >
-        {/* Reliable Native Win32 Drag Handle (works on first grab even when unfocused) */}
         <div
           onMouseDown={handleStartDrag}
           style={{
@@ -186,10 +162,9 @@ export default function PillApp() {
           <GripVertical size={15} style={{ pointerEvents: "none" }} />
         </div>
 
-        {/* Mic Toggle */}
         <button
           type="button"
-          onClick={handleToggleVoice}
+          disabled
           style={{
             display: "grid",
             placeItems: "center",
@@ -197,17 +172,16 @@ export default function PillApp() {
             height: 34,
             borderRadius: "50%",
             border: "none",
-            background: runtime.voiceActive ? "#e11d48" : "#f4f4f5",
-            color: runtime.voiceActive ? "#fff" : "#27272a",
-            cursor: "pointer",
+            background: "#f4f4f5",
+            color: "#a1a1aa",
+            cursor: "not-allowed",
             flexShrink: 0,
           }}
-          title={runtime.voiceActive ? "关闭实时语音" : "开启实时语音"}
+          title="实时语音将在后续版本开放（V1 聚焦文字指令 + 实时视频流）"
         >
-          {runtime.voiceActive ? <MicOff size={15} /> : <Mic size={15} />}
+          <MicOff size={15} />
         </button>
 
-        {/* Minimal Single-Line Input (stays enabled while busy for live mid-task steering!) */}
         <input
           ref={inputRef}
           value={input}
@@ -223,8 +197,8 @@ export default function PillApp() {
                 setInput("");
                 setInputFocused(false);
                 inputRef.current?.blur();
-              } else if (!runtime.voiceActive) {
-                invoke("hide_command_bar");
+              } else {
+                invoke("hide_command_bar").catch(console.error);
               }
             }
           }}
@@ -245,26 +219,20 @@ export default function PillApp() {
           }}
         />
 
-        {/* Compact Mode Icon Toggle */}
-        <button
-          type="button"
-          onClick={() => invoke("set_mode", { mode: isGuide ? "agent" : "guide" })}
+        <div
           style={{
             display: "grid",
             placeItems: "center",
             width: 32,
             height: 32,
             borderRadius: "50%",
-            border: "none",
-            background: isGuide ? "#f4f4f5" : "transparent",
-            color: isGuide ? "#111113" : "#71717a",
-            cursor: "pointer",
+            color: "#71717a",
             flexShrink: 0,
           }}
-          title={isGuide ? "当前：仅高亮引导（点击切换自动执行）" : "当前：自动执行（点击切换仅高亮引导）"}
+          title="当前：自动代理操控模式（引导模式将在后续版本开放）"
         >
-          {isGuide ? <Eye size={15} /> : <MousePointer2 size={15} />}
-        </button>
+          <MousePointer2 size={15} />
+        </div>
 
         {manual && !input.trim() && (
           <button
@@ -272,18 +240,31 @@ export default function PillApp() {
             title="继续原任务并重新观察桌面"
             aria-label="继续原任务"
             onClick={() => invoke("resume_task", { taskId }).catch((e) => setErrMsg(String(e)))}
-            style={{ display: "grid", placeItems: "center", width: 34, height: 34, borderRadius: "50%", border: "none", background: "#fef3c7", color: "#92400e", cursor: "pointer", flexShrink: 0 }}
+            style={{
+              display: "grid",
+              placeItems: "center",
+              width: 34,
+              height: 34,
+              borderRadius: "50%",
+              border: "none",
+              background: "#fef3c7",
+              color: "#92400e",
+              cursor: "pointer",
+              flexShrink: 0,
+            }}
           >
             <Play size={15} fill="currentColor" />
           </button>
         )}
-        {/* Primary Action: Send (or Steer when typing mid-task) / Stop */}
-        {(busy || runtime.voiceActive) && (
+
+        {(busy || prompt) && (
           <button
             type="button"
-            aria-label="立即停止任务和语音"
+            aria-label="立即停止任务"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => invoke("emergency_stop", { reason: "用户停止" }).catch((e) => setErrMsg(String(e)))}
+            onClick={() =>
+              invoke("emergency_stop", { reason: "用户停止" }).catch((e) => setErrMsg(String(e)))
+            }
             style={{
               display: "grid",
               placeItems: "center",
@@ -296,12 +277,13 @@ export default function PillApp() {
               cursor: "pointer",
               flexShrink: 0,
             }}
-            title="立即停止任务和语音"
+            title="立即停止任务（或全局双击 Esc）"
           >
             <Square size={12} fill="#fff" />
           </button>
         )}
-        {((!busy && !runtime.voiceActive) || input.trim().length > 0) && (
+
+        {(!busy || input.trim().length > 0) && (
           <button
             type="submit"
             disabled={!input.trim()}
@@ -324,20 +306,20 @@ export default function PillApp() {
         )}
       </form>
 
-      {/* High-Risk Confirmation Card (drops smoothly BELOW the top pill when triggered) */}
-      {confirm && (
+      {prompt && (
         <div
           style={{
-            height: 94,
+            minHeight: 98,
             marginTop: 8,
             padding: "10px 14px",
             borderRadius: 14,
             background: "rgba(255, 255, 255, 0.98)",
-            border: "1px solid #fda4af",
+            border: `1px solid ${prompt.riskLevel === "high" ? "#fda4af" : "#bfdbfe"}`,
             color: "#111113",
             display: "flex",
             flexDirection: "column",
             justifyContent: "space-between",
+            gap: 6,
             boxSizing: "border-box",
           }}
         >
@@ -348,10 +330,11 @@ export default function PillApp() {
               gap: 6,
               fontSize: 12.5,
               fontWeight: 600,
-              color: "#be123c",
+              color: prompt.riskLevel === "high" ? "#be123c" : "#1d4ed8",
             }}
           >
-            <AlertCircle size={14} /> {confirm.title}
+            {prompt.kind === "privacy" ? <ShieldAlert size={14} /> : <AlertCircle size={14} />}
+            <span>{prompt.title}</span>
           </div>
           <div
             style={{
@@ -361,49 +344,42 @@ export default function PillApp() {
               overflow: "hidden",
               textOverflow: "ellipsis",
             }}
-            title={confirm.detail}
+            title={prompt.detail}
           >
-            {confirm.detail}
+            {prompt.detail}
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-            <button
-              onClick={() => invoke("resolve_confirmation", { id: confirm.id, approved: false })}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                height: 26,
-                padding: "0 10px",
-                borderRadius: 7,
-                border: "1px solid #e4e4e7",
-                background: "#fff",
-                color: "#27272a",
-                fontSize: 12,
-                fontWeight: 500,
-                cursor: "pointer",
-              }}
-            >
-              <X size={12} /> 拒绝
-            </button>
-            <button
-              onClick={() => invoke("resolve_confirmation", { id: confirm.id, approved: true })}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                height: 26,
-                padding: "0 10px",
-                borderRadius: 7,
-                border: "none",
-                background: "#111113",
-                color: "#fff",
-                fontSize: 12,
-                fontWeight: 500,
-                cursor: "pointer",
-              }}
-            >
-              <Check size={12} /> 允许
-            </button>
+            {prompt.options.map((opt) => {
+              const isPrimary = opt.style === "primary";
+              const isDanger = opt.style === "danger";
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() =>
+                    invoke("resolve_prompt", { id: prompt.id, choice: opt.id }).catch((e) =>
+                      setErrMsg(String(e))
+                    )
+                  }
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    height: 26,
+                    padding: "0 10px",
+                    borderRadius: 7,
+                    border: isPrimary || isDanger ? "none" : "1px solid #e4e4e7",
+                    background: isDanger ? "#e11d48" : isPrimary ? "#111113" : "#fff",
+                    color: isPrimary || isDanger ? "#fff" : "#27272a",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    cursor: "pointer",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
