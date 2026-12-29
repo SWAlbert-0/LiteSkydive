@@ -524,7 +524,7 @@ export default function SettingsApp() {
             className={`nav-btn ${tab === "memory" ? "active" : ""}`}
             onClick={() => setTab("memory")}
           >
-            <BookOpen size={15} /> 应用记忆
+            <BookOpen size={15} /> 记忆
           </button>
           <button
             className={`nav-btn ${tab === "capture" ? "active" : ""}`}
@@ -682,12 +682,12 @@ export default function SettingsApp() {
                         </div>
                       </div>
                       <div className="status-summary-card">
-                        <div className="status-summary-label">经验记忆学习</div>
+                        <div className="status-summary-label">经验与偏好记忆</div>
                         <div className="status-summary-val">
-                          {config.autoLearning ? "后台自动沉淀" : "仅手动维护"}
+                          {config.autoLearning ? "自动学习已开启" : "仅手动维护"}
                         </div>
                         <div className="status-summary-sub">
-                          命中隐私黑名单的任务严禁自动学习
+                          可在左侧「记忆」页管理，隐私任务绝不学习
                         </div>
                       </div>
                     </div>
@@ -936,30 +936,28 @@ export default function SettingsApp() {
                             />
                           </div>
                         </div>
-
-                        <div className="row">
-                          <div className="row-info">
-                            <div className="row-title">任务后异步自动沉淀应用记忆</div>
-                            <div className="row-sub">
-                              仅对成功且多步的任务在后台提炼记忆并默认启用；命中隐私黑名单绝不学习
-                            </div>
-                          </div>
-                          <label className="switch">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(config.autoLearning)}
-                              onChange={(e) => setField("autoLearning", e.target.checked)}
-                            />
-                            <span className="slider" />
-                          </label>
-                        </div>
                       </div>
                     </div>
                   </>
                 );
               })()}
 
-            {tab === "memory" && <Playbooks />}
+            {tab === "memory" && (
+              <Playbooks
+                autoLearning={Boolean(config.autoLearning)}
+                onToggleAutoLearning={async (enabled) => {
+                  const next = { ...config, autoLearning: enabled };
+                  setConfig(next);
+                  try {
+                    await invoke("save_config", { newConfig: next });
+                    setDirty(false);
+                    flash(enabled ? "已开启自动记忆与空闲整理" : "已关闭自动记忆（已有记忆仍可正常使用）");
+                  } catch (e) {
+                    flash(`保存失败：${String(e)}`);
+                  }
+                }}
+              />
+            )}
 
             {/* TAB: USAGE */}
             {tab === "usage" && (
@@ -1015,6 +1013,50 @@ export default function SettingsApp() {
                     <div className="usage-card-sub">
                       今日约 {fmtCost(usage?.todayCostCny || 0)}（日预算上限 ¥{config.maxDailyCostCny}）
                     </div>
+                  </div>
+                </div>
+
+                <div className="group">
+                  <div className="group-label">按用途分布（主控 / 规划 / 记忆学习）</div>
+                  <div className="group-box">
+                    {usage && (usage.byCategory?.length ?? 0) > 0 ? (
+                      <table className="usage-table">
+                        <thead>
+                          <tr>
+                            <th>用途分类</th>
+                            <th className="num">次数</th>
+                            <th className="num">输入</th>
+                            <th className="num">输出</th>
+                            <th className="num">估算费用</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(usage.byCategory ?? []).map((c) => {
+                            const label =
+                              c.category === "controller"
+                                ? "视觉主控执行"
+                                : c.category === "planner"
+                                ? "规划协助与核验"
+                                : c.category === "learning"
+                                ? "记忆学习与整理"
+                                : c.category;
+                            return (
+                              <tr key={c.category}>
+                                <td style={{ fontWeight: 500 }}>{label}</td>
+                                <td className="num">{c.calls}</td>
+                                <td className="num">{fmtNum(c.inputTokens)}</td>
+                                <td className="num">{fmtNum(c.outputTokens)}</td>
+                                <td className="num">{fmtCost(c.estimatedCostCny)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <div className="usage-empty">
+                        暂无分类消耗记录，运行任务或整理记忆后将按用途分别统计。
+                      </div>
+                    )}
                   </div>
                 </div>
 

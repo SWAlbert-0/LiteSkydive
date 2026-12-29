@@ -11,7 +11,10 @@ use crate::agent::{
     AgentController, HighlightBox, OverlayDirective, PointerTrailPayload, RuntimeState,
 };
 use crate::config::{self, AppConfig};
-use crate::memory::{self, PlaybookEntry, PlaybookMap, WorkflowEntry};
+use crate::memory::{
+    self, dreaming::OrganizeResult, MemoryOverview, PlaybookEntry, PlaybookMap, UserPreference,
+    WorkflowEntry,
+};
 use crate::model::{self, ConnectionTestResult};
 use crate::platform::capture::{self, CaptureResult, MonitorInfo};
 use crate::platform::hook::{self, HookControl, HookEvent, HookStatusSnapshot};
@@ -684,6 +687,54 @@ pub fn delete_workflow(id: String) -> Result<Vec<WorkflowEntry>, String> {
 }
 
 #[tauri::command]
+pub fn list_preferences() -> Result<Vec<UserPreference>, String> {
+    memory::load_preferences()
+}
+
+#[tauri::command]
+pub fn save_preference(
+    id: Option<String>,
+    content: String,
+) -> Result<Vec<UserPreference>, String> {
+    memory::save_preference(id, content)
+}
+
+#[tauri::command]
+pub fn delete_preference(id: String) -> Result<Vec<UserPreference>, String> {
+    memory::delete_preference(&id)
+}
+
+#[tauri::command]
+pub fn save_experience_item(
+    app_key: String,
+    exp_id: Option<String>,
+    content: String,
+    precondition: Option<String>,
+) -> Result<PlaybookMap, String> {
+    memory::save_experience_item(&app_key, exp_id.as_deref(), content, precondition)
+}
+
+#[tauri::command]
+pub fn delete_experience_item(app_key: String, exp_id: String) -> Result<PlaybookMap, String> {
+    memory::delete_experience_item(&app_key, &exp_id)
+}
+
+#[tauri::command]
+pub fn restore_experience_version(app_key: String, exp_id: String) -> Result<PlaybookMap, String> {
+    memory::restore_experience_version(&app_key, &exp_id)
+}
+
+#[tauri::command]
+pub fn get_memory_overview() -> Result<MemoryOverview, String> {
+    memory::get_memory_overview()
+}
+
+#[tauri::command]
+pub async fn trigger_memory_organize(app: AppHandle) -> Result<OrganizeResult, String> {
+    memory::dreaming::run_manual_organize(&app).await
+}
+
+#[tauri::command]
 pub fn clear_all_memory() -> Result<(), String> {
     memory::clear_all_memory()
 }
@@ -981,6 +1032,9 @@ pub fn run() {
                 }
             });
 
+            // 6. Spawn lightweight background Dreaming scheduler (5-min check, 0 CPU/API when clean)
+            memory::dreaming::spawn_dreaming_scheduler(handle.clone());
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1041,6 +1095,14 @@ pub fn run() {
             list_playbooks,
             update_playbook,
             reset_playbook_health,
+            save_experience_item,
+            delete_experience_item,
+            restore_experience_version,
+            list_preferences,
+            save_preference,
+            delete_preference,
+            get_memory_overview,
+            trigger_memory_organize,
             list_workflows,
             save_workflow,
             delete_workflow,

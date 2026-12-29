@@ -128,6 +128,9 @@ pub struct AgentController {
     interruption_seq: AtomicU64,
     /// Lock-free mirror of `state.privacy_shield` shared with `ModelSession` transport writers (P0-03).
     privacy_shield_atomic: Arc<AtomicBool>,
+    /// Tracks the most recently finished task ID so async post-task Learner hints ONLY update
+    /// the pill if no newer task has started or stopped since (DESIGN.md §6.7).
+    last_finished_task_id: AtomicU64,
     state: Mutex<RuntimeState>,
 }
 
@@ -157,6 +160,7 @@ impl AgentController {
             user_typing: AtomicBool::new(false),
             interruption_seq: AtomicU64::new(1),
             privacy_shield_atomic: Arc::new(AtomicBool::new(false)),
+            last_finished_task_id: AtomicU64::new(0),
             state: Mutex::new(initial),
         }
     }
@@ -315,6 +319,7 @@ impl AgentController {
         let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.interruption_seq.fetch_add(1, Ordering::AcqRel);
         self.user_typing.store(false, Ordering::Release);
+        self.last_finished_task_id.store(0, Ordering::Release);
         let mut s = self.state.lock().unwrap();
         s.active = false;
         s.task_id = None;
@@ -453,6 +458,7 @@ impl AgentController {
         let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let tid = self.next_task_id.fetch_add(1, Ordering::AcqRel);
         self.user_typing.store(false, Ordering::Release);
+        self.last_finished_task_id.store(0, Ordering::Release);
         let mut s = self.state.lock().unwrap();
         s.active = true;
         s.task_id = Some(tid);
@@ -527,6 +533,7 @@ impl AgentController {
         if s.task_id == Some(task_id) {
             let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
             self.user_typing.store(false, Ordering::Release);
+            self.last_finished_task_id.store(task_id, Ordering::Release);
             s.revision = rev;
             s.active = false;
             s.task_id = None;
@@ -538,6 +545,19 @@ impl AgentController {
             s.status_message = summary.to_string();
         }
         s.clone()
+    }
+
+    /// Appends a gentle post-task memory feedback hint to the pill status line ONLY if
+    /// no new task has started and the pill still displays `task_id` (DESIGN.md §6.7).
+    pub fn append_memory_hint_if_same_task(&self, task_id: u64, hint: &str) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if s.active || self.last_finished_task_id.load(Ordering::Acquire) != task_id {
+            return None;
+        }
+        if !s.status_message.contains(hint) {
+            s.status_message = format!("{} · {}", s.status_message, hint);
+        }
+        Some(s.clone())
     }
 
     pub fn fail_task(&self, task_id: u64, error: &str) -> RuntimeState {
@@ -680,5 +700,28 @@ mod tests {
             ctrl.try_idle_auto_resume(1000, 10_000, false).is_none(),
             "stale task typing IPC must never clear active task user_typing"
         );
+    }
+
+    #[test]
+    fn async_memory_hint_only_updates_matching_finished_task_and_never_overwrites_new_task() {
+        let ctrl = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        cfg.controller_provider = "ollama".to_string();
+        let (t1, _) = ctrl.submit_or_steer("任务一".to_string(), &cfg).unwrap();
+        let tid1 = t1.task_id.unwrap();
+
+        let _ = ctrl.finish_task(tid1, "completed", "任务一已完成");
+        let hinted = ctrl
+            .append_memory_hint_if_same_task(tid1, "已记住你的默认保存位置")
+            .expect("same finished task should accept hint");
+        assert!(hinted.status_message.contains("任务一已完成"));
+        assert!(hinted.status_message.contains("已记住你的默认保存位置"));
+
+        // Start a second task -> late hint from task 1 MUST be ignored!
+        let (t2, _) = ctrl.submit_or_steer("任务二".to_string(), &cfg).unwrap();
+        let tid2 = t2.task_id.unwrap();
+        assert_ne!(tid1, tid2);
+        assert!(ctrl.append_memory_hint_if_same_task(tid1, "过期提示").is_none());
+        assert!(!ctrl.snapshot().status_message.contains("过期提示"));
     }
 }

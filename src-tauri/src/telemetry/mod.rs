@@ -46,6 +46,17 @@ pub struct TaskUsageRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CategoryUsageBucket {
+    pub category: String, // "controller" | "planner" | "learning"
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_cny: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageStatsSnapshot {
     pub today_date: String,
     pub today_input_tokens: u64,
@@ -58,6 +69,8 @@ pub struct UsageStatsSnapshot {
     pub total_tokens: u64,
     pub total_cost_cny: f64,
     pub by_model: Vec<ModelUsageBucket>,
+    #[serde(default)]
+    pub by_category: Vec<CategoryUsageBucket>,
     pub recent_tasks: Vec<TaskUsageRecord>,
 }
 
@@ -75,9 +88,25 @@ impl Default for UsageStatsSnapshot {
             total_tokens: 0,
             total_cost_cny: 0.0,
             by_model: Vec::new(),
+            by_category: Vec::new(),
             recent_tasks: Vec::new(),
         }
     }
+}
+
+/// Lightweight per-task memory usage record persisted in `meta.json` for attribution (DESIGN.md §6.5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryUsageRecord {
+    pub memory_id: String,
+    pub scope: String,
+    #[serde(default)]
+    pub app_key: String,
+    pub injected_at: i64,
+    #[serde(default)]
+    pub matched_steps: Vec<u32>,
+    #[serde(default)]
+    pub outcome: String, // "injected" | "adopted" | "bypassed"
 }
 
 /// Model-agnostic Trace Schema (`traces/<task-id>/meta.json` + `trace.jsonl`).
@@ -99,6 +128,15 @@ pub struct TraceMeta {
     pub total_duration_ms: u64,
     pub total_tokens: u64,
     pub estimated_cost_cny: f64,
+    /// Irreversible privacy learning eligibility (defaults to `false` on legacy traces!).
+    #[serde(default)]
+    pub learning_eligible: bool,
+    #[serde(default)]
+    pub privacy_touched: bool,
+    #[serde(default)]
+    pub involved_apps: Vec<String>,
+    #[serde(default)]
+    pub memory_usage: Vec<MemoryUsageRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,8 +230,20 @@ pub fn reset_usage_stats() -> Result<UsageStatsSnapshot, String> {
     Ok(fresh)
 }
 
-/// Records a single model call into `usage.jsonl` and updates `usage-summary.json`.
+/// Records a single model call into `usage.jsonl` and updates `usage-summary.json`
+/// under the default `"controller"` category.
 pub fn record_model_usage(
+    provider_id: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> (UsageStatsSnapshot, Option<f64>) {
+    record_model_usage_with_category("controller", provider_id, model, input_tokens, output_tokens)
+}
+
+/// Records a single model call tagged by usage category (`"controller"` | `"planner"` | `"learning"`).
+pub fn record_model_usage_with_category(
+    category: &str,
     provider_id: &str,
     model: &str,
     input_tokens: u64,
@@ -239,12 +289,30 @@ pub fn record_model_usage(
         });
     }
 
+    if let Some(cb) = snap.by_category.iter_mut().find(|c| c.category == category) {
+        cb.calls += 1;
+        cb.input_tokens += input_tokens;
+        cb.output_tokens += output_tokens;
+        cb.total_tokens += total;
+        cb.estimated_cost_cny += cost;
+    } else {
+        snap.by_category.push(CategoryUsageBucket {
+            category: category.to_string(),
+            calls: 1,
+            input_tokens,
+            output_tokens,
+            total_tokens: total,
+            estimated_cost_cny: cost,
+        });
+    }
+
     let _ = save_usage_stats(&snap);
 
     if let Ok(path) = usage_jsonl_path() {
         let entry = serde_json::json!({
             "ts": chrono::Utc::now().timestamp_millis(),
             "date": snap.today_date,
+            "category": category,
             "providerId": provider_id,
             "model": model,
             "inputTokens": input_tokens,

@@ -206,6 +206,15 @@ export interface TaskUsageRecord {
   estimatedCostCny: number;
 }
 
+export interface CategoryUsageBucket {
+  category: "controller" | "planner" | "learning" | string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostCny: number;
+}
+
 export interface UsageStatsSnapshot {
   todayDate: string;
   todayInputTokens: number;
@@ -218,5 +227,55 @@ export interface UsageStatsSnapshot {
   totalTokens: number;
   totalCostCny: number;
   byModel: ModelUsageBucket[];
+  byCategory?: CategoryUsageBucket[];
   recentTasks: TaskUsageRecord[];
+}
+
+export interface UserPreference {
+  id: string;
+  content: string;
+  source?: string;
+  status?: string;
+  userLocked?: boolean;
+  evidenceSummary?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  lastUsedAt?: number;
+  lastVerifiedAt?: number;
+}
+
+export interface ExperienceItem {
+  id: string;
+  content: string;
+  precondition?: string;
+  expectedSignal?: string;
+  source?: string;
+  status?: "candidate" | "verified" | "stable" | "demoted" | "quarantined" | string;
+  userLocked?: boolean;
+  evidenceSummary?: string;
+  evidenceTaskIds?: string[];
+  successCount?: number;
+  failCount?: number;
+  consecutiveFails?: number;
+  createdAt?: number;
+  updatedAt?: number;
+  lastUsedAt?: number;
+  lastVerifiedAt?: number;
+  previousContent?: string;
+  previousPrecondition?: string;
+  autoUpdatedAt?: number;
+}
+
+export interface MemoryOverview {
+  lastDreamAt: number;
+  dirtyAppCount: number;
+  preferenceCount: number;
+  appCount: number;
+  workflowCount: number;
+}
+
+export interface OrganizeResult {
+  ok: boolean;
+  changes: number;
+  message: string;
 }
