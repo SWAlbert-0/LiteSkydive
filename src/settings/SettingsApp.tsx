@@ -21,6 +21,7 @@ import type {
   CaptureResult,
   ConnectionTestResult,
   HookSignal,
+  HookStatusSnapshot,
   MonitorInfo,
   ProviderProfile,
   RuntimeState,
@@ -30,107 +31,85 @@ import type {
 import { Playbooks } from "./Playbooks";
 import { useWindowEscape } from "../useWindowEscape";
 
-type TabId = "memory" | "model" | "usage" | "capture" | "voice" | "overlay" | "safety";
+type TabId = "memory" | "model" | "usage" | "capture" | "controls" | "overlay" | "safety";
 
 const ACCENT_COLORS = ["#2563eb", "#111113", "#059669", "#d97706", "#e11d48"];
 
-const PROVIDER_MODEL_PRESETS: Record<string, { realtime: string[]; vision: string[]; planner: string[] }> = {
+const PROVIDER_MODEL_PRESETS: Record<string, { controller: string[]; planner: string[] }> = {
   bailian: {
-    realtime: ["qwen3.8-omni-flash-realtime", "qwen3.5-omni-flash-realtime", "qwen3.5-omni-plus-realtime"],
-    vision: ["qwen3.8-27b", "qwen3.8-flash", "qwen3.7-flash", "gui-plus"],
+    controller: [
+      "qwen3.8-omni-flash-realtime",
+      "qwen3.5-omni-flash-realtime",
+      "qwen3.5-omni-plus-realtime",
+    ],
     planner: ["qwen4-max", "qwen3.8-max", "qwen4-35b-a3b"],
   },
   modelbest: {
-    realtime: ["MiniCPM-V-4.7-35B-A3B", "MiniCPM-o-5.5"],
-    vision: ["MiniCPM-V-4.7-35B-A3B"],
+    controller: ["MiniCPM-o-5.5", "MiniCPM-V-4.7-35B-A3B"],
     planner: [],
   },
+  minimax: {
+    controller: ["MiniMax-M4"],
+    planner: ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"],
+  },
   volcengine: {
-    realtime: [],
-    vision: ["doubao-1-5-ui-tars-250428", "doubao-seed-1-6-vision-250815", "doubao-1-5-vision-pro-32k"],
+    controller: ["doubao-1-5-ui-tars-250428", "doubao-seed-1-6-vision-250815"],
     planner: ["doubao-seed-1-6-250615", "doubao-1-5-pro-32k"],
   },
   zhipu: {
-    realtime: [],
-    vision: ["glm-4.6v", "glm-4.5v", "glm-4.1v-thinking-flash"],
-    planner: ["glm-4.7", "glm-4.5", "glm-4-plus"],
+    controller: ["glm-4.6v", "glm-4.5v"],
+    planner: ["glm-4.7", "glm-4.5"],
   },
   deepseek: {
-    realtime: [],
-    vision: ["deepseek-chat"],
+    controller: ["deepseek-chat"],
     planner: ["deepseek-chat", "deepseek-reasoner"],
   },
   moonshot: {
-    realtime: [],
-    vision: ["kimi-k2.5", "moonshot-v1-32k-vision-preview"],
+    controller: ["kimi-k2.5"],
     planner: ["kimi-k2.5", "kimi-k2-0905-preview"],
   },
-  minimax: {
-    realtime: [],
-    vision: ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.5"],
-    planner: ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.5"],
-  },
   openai: {
-    realtime: ["gpt-realtime", "gpt-4o-realtime-preview"],
-    vision: ["gpt-4.1", "gpt-4o", "gpt-5.4"],
+    controller: ["gpt-realtime", "gpt-5.4", "gpt-4.1"],
     planner: ["gpt-5.4", "gpt-4.1", "o4-mini"],
   },
   ollama: {
-    realtime: [],
-    vision: ["qwen2.5vl:7b", "qwen2.5vl:32b", "llama3.2-vision"],
-    planner: ["qwen3:14b", "qwen2.5:14b", "deepseek-r1:14b"],
+    controller: ["qwen2.5vl:7b", "qwen2.5vl:32b"],
+    planner: ["qwen3:14b", "qwen2.5:14b"],
   },
 };
 
 function describeProtocol(cfg: AppConfig): { id: string; label: string } {
-  if (cfg.executionEngine === "http_vlm") {
-    return { id: "vision-sse", label: "标准视觉流 (HTTP SSE)" };
+  const m = (cfg.controllerModel || "").toLowerCase();
+  if (cfg.controllerProvider === "modelbest" && m.includes("minicpm-o")) {
+    return { id: "minicpm-duplex", label: "MiniCPM-o 全双工实时流 (WebSocket)" };
   }
-  const m = (cfg.realtimeModel || "").toLowerCase();
-  if (cfg.realtimeProvider === "modelbest") {
-    if (m.includes("minicpm-o")) {
-      return { id: "omni-fc", label: "MiniCPM-o 全双工 FC (WebSocket)" };
-    }
-    return { id: "vision-sse", label: "标准视觉流 (ModelBest SSE)" };
+  if (
+    (cfg.controllerProvider === "bailian" || cfg.controllerProvider === "openai") &&
+    (m.includes("realtime") || m.includes("omni"))
+  ) {
+    return { id: "qwen-realtime", label: "Qwen / OpenAI 实时视频流 (WebSocket)" };
   }
-  if (cfg.realtimeProvider === "bailian" || cfg.realtimeProvider === "openai") {
-    return { id: "qwen-ws", label: "Qwen / OpenAI 实时流 (WebSocket)" };
-  }
-  return { id: "vision-sse", label: "标准视觉流 (HTTP SSE)" };
+  return { id: "http-vlm", label: "标准视觉流 (OpenAI Compatible HTTP)" };
 }
 
-function detectPresetId(cfg: AppConfig): "standard_vision" | "duplex_omni" | "qwen_realtime" | "custom" {
+function detectPresetId(cfg: AppConfig): "qwen_realtime" | "duplex_omni" | "custom" {
   const plannerIsM4 =
     Boolean(cfg.plannerEnabled) &&
-    cfg.deepPlannerProvider === "minimax" &&
-    cfg.deepPlannerModel === "MiniMax-M4";
-  const visionOff = !cfg.visionEnabled;
+    cfg.plannerProvider === "minimax" &&
+    cfg.plannerModel === "MiniMax-M4";
   if (
-    cfg.executionEngine !== "http_vlm" &&
-    cfg.realtimeProvider === "modelbest" &&
-    cfg.realtimeModel === "MiniCPM-V-4.7-35B-A3B" &&
-    plannerIsM4 &&
-    visionOff
-  ) {
-    return "standard_vision";
-  }
-  if (
-    cfg.executionEngine !== "http_vlm" &&
-    cfg.realtimeProvider === "modelbest" &&
-    cfg.realtimeModel === "MiniCPM-o-5.5" &&
-    plannerIsM4 &&
-    visionOff
-  ) {
-    return "duplex_omni";
-  }
-  if (
-    cfg.executionEngine !== "http_vlm" &&
-    cfg.realtimeProvider === "bailian" &&
-    cfg.realtimeModel === "qwen3.8-omni-flash-realtime" &&
-    plannerIsM4 &&
-    visionOff
+    cfg.controllerProvider === "bailian" &&
+    cfg.controllerModel === "qwen3.8-omni-flash-realtime" &&
+    plannerIsM4
   ) {
     return "qwen_realtime";
+  }
+  if (
+    cfg.controllerProvider === "modelbest" &&
+    cfg.controllerModel === "MiniCPM-o-5.5" &&
+    plannerIsM4
+  ) {
+    return "duplex_omni";
   }
   return "custom";
 }
@@ -174,10 +153,7 @@ function ModelComboBox({
     const spaceBelow = window.innerHeight - rect.bottom - 14;
     const spaceAbove = rect.top - 14;
     const openUpward = spaceBelow < 240 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(
-      140,
-      Math.min(320, openUpward ? spaceAbove : spaceBelow)
-    );
+    const maxHeight = Math.max(140, Math.min(320, openUpward ? spaceAbove : spaceBelow));
     if (openUpward) {
       setMenuStyle({
         position: "fixed",
@@ -239,9 +215,7 @@ function ModelComboBox({
         <div ref={menuRef} className="combo-menu" style={menuStyle}>
           {fetchedFiltered.length > 0 && (
             <>
-              <div className="combo-section">
-                接口实时拉取 ({fetchedFiltered.length})
-              </div>
+              <div className="combo-section">接口实时拉取 ({fetchedFiltered.length})</div>
               {fetchedFiltered.map((m) => (
                 <button
                   key={`f-${m}`}
@@ -285,7 +259,7 @@ function ModelComboBox({
 
           {fetchedFiltered.length === 0 && presetFiltered.length === 0 && (
             <div style={{ padding: "8px 10px", fontSize: 12, color: "var(--text-muted)" }}>
-              未匹配到预设，直接回车或保存即可使用自定义模型「{value}」
+              未匹配到预设，直接保存即可使用自定义模型「{value}」
             </div>
           )}
         </div>,
@@ -343,10 +317,7 @@ export default function SettingsApp() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
 
-  const [csvPath, setCsvPath] = useState("");
   const [selectedProviderId, setSelectedProviderId] = useState<string>("bailian");
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState("");
   const [testingConn, setTestingConn] = useState(false);
   const [connResult, setConnResult] = useState<ConnectionTestResult | null>(null);
   const [usage, setUsage] = useState<UsageStatsSnapshot | null>(null);
@@ -358,21 +329,19 @@ export default function SettingsApp() {
 
   const [hookLogs, setHookLogs] = useState<string[]>([]);
   const [hookStatus, setHookStatus] = useState("");
+  const [newBlacklistItem, setNewBlacklistItem] = useState("");
 
   async function readHookStatus() {
     try {
-      const status = await invoke<{
-        keyboardRegistered: boolean; mouseRegistered: boolean;
-        escPresses: number; escPairs: number; escPolled: number; escHandled: number;
-        moveReceipts: number; clickReceipts: number;
-      }>("get_hook_status");
-      const registered = (v: boolean) => v ? "已注册" : "未注册";
-      setHookStatus(`键盘${registered(status.keyboardRegistered)}，鼠标${registered(status.mouseRegistered)}。钩子收到 Esc ${status.escPresses} 次，双击 ${status.escPairs} 次，备用检测 ${status.escPolled} 次，已处理 ${status.escHandled} 次。已核对移动 ${status.moveReceipts} 次，点击事件 ${status.clickReceipts} 次。`);
+      const status = await invoke<HookStatusSnapshot>("get_hook_status");
+      const registered = (v: boolean) => (v ? "已注册" : "未注册");
+      setHookStatus(
+        `键盘${registered(status.keyboardRegistered)}，鼠标${registered(status.mouseRegistered)}。钩子收到 Esc ${status.escPresses} 次，双击 ${status.escPairs} 次，备用检测 ${status.escPolled} 次，已处理 ${status.escHandled} 次。已核对 AI 移动 ${status.moveReceipts} 次，AI 点击 ${status.clickReceipts} 次。`
+      );
     } catch (e) {
       setHookStatus(`读取失败：${String(e)}`);
     }
   }
-  const [newBlacklistItem, setNewBlacklistItem] = useState("");
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
@@ -418,14 +387,7 @@ export default function SettingsApp() {
       const providers = (prev.providers || []).map((p) =>
         p.id === pid ? { ...p, [field]: value } : p
       );
-      const next: AppConfig = { ...prev, providers };
-      if (pid === "bailian") {
-        if (field === "apiKey") next.apiKey = String(value);
-        if (field === "apiBase") next.openaiCompatibleBase = String(value);
-        if (field === "wsHost") next.apiHost = String(value);
-        if (field === "workspaceId") next.workspaceId = String(value);
-      }
-      return next;
+      return { ...prev, providers };
     });
     setDirty(true);
   }
@@ -446,22 +408,11 @@ export default function SettingsApp() {
     try {
       await invoke("save_config", { newConfig: config });
       setDirty(false);
-      flash("更改已保存");
+      flash("更改已保存（API Key 已使用 DPAPI 加密）");
     } catch (e) {
       flash(`保存失败：${String(e)}`);
     } finally {
       setSaving(false);
-    }
-  }
-
-  async function handleImportCsv() {
-    try {
-      const updated = await invoke<AppConfig>("import_bailian_csv", { csvPath });
-      setConfig(updated);
-      setDirty(false);
-      flash("已导入凭证并保存");
-    } catch (e) {
-      flash(`导入失败：${String(e)}`);
     }
   }
 
@@ -472,7 +423,7 @@ export default function SettingsApp() {
     try {
       await invoke("save_config", { newConfig: config });
       setDirty(false);
-      const res = await invoke<ConnectionTestResult>("test_bailian_connection", {
+      const res = await invoke<ConnectionTestResult>("test_provider_connection", {
         providerId: pid,
       });
       setConnResult(res);
@@ -493,9 +444,6 @@ export default function SettingsApp() {
         latencyMs: 0,
         modelsCount: 0,
         models: [],
-        hasRealtimeOmni: false,
-        hasFastEye: false,
-        hasDeepPlanner: false,
         message: String(e),
       });
     } finally {
@@ -504,6 +452,10 @@ export default function SettingsApp() {
   }
 
   async function handleCaptureTest() {
+    if (config && dirty) {
+      await invoke("save_config", { newConfig: config }).catch(() => {});
+      setDirty(false);
+    }
     setCapturing(true);
     try {
       const res = await invoke<CaptureResult>("test_capture_screen");
@@ -568,7 +520,10 @@ export default function SettingsApp() {
           >
             <BarChart3 size={15} /> 用量与费用
           </button>
-          <button className={`nav-btn ${tab === "memory" ? "active" : ""}`} onClick={() => setTab("memory")}>
+          <button
+            className={`nav-btn ${tab === "memory" ? "active" : ""}`}
+            onClick={() => setTab("memory")}
+          >
             <BookOpen size={15} /> 应用记忆
           </button>
           <button
@@ -578,10 +533,10 @@ export default function SettingsApp() {
             <Monitor size={15} /> 屏幕与性能
           </button>
           <button
-            className={`nav-btn ${tab === "voice" ? "active" : ""}`}
-            onClick={() => setTab("voice")}
+            className={`nav-btn ${tab === "controls" ? "active" : ""}`}
+            onClick={() => setTab("controls")}
           >
-            <Keyboard size={15} /> 语音与快捷键
+            <Keyboard size={15} /> 快捷键与接管
           </button>
           <button
             className={`nav-btn ${tab === "overlay" ? "active" : ""}`}
@@ -605,7 +560,13 @@ export default function SettingsApp() {
                   runtime.privacyShield ? "privacy" : runtime.active ? "running" : ""
                 }`}
               />
-              {runtime.privacyShield ? "隐私遮蔽" : runtime.pauseReason ? "已暂停" : runtime.active ? "运行中" : "待机"}
+              {runtime.privacyShield
+                ? "隐私遮蔽"
+                : runtime.pauseReason
+                ? "已暂停"
+                : runtime.active
+                ? "运行中"
+                : "待机"}
             </span>
             <button
               className="btn btn-ghost"
@@ -618,9 +579,9 @@ export default function SettingsApp() {
           <button
             className="btn"
             style={{ width: "100%" }}
-            onClick={() => invoke("set_active", { active: true })}
+            onClick={() => invoke("show_command_bar").catch(console.error)}
           >
-            打开指令输入框
+            打开悬浮指令条
           </button>
         </div>
       </aside>
@@ -629,523 +590,378 @@ export default function SettingsApp() {
       <div className="content-pane">
         <div className="scroll-container">
           <div className="inner">
-            {/* TAB 1: MODEL & MULTI-PROVIDER MIX-AND-MATCH */}
-            {tab === "model" && (() => {
-              const providers = config.providers || [];
-              const activeProv =
-                providers.find((p) => p.id === selectedProviderId) || providers[0];
-              const rtProv = providers.find((p) => p.id === (config.realtimeProvider || "bailian"));
-              const visionProv = providers.find((p) => p.id === (config.fastEyeProvider || "bailian"));
-              const plannerProv = providers.find((p) => p.id === (config.deepPlannerProvider || "bailian"));
+            {/* TAB 1: MODEL & PROVIDERS */}
+            {tab === "model" &&
+              (() => {
+                const providers = config.providers || [];
+                const activeProv =
+                  providers.find((p) => p.id === selectedProviderId) || providers[0];
+                const ctrlProv = providers.find((p) => p.id === config.controllerProvider);
+                const plannerProv = providers.find((p) => p.id === config.plannerProvider);
 
-              const rtPresets = PROVIDER_MODEL_PRESETS[config.realtimeProvider || "bailian"]?.realtime || [];
-              const visionPresets = PROVIDER_MODEL_PRESETS[config.fastEyeProvider || "bailian"]?.vision || [];
-              const plannerPresets = PROVIDER_MODEL_PRESETS[config.deepPlannerProvider || "bailian"]?.planner || [];
+                const ctrlPresets =
+                  PROVIDER_MODEL_PRESETS[config.controllerProvider]?.controller || [];
+                const plannerPresets =
+                  PROVIDER_MODEL_PRESETS[config.plannerProvider]?.planner || [];
 
-              const rtFetched =
-                config.realtimeProvider === "modelbest"
-                  ? rtProv?.cachedModels || []
-                  : (rtProv?.cachedModels || []).filter((m) =>
-                      m.toLowerCase().includes("realtime")
-                    );
-              const visionFetched = visionProv?.cachedModels || [];
-              const plannerFetched = plannerProv?.cachedModels || [];
-              const proto = describeProtocol(config);
-              const activePreset = detectPresetId(config);
-              const activeControllerProvider =
-                config.executionEngine === "http_vlm"
-                  ? config.fastEyeProvider
-                  : config.realtimeProvider;
-              const activeControllerModel =
-                config.executionEngine === "http_vlm"
-                  ? config.fastEyeModel
-                  : config.realtimeModel;
-              const controllerCredOk = Boolean(
-                providers.find((p) => p.id === activeControllerProvider)?.apiKey?.trim() ||
-                  activeControllerProvider === "ollama"
-              );
+                const ctrlFetched = ctrlProv?.cachedModels || [];
+                const plannerFetched = plannerProv?.cachedModels || [];
+                const proto = describeProtocol(config);
+                const activePreset = detectPresetId(config);
+                const controllerCredOk = Boolean(
+                  ctrlProv?.apiKey?.trim() || config.controllerProvider === "ollama"
+                );
 
-              function applyPreset(preset: "standard_vision" | "duplex_omni" | "qwen_realtime") {
-                setConfig((prev) => {
-                  if (!prev) return prev;
-                  if (preset === "standard_vision") {
+                function applyPreset(preset: "qwen_realtime" | "duplex_omni") {
+                  setConfig((prev) => {
+                    if (!prev) return prev;
+                    if (preset === "qwen_realtime") {
+                      return {
+                        ...prev,
+                        controllerProvider: "bailian",
+                        controllerModel: "qwen3.8-omni-flash-realtime",
+                        plannerEnabled: true,
+                        plannerProvider: "minimax",
+                        plannerModel: "MiniMax-M4",
+                      };
+                    }
                     return {
                       ...prev,
-                      executionEngine: "realtime_stream",
-                      realtimeProvider: "modelbest",
-                      realtimeModel: "MiniCPM-V-4.7-35B-A3B",
+                      controllerProvider: "modelbest",
+                      controllerModel: "MiniCPM-o-5.5",
                       plannerEnabled: true,
-                      deepPlannerProvider: "minimax",
-                      deepPlannerModel: "MiniMax-M4",
-                      visionEnabled: false,
-                      voiceDisabled: true,
-                      muteVoice: true,
+                      plannerProvider: "minimax",
+                      plannerModel: "MiniMax-M4",
                     };
-                  }
-                  if (preset === "duplex_omni") {
-                    return {
-                      ...prev,
-                      executionEngine: "realtime_stream",
-                      realtimeProvider: "modelbest",
-                      realtimeModel: "MiniCPM-o-5.5",
-                      plannerEnabled: true,
-                      deepPlannerProvider: "minimax",
-                      deepPlannerModel: "MiniMax-M4",
-                      visionEnabled: false,
-                      voiceDisabled: true,
-                      muteVoice: true,
-                    };
-                  }
-                  return {
-                    ...prev,
-                    executionEngine: "realtime_stream",
-                    realtimeProvider: "bailian",
-                    realtimeModel: "qwen3.8-omni-flash-realtime",
-                    plannerEnabled: true,
-                    deepPlannerProvider: "minimax",
-                    deepPlannerModel: "MiniMax-M4",
-                    visionEnabled: false,
-                  };
-                });
-                setSelectedProviderId(preset === "qwen_realtime" ? "bailian" : "modelbest");
-                setDirty(true);
-                flash("已应用模型组合预设，请确认对应 API Key 并点击「保存更改」");
-              }
+                  });
+                  setSelectedProviderId(preset === "qwen_realtime" ? "bailian" : "modelbest");
+                  setDirty(true);
+                  flash("已应用模型组合预设，请确认对应 API Key 并点击「保存更改」");
+                }
 
-              return (
-                <>
-                  <div className="page-header">
-                    <h1 className="page-title">模型与接口</h1>
-                    <p className="page-desc">
-                      配置执行主控、按需任务规划与可选视觉辅助模型。密钥使用 Windows DPAPI 绑定当前账户保存。
-                    </p>
-                  </div>
+                return (
+                  <>
+                    <div className="page-header">
+                      <h1 className="page-title">模型与接口</h1>
+                      <p className="page-desc">
+                        配置视觉实时主控与按需规划模型。所有 API Key 均通过 Windows DPAPI 绑定当前账户加密保存。
+                      </p>
+                    </div>
 
-                  {/* Active Runtime Overview */}
-                  <div className="status-summary-grid">
-                    <div className="status-summary-card">
-                      <div className="status-summary-label">当前主控模型</div>
-                      <div className="status-summary-val mono">{activeControllerModel || "未配置"}</div>
-                      <div className="status-summary-sub">
-                        {activeControllerProvider} · {controllerCredOk ? "凭据就绪" : "缺少 API Key"}
-                      </div>
-                    </div>
-                    <div className="status-summary-card">
-                      <div className="status-summary-label">交互协议</div>
-                      <div className="status-summary-val">{proto.label}</div>
-                      <div className="status-summary-sub">
-                        {config.voiceDisabled ? "纯文字交互（无麦克风）" : "支持文字与语音"}
-                      </div>
-                    </div>
-                    <div className="status-summary-card">
-                      <div className="status-summary-label">任务规划（按需）</div>
-                      <div className="status-summary-val">
-                        {config.plannerEnabled && config.deepPlannerModel
-                          ? config.deepPlannerModel
-                          : "已关闭"}
-                      </div>
-                      <div className="status-summary-sub">
-                        {config.plannerEnabled ? `${config.deepPlannerProvider} · 简单任务不触发` : "单模型独立执行"}
-                      </div>
-                    </div>
-                    <div className="status-summary-card">
-                      <div className="status-summary-label">独立视觉辅助</div>
-                      <div className="status-summary-val">
-                        {config.visionEnabled && config.fastEyeModel
-                          ? config.fastEyeModel
-                          : "已关闭"}
-                      </div>
-                      <div className="status-summary-sub">
-                        {config.visionEnabled ? `${config.fastEyeProvider} · 仅提供建议` : "默认由主控自主判断"}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Quick Configuration Presets */}
-                  <div className="group">
-                    <div className="group-label">快速配置预设（不限制下方自定义组合）</div>
-                    <div className="preset-grid">
-                      <button
-                        type="button"
-                        className={`preset-card ${activePreset === "standard_vision" ? "active" : ""}`}
-                        onClick={() => applyPreset("standard_vision")}
-                      >
-                        <div className="preset-title">标准视觉模式</div>
-                        <div className="preset-models mono">MiniCPM-V-4.7-35B-A3B + MiniMax-M4</div>
-                        <div className="preset-desc">文字下达任务、按需截图与局部高清放大，无需麦克风</div>
-                      </button>
-                      <button
-                        type="button"
-                        className={`preset-card ${activePreset === "duplex_omni" ? "active" : ""}`}
-                        onClick={() => applyPreset("duplex_omni")}
-                      >
-                        <div className="preset-title">全双工实时模式</div>
-                        <div className="preset-models mono">MiniCPM-o-5.5 + MiniMax-M4</div>
-                        <div className="preset-desc">原生 FC 全双工实时视觉，支持静音输入与纯文字纠偏</div>
-                      </button>
-                      <button
-                        type="button"
-                        className={`preset-card ${activePreset === "qwen_realtime" ? "active" : ""}`}
-                        onClick={() => applyPreset("qwen_realtime")}
-                      >
-                        <div className="preset-title">Qwen 实时模式</div>
-                        <div className="preset-models mono">qwen3.8-omni-flash-realtime + MiniMax-M4</div>
-                        <div className="preset-desc">阿里云百炼实时流基线，兼容实时语音与文字任务</div>
-                      </button>
-                      <div className={`preset-card muted ${activePreset === "custom" ? "active" : ""}`}>
-                        <div className="preset-title">自定义模式</div>
-                        <div className="preset-models">自由混搭任意兼容模型</div>
-                        <div className="preset-desc">可在下方独立切换各角色服务商、模型 ID 与开关</div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="group">
-                    <div className="group-label">服务商凭证库（切换互不覆盖）</div>
-                    <div className="group-box">
-                      <div className="row stack">
-                        <div className="provider-pills">
-                          {providers.map((p) => {
-                            const ready = Boolean(p.apiKey?.trim()) || p.id === "ollama";
-                            return (
-                              <button
-                                key={p.id}
-                                type="button"
-                                className={`provider-pill ${activeProv?.id === p.id ? "active" : ""}`}
-                                onClick={() => {
-                                  setSelectedProviderId(p.id);
-                                  setConnResult(null);
-                                }}
-                              >
-                                <span className={`provider-dot ${ready ? "ready" : ""}`} />
-                                {p.name.split(" ")[0]}
-                              </button>
-                            );
-                          })}
+                    <div className="status-summary-grid">
+                      <div className="status-summary-card">
+                        <div className="status-summary-label">视觉主控模型</div>
+                        <div className="status-summary-val mono">
+                          {config.controllerModel || "未配置"}
+                        </div>
+                        <div className="status-summary-sub">
+                          {config.controllerProvider} ·{" "}
+                          <span style={{ color: controllerCredOk ? "var(--ok)" : "var(--err)" }}>
+                            {controllerCredOk ? "凭据就绪" : "缺少 API Key"}
+                          </span>
                         </div>
                       </div>
+                      <div className="status-summary-card">
+                        <div className="status-summary-label">自动匹配协议</div>
+                        <div className="status-summary-val">{proto.label}</div>
+                        <div className="status-summary-sub">
+                          文字指令 + 实时视频流（切换模型自动适配）
+                        </div>
+                      </div>
+                      <div className="status-summary-card">
+                        <div className="status-summary-label">按需规划 (Planner)</div>
+                        <div className="status-summary-val">
+                          {config.plannerEnabled && config.plannerModel
+                            ? config.plannerModel
+                            : "已关闭"}
+                        </div>
+                        <div className="status-summary-sub">
+                          {config.plannerEnabled
+                            ? `${config.plannerProvider} · 简单任务零调用`
+                            : "单模型独立执行"}
+                        </div>
+                      </div>
+                      <div className="status-summary-card">
+                        <div className="status-summary-label">经验记忆学习</div>
+                        <div className="status-summary-val">
+                          {config.autoLearning ? "后台自动沉淀" : "仅手动维护"}
+                        </div>
+                        <div className="status-summary-sub">
+                          命中隐私黑名单的任务严禁自动学习
+                        </div>
+                      </div>
+                    </div>
 
-                      {activeProv && (
-                        <>
-                          {activeProv.id === "bailian" && (
-                            <div className="row stack">
-                              <div className="row-info">
-                                <div className="row-title">从百炼 CSV 一键导入</div>
-                                <div className="row-sub">凭证仅保存在本机用户目录，不写入项目文件</div>
-                              </div>
-                              <div style={{ display: "flex", gap: 8 }}>
-                                <input
-                                  className="input mono full"
-                                  value={csvPath}
-                                  onChange={(e) => setCsvPath(e.target.value)}
-                                  placeholder="输入 CSV 文件路径"
-                                />
-                                <button className="btn" onClick={handleImportCsv}>
-                                  导入
+                    <div className="group">
+                      <div className="group-label">快速配置预设（不限制下方自由混搭）</div>
+                      <div className="preset-grid">
+                        <button
+                          type="button"
+                          className={`preset-card ${activePreset === "qwen_realtime" ? "active" : ""}`}
+                          onClick={() => applyPreset("qwen_realtime")}
+                        >
+                          <div className="preset-title">Qwen 实时视频流（V1 主力）</div>
+                          <div className="preset-models mono">
+                            qwen3.8-omni-flash-realtime + MiniMax-M4
+                          </div>
+                          <div className="preset-desc">
+                            阿里云百炼 WebSocket 实时推帧，低延迟闭环首选
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className={`preset-card ${activePreset === "duplex_omni" ? "active" : ""}`}
+                          onClick={() => applyPreset("duplex_omni")}
+                        >
+                          <div className="preset-title">MiniCPM-o 全双工（二阶段）</div>
+                          <div className="preset-models mono">MiniCPM-o-5.5 + MiniMax-M4</div>
+                          <div className="preset-desc">
+                            面壁原生 fc_duplex 全双工实时视觉流（M5 接入）
+                          </div>
+                        </button>
+                        <div className={`preset-card muted ${activePreset === "custom" ? "active" : ""}`}>
+                          <div className="preset-title">自定义组合</div>
+                          <div className="preset-models">自由混搭任意兼容服务商</div>
+                          <div className="preset-desc">
+                            在下方独立选择主控与规划模型，后端自动匹配协议
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="group">
+                      <div className="group-label">服务商凭证库（切换互不覆盖，DPAPI 加密落盘）</div>
+                      <div className="group-box">
+                        <div className="row stack">
+                          <div className="provider-pills">
+                            {providers.map((p) => {
+                              const ready = Boolean(p.apiKey?.trim()) || p.id === "ollama";
+                              return (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  className={`provider-pill ${activeProv?.id === p.id ? "active" : ""}`}
+                                  onClick={() => {
+                                    setSelectedProviderId(p.id);
+                                    setConnResult(null);
+                                  }}
+                                >
+                                  <span className={`provider-dot ${ready ? "ready" : ""}`} />
+                                  {p.name.split(" ")[0]}
                                 </button>
-                              </div>
-                            </div>
-                          )}
-
-                          <div className="row stack">
-                            <div className="row-title">
-                              {activeProv.name} — API Key
-                              {activeProv.id === "ollama" ? "（本地模型可留空）" : ""}
-                            </div>
-                            <input
-                              className="input mono full"
-                              type="password"
-                              value={activeProv.apiKey}
-                              onChange={(e) =>
-                                updateProviderField(activeProv.id, "apiKey", e.target.value)
-                              }
-                              placeholder={activeProv.id === "ollama" ? "本地服务无需填写" : "sk-..."}
-                            />
+                              );
+                            })}
                           </div>
+                        </div>
 
-                          <div className="row stack">
-                            <div className="row-title">OpenAI 兼容接口地址 (Base URL)</div>
-                            <input
-                              className="input mono full"
-                              value={activeProv.apiBase}
-                              onChange={(e) =>
-                                updateProviderField(activeProv.id, "apiBase", e.target.value)
-                              }
-                            />
-                          </div>
-
-                          {(activeProv.id === "bailian" || activeProv.id === "modelbest" || activeProv.id === "openai") && (
+                        {activeProv && (
+                          <>
                             <div className="row stack">
-                              <div className="row-title">Realtime WebSocket 主机</div>
+                              <div className="row-title">
+                                {activeProv.name} — API Key
+                                {activeProv.id === "ollama" ? "（本地模型可留空）" : ""}
+                              </div>
                               <input
                                 className="input mono full"
-                                value={activeProv.wsHost}
+                                type="password"
+                                value={activeProv.apiKey}
                                 onChange={(e) =>
-                                  updateProviderField(activeProv.id, "wsHost", e.target.value)
+                                  updateProviderField(activeProv.id, "apiKey", e.target.value)
+                                }
+                                placeholder={
+                                  activeProv.id === "ollama" ? "本地服务无需填写" : "sk-..."
                                 }
                               />
                             </div>
-                          )}
 
-                          <div className="row">
-                            <div className="row-info">
-                              <div className="row-title">
-                                连通性校验 & 拉取模型列表
-                                {activeProv.cachedModels?.length > 0 && (
-                                  <span style={{ color: "var(--ok)", fontWeight: 500, marginLeft: 8, fontSize: 11.5 }}>
-                                    已缓存 {activeProv.cachedModels.length} 个模型
-                                  </span>
-                                )}
-                              </div>
-                              <div className="row-sub">
-                                检测 {activeProv.name} 接口并自动拉取账号下全部可用模型到下方下拉菜单
-                              </div>
-                            </div>
-                            <button
-                              className="btn"
-                              onClick={() => handleTestConn(activeProv.id)}
-                              disabled={testingConn}
-                            >
-                              {testingConn ? "拉取中..." : "测试并拉取模型"}
-                            </button>
-                          </div>
-
-                          {connResult && (
                             <div className="row stack">
-                              <div className={`notice ${connResult.ok ? "ok" : "err"}`}>
-                                <div>{connResult.message}</div>
-                              </div>
+                              <div className="row-title">OpenAI 兼容接口地址 (Base URL)</div>
+                              <input
+                                className="input mono full"
+                                value={activeProv.apiBase}
+                                onChange={(e) =>
+                                  updateProviderField(activeProv.id, "apiBase", e.target.value)
+                                }
+                              />
                             </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </div>
 
-                  <div className="group">
-                    <div className="group-label">执行引擎与模型自由混搭</div>
-                    <div className="group-box">
-                      <div className="row">
-                        <div className="row-info">
-                          <div className="row-title">主执行引擎</div>
-                          <div className="row-sub">
-                            实时视频流直驱（DXGI + Omni 长连接）最快；若使用豆包/GLM/本地视觉模型可选 HTTP 模式
-                          </div>
-                        </div>
-                        <select
-                          className="select compact"
-                          value={config.executionEngine || "realtime_stream"}
-                          onChange={(e) => setField("executionEngine", e.target.value)}
-                        >
-                          <option value="realtime_stream">实时视频流直驱（推荐）</option>
-                          <option value="http_vlm">HTTP 视觉模型模式</option>
-                        </select>
-                      </div>
+                            {(activeProv.id === "bailian" ||
+                              activeProv.id === "modelbest" ||
+                              activeProv.id === "openai") && (
+                              <div className="row stack">
+                                <div className="row-title">Realtime WebSocket 地址</div>
+                                <input
+                                  className="input mono full"
+                                  value={activeProv.wsHost}
+                                  onChange={(e) =>
+                                    updateProviderField(activeProv.id, "wsHost", e.target.value)
+                                  }
+                                />
+                              </div>
+                            )}
 
-                      <div className="row stack">
-                        <div className="row-info">
-                          <div className="row-title">1. 执行主控模型</div>
-                          <div className="row-sub">
-                            负责观察桌面、规划单步动作、执行工具与判断完成（支持百炼、ModelBest、OpenAI 等）
-                          </div>
-                        </div>
-                        <div className="role-pair">
-                          <select
-                            className="select"
-                            style={{ width: 170, flexShrink: 0 }}
-                            value={config.realtimeProvider || "bailian"}
-                            onChange={(e) => {
-                              const pid = e.target.value;
-                              setField("realtimeProvider", pid);
-                              const first =
-                                PROVIDER_MODEL_PRESETS[pid]?.realtime?.[0] ||
-                                PROVIDER_MODEL_PRESETS[pid]?.vision?.[0];
-                              if (first) setField("realtimeModel", first);
-                            }}
-                          >
-                            {providers.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name.split(" ")[0]}
-                              </option>
-                            ))}
-                          </select>
-                          <ModelComboBox
-                            value={config.realtimeModel}
-                            onChange={(v) => setField("realtimeModel", v)}
-                            fetchedModels={rtFetched}
-                            presetModels={rtPresets}
-                            placeholder="选择或输入主控模型 ID"
-                          />
-                        </div>
-                      </div>
+                            <div className="row">
+                              <div className="row-info">
+                                <div className="row-title">
+                                  连通性校验 & 拉取模型列表
+                                  {activeProv.cachedModels?.length > 0 && (
+                                    <span
+                                      style={{
+                                        color: "var(--ok)",
+                                        fontWeight: 500,
+                                        marginLeft: 8,
+                                        fontSize: 11.5,
+                                      }}
+                                    >
+                                      已缓存 {activeProv.cachedModels.length} 个模型
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="row-sub">
+                                  检测 {activeProv.name} 接口连通性并自动拉取可用模型到下方菜单
+                                </div>
+                              </div>
+                              <button
+                                className="btn"
+                                onClick={() => handleTestConn(activeProv.id)}
+                                disabled={testingConn}
+                              >
+                                {testingConn ? "检测中..." : "测试并拉取模型"}
+                              </button>
+                            </div>
 
-                      <div className="row">
-                        <div className="row-info">
-                          <div className="row-title">启用按需任务规划模型（推荐 MiniMax-M4）</div>
-                          <div className="row-sub">
-                            仅在主控模型遇到复杂多阶段任务或异常时自主咨询，不阻塞首步操作，关闭后完全单模型隔离
-                          </div>
-                        </div>
-                        <label className="switch">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(config.plannerEnabled)}
-                            onChange={(e) => setField("plannerEnabled", e.target.checked)}
-                          />
-                          <span className="slider" />
-                        </label>
-                      </div>
-
-                      <div className="row stack">
-                        <div className="row-info">
-                          <div className="row-title">2. 任务规划模型</div>
-                          <div className="row-sub">复杂任务拆解、重新规划与异常恢复建议（不自动覆盖主控决策）</div>
-                        </div>
-                        <div className="role-pair">
-                          <select
-                            className="select"
-                            style={{ width: 170, flexShrink: 0 }}
-                            value={config.deepPlannerProvider || "minimax"}
-                            onChange={(e) => {
-                              const pid = e.target.value;
-                              setField("deepPlannerProvider", pid);
-                              const first = PROVIDER_MODEL_PRESETS[pid]?.planner?.[0];
-                              if (first) setField("deepPlannerModel", first);
-                            }}
-                          >
-                            {providers.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name.split(" ")[0]}
-                              </option>
-                            ))}
-                          </select>
-                          <ModelComboBox
-                            value={config.deepPlannerModel}
-                            onChange={(v) => setField("deepPlannerModel", v)}
-                            fetchedModels={plannerFetched}
-                            presetModels={plannerPresets}
-                            placeholder="选择或输入规划模型 ID（如 MiniMax-M4）"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="row">
-                        <div className="row-info">
-                          <div className="row-title">启用独立视觉辅助模型（如 qwen3.8-27b，默认关闭）</div>
-                          <div className="row-sub">
-                            开启后在操作停滞或终态复核时提供独立视觉建议，不强制替换主控行动
-                          </div>
-                        </div>
-                        <label className="switch">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(config.visionEnabled)}
-                            onChange={(e) => setField("visionEnabled", e.target.checked)}
-                          />
-                          <span className="slider" />
-                        </label>
-                      </div>
-
-                      <div className="row stack">
-                        <div className="row-info">
-                          <div className="row-title">3. 可选独立视觉辅助模型</div>
-                          <div className="row-sub">用于可选视觉定位与停滞建议；检测使用两张合成图，不上传桌面。</div>
-                          <div style={{marginTop: 8}}>
-                            <button className="btn btn-ghost" disabled={probing} onClick={async () => {
-                              setProbing(true);
-                              setProbeResult("");
-                              try {
-                                setProbeResult(await invoke<string>("probe_vision", { config }));
-                              } catch (error) {
-                                setProbeResult("检测中止 · " + String(error));
-                              } finally {
-                                setProbing(false);
-                              }
-                            }}>{probing ? "正在检测…" : "检测视觉能力"}</button>
-                            {probeResult && <div className="row-sub" role="status">{probeResult}</div>}
-                          </div>
-                        </div>
-                        <div className="role-pair">
-                          <select
-                            className="select"
-                            style={{ width: 170, flexShrink: 0 }}
-                            value={config.fastEyeProvider || "bailian"}
-                            onChange={(e) => {
-                              const pid = e.target.value;
-                              setField("fastEyeProvider", pid);
-                              const first = PROVIDER_MODEL_PRESETS[pid]?.vision?.[0];
-                              if (first) setField("fastEyeModel", first);
-                            }}
-                          >
-                            {providers.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name.split(" ")[0]}
-                              </option>
-                            ))}
-                          </select>
-                          <ModelComboBox
-                            value={config.fastEyeModel}
-                            onChange={(v) => setField("fastEyeModel", v)}
-                            fetchedModels={visionFetched}
-                            presetModels={visionPresets}
-                            placeholder="选择模型或手填任意模型 ID"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="row">
-                        <div className="row-info">
-                          <div className="row-title">纯文字交互模式（关闭麦克风语音输入）</div>
-                          <div className="row-sub">开启后无需麦克风权限，标准视觉和全双工模型均仅通过文字下达任务</div>
-                        </div>
-                        <label className="switch">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(config.voiceDisabled)}
-                            onChange={(e) => setField("voiceDisabled", e.target.checked)}
-                          />
-                          <span className="slider" />
-                        </label>
-                      </div>
-
-                      <div className="row">
-                        <div className="row-info">
-                          <div className="row-title">关闭模型语音输出</div>
-                          <div className="row-sub">静默执行任务，仅通过悬浮字幕与步骤日志反馈进度</div>
-                        </div>
-                        <label className="switch">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(config.muteVoice)}
-                            onChange={(e) => setField("muteVoice", e.target.checked)}
-                          />
-                          <span className="slider" />
-                        </label>
-                      </div>
-
-                      <div className="row">
-                        <div className="row-info">
-                          <div className="row-title">实时语音播报音色</div>
-                          <div className="row-sub">实时语音模式使用的默认人声</div>
-                        </div>
-                        <select
-                          className="select compact"
-                          value={config.realtimeVoice}
-                          onChange={(e) => setField("realtimeVoice", e.target.value)}
-                        >
-                          <option value="Tina">Tina（百炼默认）</option>
-                          <option value="alloy">alloy（OpenAI）</option>
-                          <option value="shimmer">shimmer（OpenAI）</option>
-                        </select>
+                            {connResult && (
+                              <div className="row stack">
+                                <div className={`notice ${connResult.ok ? "ok" : "err"}`}>
+                                  <div>
+                                    {connResult.message}
+                                    {connResult.ok && connResult.modelsCount > 0
+                                      ? ` · 拉取到 ${connResult.modelsCount} 个模型`
+                                      : ""}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
                       </div>
                     </div>
-                  </div>
-                </>
-              );
-            })()}
+
+                    <div className="group">
+                      <div className="group-label">模型角色绑定</div>
+                      <div className="group-box">
+                        <div className="row stack">
+                          <div className="row-info">
+                            <div className="row-title">1. 视觉执行主控模型</div>
+                            <div className="row-sub">
+                              负责实时观看屏幕、决策动作原语与汇报进度（待机切换立即生效，运行中则下次任务生效）
+                            </div>
+                          </div>
+                          <div className="role-pair">
+                            <select
+                              className="select"
+                              style={{ width: 170, flexShrink: 0 }}
+                              value={config.controllerProvider}
+                              onChange={(e) => {
+                                const pid = e.target.value;
+                                setField("controllerProvider", pid);
+                                const first = PROVIDER_MODEL_PRESETS[pid]?.controller?.[0];
+                                if (first) setField("controllerModel", first);
+                              }}
+                            >
+                              {providers.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name.split(" ")[0]}
+                                </option>
+                              ))}
+                            </select>
+                            <ModelComboBox
+                              value={config.controllerModel}
+                              onChange={(v) => setField("controllerModel", v)}
+                              fetchedModels={ctrlFetched}
+                              presetModels={ctrlPresets}
+                              placeholder="选择或输入主控模型 ID"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="row">
+                          <div className="row-info">
+                            <div className="row-title">启用按需规划模型（Planner）</div>
+                            <div className="row-sub">
+                              启动时待命零开销，仅在复杂拆解、停滞救场或完成复核时唤醒（目标 1.5–3s，硬超时 6–8s）
+                            </div>
+                          </div>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(config.plannerEnabled)}
+                              onChange={(e) => setField("plannerEnabled", e.target.checked)}
+                            />
+                            <span className="slider" />
+                          </label>
+                        </div>
+
+                        <div className="row stack">
+                          <div className="row-info">
+                            <div className="row-title">2. 任务规划模型（自动适配多模态 / 纯文本）</div>
+                            <div className="row-sub">
+                              多模态模型附带最新 1 张截图，纯文本模型自动降级为窗口与步骤摘要
+                            </div>
+                          </div>
+                          <div className="role-pair">
+                            <select
+                              className="select"
+                              style={{ width: 170, flexShrink: 0 }}
+                              value={config.plannerProvider}
+                              onChange={(e) => {
+                                const pid = e.target.value;
+                                setField("plannerProvider", pid);
+                                const first = PROVIDER_MODEL_PRESETS[pid]?.planner?.[0];
+                                if (first) setField("plannerModel", first);
+                              }}
+                            >
+                              {providers.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name.split(" ")[0]}
+                                </option>
+                              ))}
+                            </select>
+                            <ModelComboBox
+                              value={config.plannerModel}
+                              onChange={(v) => setField("plannerModel", v)}
+                              fetchedModels={plannerFetched}
+                              presetModels={plannerPresets}
+                              placeholder="选择或输入规划模型 ID（如 MiniMax-M4）"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="row">
+                          <div className="row-info">
+                            <div className="row-title">任务后异步自动沉淀应用记忆</div>
+                            <div className="row-sub">
+                              仅对成功且多步的任务在后台提炼记忆并默认启用；命中隐私黑名单绝不学习
+                            </div>
+                          </div>
+                          <label className="switch">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(config.autoLearning)}
+                              onChange={(e) => setField("autoLearning", e.target.checked)}
+                            />
+                            <span className="slider" />
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
 
             {tab === "memory" && <Playbooks />}
-            {/* TAB 1.5: TOKEN USAGE & COST */}
+
+            {/* TAB: USAGE */}
             {tab === "usage" && (
               <>
                 <div className="page-header">
@@ -1153,7 +969,7 @@ export default function SettingsApp() {
                     <div>
                       <h1 className="page-title">用量与费用</h1>
                       <p className="page-desc">
-                        实时统计所有模型调用的输入/输出 Token 与参考估算费用（持久化保存在本机）。
+                        实时统计所有模型调用的输入/输出 Token 与参考估算费用（保存在本地数据目录）。
                       </p>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
@@ -1182,7 +998,8 @@ export default function SettingsApp() {
                     <div className="usage-card-label">今日消耗 ({usage?.todayDate || "-"})</div>
                     <div className="usage-card-val">{fmtNum(usage?.todayTotalTokens || 0)}</div>
                     <div className="usage-card-sub">
-                      输入 {fmtNum(usage?.todayInputTokens || 0)} · 输出 {fmtNum(usage?.todayOutputTokens || 0)}
+                      输入 {fmtNum(usage?.todayInputTokens || 0)} · 输出{" "}
+                      {fmtNum(usage?.todayOutputTokens || 0)}
                     </div>
                   </div>
                   <div className="usage-card">
@@ -1196,7 +1013,7 @@ export default function SettingsApp() {
                     <div className="usage-card-label">已知费用估算</div>
                     <div className="usage-card-val">{fmtCost(usage?.totalCostCny || 0)}</div>
                     <div className="usage-card-sub">
-                      今日约 {fmtCost(usage?.todayCostCny || 0)}（未计入未知费用）
+                      今日约 {fmtCost(usage?.todayCostCny || 0)}（日预算上限 ¥{config.maxDailyCostCny}）
                     </div>
                   </div>
                 </div>
@@ -1220,20 +1037,30 @@ export default function SettingsApp() {
                             <tr key={`${b.providerId}-${b.model}`}>
                               <td>
                                 <span style={{ fontWeight: 500 }}>{b.model}</span>
-                                <span style={{ color: "var(--text-muted)", marginLeft: 6, fontSize: 11 }}>
+                                <span
+                                  style={{
+                                    color: "var(--text-muted)",
+                                    marginLeft: 6,
+                                    fontSize: 11,
+                                  }}
+                                >
                                   {b.providerId}
                                 </span>
                               </td>
                               <td className="num">{b.calls}</td>
                               <td className="num">{fmtNum(b.inputTokens)}</td>
                               <td className="num">{fmtNum(b.outputTokens)}</td>
-                              <td className="num">{b.priceKnown ? fmtCost(b.estimatedCostCny) : "费用未知"}</td>
+                              <td className="num">
+                                {b.priceKnown ? fmtCost(b.estimatedCostCny) : "费用未知"}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
                     ) : (
-                      <div className="usage-empty">暂无模型调用记录，执行任意任务后会自动实时更新。</div>
+                      <div className="usage-empty">
+                        暂无模型调用记录，执行任意任务后会自动实时更新。
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1255,7 +1082,16 @@ export default function SettingsApp() {
                           {usage.recentTasks.map((t, idx) => (
                             <tr key={`${t.timestamp}-${idx}`}>
                               <td>
-                                <div style={{ fontWeight: 500, maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={t.task}>
+                                <div
+                                  style={{
+                                    fontWeight: 500,
+                                    maxWidth: 260,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={t.task}
+                                >
                                   {t.task}
                                 </div>
                                 <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
@@ -1264,7 +1100,11 @@ export default function SettingsApp() {
                               </td>
                               <td className="num">{t.steps}</td>
                               <td className="num">{fmtNum(t.totalTokens)}</td>
-                              <td className="num">{t.accounting?.unknownCalls ? "费用未知" : fmtCost(t.estimatedCostCny)}</td>
+                              <td className="num">
+                                {t.accounting?.unknownCalls
+                                  ? "费用未知"
+                                  : fmtCost(t.estimatedCostCny)}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -1277,21 +1117,23 @@ export default function SettingsApp() {
               </>
             )}
 
-            {/* TAB 2: CAPTURE */}
+            {/* TAB: CAPTURE */}
             {tab === "capture" && (
               <>
                 <div className="page-header">
                   <h1 className="page-title">屏幕与性能</h1>
-                  <p className="page-desc">调整屏幕采集清晰度与帧率，平衡识别精度与流量消耗。</p>
+                  <p className="page-desc">
+                    调整硬件采屏清晰度、动态帧率与本地轨迹录制，平衡识别精度与流量消耗。
+                  </p>
                 </div>
 
                 <div className="group">
-                  <div className="group-label">采集参数</div>
+                  <div className="group-label">采集与录制参数</div>
                   <div className="group-box">
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">采集显示器</div>
-                        <div className="row-sub">支持主屏、跟随当前前台窗口所在屏或指定扩展屏</div>
+                        <div className="row-sub">支持主屏、跟随前台窗口所在屏或指定扩展屏</div>
                       </div>
                       <select
                         className="select compact"
@@ -1311,7 +1153,7 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">画面缩放宽度</div>
-                        <div className="row-sub">越高越清晰，较低宽度可进一步降低响应耗时</div>
+                        <div className="row-sub">越高越清晰，局部小字可由模型按需高清特写</div>
                       </div>
                       <select
                         className="select compact"
@@ -1327,7 +1169,7 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">待机采样帧率</div>
-                        <div className="row-sub">无操作时保持较低频率以节省额度</div>
+                        <div className="row-sub">静止时降频并跳过无变化帧以节省 Token</div>
                       </div>
                       <div className="range-wrap">
                         <input
@@ -1344,14 +1186,14 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">执行采样帧率</div>
-                        <div className="row-sub">活跃操作期间的视频刷新频率</div>
+                        <div className="row-title">动作后提帧率</div>
+                        <div className="row-sub">每次动作后 1–2 秒拉高帧率捕获弹窗与动画</div>
                       </div>
                       <div className="range-wrap">
                         <input
                           type="range"
                           min={1}
-                          max={15}
+                          max={12}
                           step={1}
                           value={config.activeFps}
                           onChange={(e) => setField("activeFps", parseFloat(e.target.value))}
@@ -1362,14 +1204,35 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">采集中隐藏悬浮层自身</div>
-                        <div className="row-sub">避免 AI 将自己绘制的光标与框选误认为桌面元素</div>
+                        <div className="row-title">采集中隐藏悬浮条与覆盖层自身</div>
+                        <div className="row-sub">
+                          通过系统原生 WDA_EXCLUDEFROMCAPTURE 排除自身窗口，不干扰识别
+                        </div>
                       </div>
                       <label className="switch">
                         <input
                           type="checkbox"
                           checked={config.excludeOverlayFromCapture}
-                          onChange={(e) => setField("excludeOverlayFromCapture", e.target.checked)}
+                          onChange={(e) =>
+                            setField("excludeOverlayFromCapture", e.target.checked)
+                          }
+                        />
+                        <span className="slider" />
+                      </label>
+                    </div>
+
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">本地任务轨迹录制（排障与评测）</div>
+                        <div className="row-sub">
+                          保存模型无关的 trace.jsonl 与关键帧（默认滚动保留最近 {config.maxStoredTraces} 条，隐私期间禁落盘）
+                        </div>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={config.traceRecordingEnabled}
+                          onChange={(e) => setField("traceRecordingEnabled", e.target.checked)}
                         />
                         <span className="slider" />
                       </label>
@@ -1378,12 +1241,14 @@ export default function SettingsApp() {
                 </div>
 
                 <div className="group">
-                  <div className="group-label">本地自检</div>
+                  <div className="group-label">本地能力自检</div>
                   <div className="group-box">
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">屏幕捕获与输入注入</div>
-                        <div className="row-sub">验证当前显示器的截屏耗时与光标控制权限</div>
+                        <div className="row-title">硬件截屏与平滑键鼠注入</div>
+                        <div className="row-sub">
+                          验证多屏 DXGI/GDI 截屏耗时、AI 专属注入标记与悬浮条自动避让
+                        </div>
                       </div>
                       <div className="row-control">
                         <button className="btn" onClick={handleCaptureTest} disabled={capturing}>
@@ -1407,7 +1272,7 @@ export default function SettingsApp() {
                           <div className="preview-meta">
                             <span>
                               {captureRes.screenWidth}×{captureRes.screenHeight} →{" "}
-                              {captureRes.outputWidth}×{captureRes.outputHeight}
+                              {captureRes.outputWidth}×{captureRes.outputHeight} ({captureRes.backend})
                             </span>
                             <span>
                               capture {captureRes.captureMs}ms · jpeg {captureRes.encodeMs}ms
@@ -1422,12 +1287,14 @@ export default function SettingsApp() {
               </>
             )}
 
-            {/* TAB 3: VOICE & SHORTCUTS */}
-            {tab === "voice" && (
+            {/* TAB: SHORTCUTS & TAKEOVER */}
+            {tab === "controls" && (
               <>
                 <div className="page-header">
-                  <h1 className="page-title">语音与快捷键</h1>
-                  <p className="page-desc">管理全局唤起、语音轮次检测与紧急接管方式。</p>
+                  <h1 className="page-title">快捷键与接管</h1>
+                  <p className="page-desc">
+                    管理全局唤起、物理键鼠接管、空闲自动续跑与双击 Esc 紧急停止（实时语音将在后续版本开放）。
+                  </p>
                 </div>
 
                 <div className="group">
@@ -1435,31 +1302,18 @@ export default function SettingsApp() {
                   <div className="group-box">
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">唤起指令输入框</div>
-                        <div className="row-sub">随时在任意应用上方呼出或收起指令条</div>
+                        <div className="row-title">唤起 / 隐藏悬浮指令条</div>
+                        <div className="row-sub">随时在任意应用上方呼出或收起悬浮条</div>
                       </div>
                       <span className="kbd">{config.wakeShortcut}</span>
                     </div>
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">语音打断检测</div>
-                        <div className="row-sub">semantic_vad 可过滤环境杂音与无意停顿</div>
-                      </div>
-                      <select
-                        className="select compact"
-                        value={config.vadMode}
-                        onChange={(e) => setField("vadMode", e.target.value)}
-                      >
-                        <option value="semantic_vad">semantic_vad（推荐）</option>
-                        <option value="server_vad">server_vad</option>
-                      </select>
-                    </div>
-
-                    <div className="row">
-                      <div className="row-info">
                         <div className="row-title">移动鼠标接管</div>
-                        <div className="row-sub">开启后，大幅移动鼠标也能接管。自动执行时，手动点击、滚动或按普通键都会暂停任务并显示指令条。</div>
+                        <div className="row-sub">
+                          开启后，大幅移动鼠标即可瞬间接管（带防抖阈值）；手动点击、滚轮或按键始终立刻接管
+                        </div>
                       </div>
                       <label className="switch">
                         <input
@@ -1474,8 +1328,10 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">接管后自动继续</div>
-                        <div className="row-sub">键鼠停止操作后继续原任务。按住按键、在指令条输入或等待确认时保持暂停。</div>
+                        <div className="row-title">物理接管后自动继续</div>
+                        <div className="row-sub">
+                          键鼠静止后自动继续原任务。手动暂停、隐私拦截、高危确认、按住按键或打字时绝不自动恢复
+                        </div>
                       </div>
                       <select
                         className="select compact"
@@ -1496,7 +1352,9 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">双击 Esc 立即停止</div>
-                        <div className="row-sub">单按 Esc 正常透传给当前软件，连按两次立即终止任务和语音会话</div>
+                        <div className="row-sub">
+                          单按 Esc 原样透传给当前软件/游戏，420ms 内连按两次立即急停并释放所有按键
+                        </div>
                       </div>
                       <label className="switch">
                         <input
@@ -1511,22 +1369,31 @@ export default function SettingsApp() {
                 </div>
 
                 <div className="group">
-                  <div className="group-label">本次运行的输入诊断</div>
+                  <div className="group-label">本次运行的底层钩子诊断</div>
                   <div className="group-box">
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">急停与鼠标事件</div>
-                        <div className="row-sub" role="status">{hookStatus || "在安全与隐私中打开测试弹窗，切换到其他窗口双击 Esc，再读取计数。仅统计任务、语音或确认期间的事件。"}</div>
-                        {runtime.restrictedInput && <div className="row-sub">权限受限，请优先使用指令条或托盘的停止按钮。</div>}
+                        <div className="row-title">急停与鼠标事件核对</div>
+                        <div className="row-sub" role="status">
+                          {hookStatus ||
+                            "可在「安全与隐私」中打开测试弹窗，切换到其他窗口双击 Esc，再点此读取钩子计数。"}
+                        </div>
+                        {runtime.restrictedInput && (
+                          <div className="row-sub" style={{ color: "var(--err)" }}>
+                            底层钩子权限受限，已启用备用检测；建议优先使用悬浮条或托盘停止按钮。
+                          </div>
+                        )}
                       </div>
-                      <button className="btn" onClick={readHookStatus}>读取计数</button>
+                      <button className="btn" onClick={readHookStatus}>
+                        读取计数
+                      </button>
                     </div>
                   </div>
                 </div>
 
                 {hookLogs.length > 0 && (
                   <div className="group">
-                    <div className="group-label">最近快捷键触发记录</div>
+                    <div className="group-label">最近钩子事件记录</div>
                     <div className="log-box">
                       {hookLogs.map((line, i) => (
                         <div key={i}>{line}</div>
@@ -1537,12 +1404,14 @@ export default function SettingsApp() {
               </>
             )}
 
-            {/* TAB 4: OVERLAY */}
+            {/* TAB: OVERLAY */}
             {tab === "overlay" && (
               <>
                 <div className="page-header">
                   <h1 className="page-title">悬浮层外观</h1>
-                  <p className="page-desc">自定义置顶透明覆盖层的指针颜色、边框与字幕提示。</p>
+                  <p className="page-desc">
+                    自定义置顶鼠标穿透覆盖层的指针颜色、边缘状态光效与底部字幕。
+                  </p>
                 </div>
 
                 <div className="group">
@@ -1551,7 +1420,7 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">指针与高亮色</div>
-                        <div className="row-sub">用于区分 AI 光标与系统鼠标</div>
+                        <div className="row-sub">用于区分 AI 轨迹光标与系统鼠标</div>
                       </div>
                       <div className="swatches">
                         {ACCENT_COLORS.map((c) => (
@@ -1577,16 +1446,20 @@ export default function SettingsApp() {
                           max={1}
                           step={0.05}
                           value={config.overlayOpacity}
-                          onChange={(e) => setField("overlayOpacity", parseFloat(e.target.value))}
+                          onChange={(e) =>
+                            setField("overlayOpacity", parseFloat(e.target.value))
+                          }
                         />
-                        <span className="range-val">{Math.round(config.overlayOpacity * 100)}%</span>
+                        <span className="range-val">
+                          {Math.round(config.overlayOpacity * 100)}%
+                        </span>
                       </div>
                     </div>
 
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">屏幕边缘状态边框</div>
-                        <div className="row-sub">执行操作时在屏幕边缘显示柔和指示线</div>
+                        <div className="row-sub">执行操作时在屏幕边缘显示柔和呼吸指示光</div>
                       </div>
                       <label className="switch">
                         <input
@@ -1601,7 +1474,7 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">底部操作字幕</div>
-                        <div className="row-sub">在屏幕底部展示当前步骤与识别意图</div>
+                        <div className="row-sub">在屏幕底部展示当前步骤与执行意图</div>
                       </div>
                       <label className="switch">
                         <input
@@ -1616,9 +1489,12 @@ export default function SettingsApp() {
                     <div className="row">
                       <div className="row-info">
                         <div className="row-title">效果预览</div>
-                        <div className="row-sub">在当前桌面演示一次完整透明层光标与高亮</div>
+                        <div className="row-sub">在当前显示器演示完整轨迹、波纹与目标高亮</div>
                       </div>
-                      <button className="btn" onClick={() => invoke("demo_overlay")}>
+                      <button
+                        className="btn"
+                        onClick={() => invoke("demo_overlay").catch((e) => flash(String(e)))}
+                      >
                         预览效果
                       </button>
                     </div>
@@ -1627,21 +1503,44 @@ export default function SettingsApp() {
               </>
             )}
 
-            {/* TAB 5: SAFETY */}
+            {/* TAB: SAFETY & PRIVACY */}
             {tab === "safety" && (
               <>
                 <div className="page-header">
-                  <h1 className="page-title">安全与隐私</h1>
-                  <p className="page-desc">高风险动作执行前自动暂停，等待人工确认后再继续。</p>
+                  <h1 className="page-title">安全、隐私与预算</h1>
+                  <p className="page-desc">
+                    配置一键隐私遮蔽、高危操作人工确认、隐私黑名单及单任务步数/费用护栏。
+                  </p>
                 </div>
 
                 <div className="group">
-                  <div className="group-label">执行前二次确认</div>
+                  <div className="group-label">隐私保护与确认开关</div>
                   <div className="group-box">
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">发送消息或邮件</div>
-                        <div className="row-sub">点击发送、提交或对外发布内容前暂停确认</div>
+                        <div className="row-title">一键隐私遮蔽（实时生效）</div>
+                        <div className="row-sub">
+                          开启后全局强制断流停采，确保任何画面都不会离开本机（与托盘菜单同步）
+                        </div>
+                      </div>
+                      <label className="switch">
+                        <input
+                          type="checkbox"
+                          checked={runtime.privacyShield}
+                          onChange={(e) =>
+                            invoke("set_privacy_shield", { enabled: e.target.checked }).catch(
+                              (err) => flash(String(err))
+                            )
+                          }
+                        />
+                        <span className="slider" />
+                      </label>
+                    </div>
+
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">发送消息或邮件前确认</div>
+                        <div className="row-sub">点击发送、提交或对外发布内容前弹出确认卡</div>
                       </div>
                       <label className="switch">
                         <input
@@ -1655,7 +1554,7 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">永久删除文件</div>
+                        <div className="row-title">永久删除文件前确认</div>
                         <div className="row-sub">拦截删除、清空回收站等不可逆操作</div>
                       </div>
                       <label className="switch">
@@ -1670,7 +1569,7 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">支付与转账</div>
+                        <div className="row-title">支付与转账前确认</div>
                         <div className="row-sub">涉及付款或资金确认页面自动暂停</div>
                       </div>
                       <label className="switch">
@@ -1685,7 +1584,7 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">终端高危命令</div>
+                        <div className="row-title">终端高危命令前确认</div>
                         <div className="row-sub">执行批量删除或系统配置命令前请求放行</div>
                       </div>
                       <label className="switch">
@@ -1703,10 +1602,10 @@ export default function SettingsApp() {
                         <div className="row-title">运行权限状态</div>
                         <div className="row-sub">
                           {runtime.restrictedInput
-                            ? "当前进程权限受限或无法核实。全局急停和鼠标接管可能不可用，请使用引导模式和指令条停止按钮。"
+                            ? "当前进程底层钩子受限，请优先使用悬浮条或托盘停止按钮。"
                             : runtime.isElevated
                             ? "当前已以管理员身份运行，可操控提权窗口"
-                            : "当前为普通权限，若需操控管理员软件可一键提权重启"}
+                            : "当前为普通权限，若需操控管理员软件或游戏可一键提权重启"}
                         </div>
                       </div>
                       <button
@@ -1720,11 +1619,78 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">确认弹窗预览</div>
+                        <div className="row-title">统一屏幕询问卡预览</div>
+                        <div className="row-sub">
+                          演示悬浮条确认卡与 Overlay 目标标框，并可用于测试全局双击 Esc 急停
+                        </div>
                       </div>
-                      <button className="btn" onClick={() => invoke("trigger_demo_confirmation")}>
+                      <button
+                        className="btn"
+                        onClick={() =>
+                          invoke("trigger_demo_prompt").catch((e) => flash(String(e)))
+                        }
+                      >
                         测试弹窗
                       </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="group">
+                  <div className="group-label">步数与费用预算护栏</div>
+                  <div className="group-box">
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">单任务最大步数上限</div>
+                        <div className="row-sub">触达上限时暂停并弹窗询问是否追加继续</div>
+                      </div>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={5}
+                        max={200}
+                        style={{ width: 96 }}
+                        value={config.maxStepsPerTask}
+                        onChange={(e) =>
+                          setField("maxStepsPerTask", Math.max(5, Number(e.target.value) || 35))
+                        }
+                      />
+                    </div>
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">单任务费用预算上限 (CNY)</div>
+                        <div className="row-sub">估算费用超出后暂停询问，防止后台失控烧钱</div>
+                      </div>
+                      <input
+                        className="input mono"
+                        type="number"
+                        step={0.5}
+                        min={0.5}
+                        max={500}
+                        style={{ width: 96 }}
+                        value={config.maxTaskCostCny}
+                        onChange={(e) =>
+                          setField("maxTaskCostCny", Math.max(0.5, Number(e.target.value) || 2.0))
+                        }
+                      />
+                    </div>
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">单日总费用上限 (CNY)</div>
+                        <div className="row-sub">当日累计费用触达阈值时弹出提醒</div>
+                      </div>
+                      <input
+                        className="input mono"
+                        type="number"
+                        step={1}
+                        min={1}
+                        max={2000}
+                        style={{ width: 96 }}
+                        value={config.maxDailyCostCny}
+                        onChange={(e) =>
+                          setField("maxDailyCostCny", Math.max(1, Number(e.target.value) || 20.0))
+                        }
+                      />
                     </div>
                   </div>
                 </div>
@@ -1733,14 +1699,16 @@ export default function SettingsApp() {
                   <div className="group-label">隐私排除名单</div>
                   <div className="group-box">
                     <div className="row stack">
-                      <div className="row-sub">命中以下应用或窗口关键词时自动停止画面采集</div>
+                      <div className="row-sub">
+                        按前景进程名或窗口标题关键词匹配，命中时立刻停帧断流、禁止轨迹截图落盘并严禁自动学习
+                      </div>
                       <div style={{ display: "flex", gap: 8 }}>
                         <input
                           className="input full"
                           value={newBlacklistItem}
                           onChange={(e) => setNewBlacklistItem(e.target.value)}
                           onKeyDown={(e) => e.key === "Enter" && addBlacklist()}
-                          placeholder="输入应用名或关键词，回车添加"
+                          placeholder="输入进程名或窗口关键词，回车添加"
                         />
                         <button className="btn" onClick={addBlacklist}>
                           添加
@@ -1772,7 +1740,6 @@ export default function SettingsApp() {
           </div>
         </div>
 
-        {/* Minimal Footer */}
         <footer className="footer">
           <span className={`footer-msg ${notice ? "active" : ""}`}>
             {notice || (dirty ? "有未保存的更改" : "关闭窗口后程序将继续在右下角托盘运行")}

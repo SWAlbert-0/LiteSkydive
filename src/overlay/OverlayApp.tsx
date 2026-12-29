@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { CursorTrail, OverlayDirective } from "../types";
+import type { CursorTrail, OverlayDirective, PointerCompletedPayload } from "../types";
 
 function minimumJerk(u: number): number {
   const c = Math.max(0, Math.min(1, u));
@@ -27,19 +27,19 @@ interface ActiveTrailRender {
 export default function OverlayApp() {
   const [directive, setDirective] = useState<OverlayDirective>({
     active: false,
-    mode: "agent",
     cursorX: null,
     cursorY: null,
     cursorTrail: null,
     clickRipple: false,
     highlightBox: null,
     subtitle: null,
-    cursorColor: "#3b82f6",
+    cursorColor: "#2563eb",
     showEdgeGlow: true,
     showSubtitles: true,
     opacity: 0.92,
   });
   const [trailRender, setTrailRender] = useState<ActiveTrailRender | null>(null);
+
   useEffect(() => {
     let frame: number | undefined;
     let active = false;
@@ -68,29 +68,31 @@ export default function OverlayApp() {
         const u = moveMs ? Math.min(1, elapsed / moveMs) : 1;
         const start = Math.max(0, u - 0.68 * (1 - fade));
         const points = moveMs
-          ? Array.from({ length: 23 }, (_, i) => evalBezier(trail, dpr, start + (u - start) * i / 22))
+          ? Array.from({ length: 23 }, (_, i) =>
+              evalBezier(trail, dpr, start + ((u - start) * i) / 22)
+            )
           : [];
         setTrailRender({
-          points, origin, head: evalBezier(trail, dpr, u),
-          trailOpacity: 1 - fade * fade, ripple: ripple && u === 1, id: trail.id,
+          points,
+          origin,
+          head: evalBezier(trail, dpr, u),
+          trailOpacity: 1 - fade * fade,
+          ripple: ripple && u === 1,
+          id: trail.id,
         });
         frame = requestAnimationFrame(tick);
       };
       frame = requestAnimationFrame(tick);
     }
 
-    // Status updates and observation frames must not freeze a partially faded trail.
     const directives = listen<OverlayDirective>("overlay-directive", ({ payload }) => {
       if (disposed) return;
       active = payload.active;
       setDirective(payload);
       if (!active) clear();
-      else if (payload.mode === "guide" && payload.cursorTrail) {
-        play(payload.cursorTrail, payload.clickRipple);
-      }
     });
-    const completed = listen<[CursorTrail, boolean]>("overlay-pointer-completed", ({ payload }) => {
-      play(...payload);
+    const completed = listen<PointerCompletedPayload>("overlay-pointer-completed", ({ payload }) => {
+      play(payload.trail, payload.clickRipple);
     });
     return () => {
       disposed = true;
@@ -101,13 +103,9 @@ export default function OverlayApp() {
 
   if (!directive.active) return null;
 
-  const accent = directive.cursorColor || "#3b82f6";
+  const accent = directive.cursorColor || "#2563eb";
   const dpr = window.devicePixelRatio || 1;
-  const guideCursor =
-    directive.mode === "guide" && directive.cursorX !== null && directive.cursorY !== null
-      ? { x: directive.cursorX / dpr, y: directive.cursorY / dpr }
-      : null;
-  const cursorPos = trailRender?.head ?? guideCursor;
+  const cursorPos = trailRender?.head ?? null;
   const hb = directive.highlightBox
     ? {
         x: directive.highlightBox.x / dpr,
@@ -153,7 +151,6 @@ export default function OverlayApp() {
         }
       `}</style>
 
-      {/* Screen Edge Breathing Glow */}
       {directive.showEdgeGlow && (
         <div
           style={{
@@ -165,7 +162,6 @@ export default function OverlayApp() {
         />
       )}
 
-      {/* Skydive-Style Real-Time Glowing Cursor Trajectory */}
       {trailPathD && trailStartPt && trailEndPt && trailRender && (
         <svg
           style={{
@@ -191,7 +187,6 @@ export default function OverlayApp() {
               <stop offset="100%" stopColor={accent} stopOpacity={0.95 * trailRender.trailOpacity} />
             </linearGradient>
           </defs>
-          {/* Origin subtle anchor dot */}
           <circle
             cx={trailRender.origin.x}
             cy={trailRender.origin.y}
@@ -199,7 +194,6 @@ export default function OverlayApp() {
             fill={accent}
             opacity={0.38 * trailRender.trailOpacity}
           />
-          {/* Soft outer luminous aura */}
           <path
             d={trailPathD}
             fill="none"
@@ -209,7 +203,6 @@ export default function OverlayApp() {
             strokeLinejoin="round"
             opacity={0.28 * trailRender.trailOpacity}
           />
-          {/* Crisp core comet ribbon */}
           <path
             d={trailPathD}
             fill="none"
@@ -221,7 +214,6 @@ export default function OverlayApp() {
         </svg>
       )}
 
-      {/* Highlight Target Box (Guide Mode / Pre-Click Visual) */}
       {hb && (
         <div
           style={{
@@ -258,7 +250,6 @@ export default function OverlayApp() {
         </div>
       )}
 
-      {/* Custom AI Visual Cursor */}
       {cursorPos && (
         <div
           style={{
@@ -269,9 +260,9 @@ export default function OverlayApp() {
             zIndex: 10,
           }}
         >
-          {(trailRender?.ripple ?? (guideCursor && directive.clickRipple)) && (
+          {trailRender?.ripple && (
             <div
-              key={trailRender?.id ?? "guide-ripple"}
+              key={trailRender.id}
               style={{
                 position: "absolute",
                 left: 2,
@@ -321,7 +312,6 @@ export default function OverlayApp() {
         </div>
       )}
 
-      {/* Bottom Live Subtitle Capsule (above Windows taskbar, minimalist light style) */}
       {directive.showSubtitles && directive.subtitle && (
         <div
           style={{

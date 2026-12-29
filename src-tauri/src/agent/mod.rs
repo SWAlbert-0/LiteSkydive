@@ -1,0 +1,443 @@
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use crate::config::AppConfig;
+use crate::platform::input::{release_all_held_keys, CursorTrail};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPromptOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_secondary")]
+    pub style: String, // "primary" | "secondary" | "danger"
+}
+
+fn default_secondary() -> String {
+    "secondary".to_string()
+}
+
+/// Unified on-screen prompt card covering high-risk confirmation, privacy shield hits,
+/// content filter pauses, budget limits, and `ask_user`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPromptCard {
+    pub id: String,
+    pub kind: String, // "confirmation" | "privacy" | "content_filter" | "budget" | "ask_user"
+    pub title: String,
+    pub detail: String,
+    pub risk_level: String, // "high" | "medium" | "info"
+    pub options: Vec<UserPromptOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStepLog {
+    pub step: u32,
+    pub action: String,
+    pub reason: String,
+    pub latency_ms: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeState {
+    pub active: bool,
+    pub task_id: Option<u64>,
+    pub revision: u64,
+    pub stop_generation: u64,
+    pub pause_reason: Option<String>, // "typing" | "mouse" | "manual" | "privacy" | "confirmation" | "content_filter" | "budget"
+    pub command_bar_open: bool,
+    pub is_elevated: bool,
+    pub restricted_input: bool,
+    pub privacy_shield: bool,
+    pub current_task: Option<String>,
+    pub last_outcome: Option<String>, // "completed" | "failed" | "stopped" | "blocked"
+    pub status_message: String,
+    pub planner_wait_message: Option<String>,
+    pub last_steps: Vec<TaskStepLog>,
+    pub pending_prompt: Option<UserPromptCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayDirective {
+    pub active: bool,
+    pub cursor_x: Option<f64>,
+    pub cursor_y: Option<f64>,
+    pub cursor_trail: Option<CursorTrail>,
+    pub click_ripple: bool,
+    pub highlight_box: Option<HighlightBox>,
+    pub subtitle: Option<String>,
+    pub cursor_color: String,
+    pub show_edge_glow: bool,
+    pub show_subtitles: bool,
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointerCompletedPayload {
+    pub trail: CursorTrail,
+    pub click_ripple: bool,
+}
+
+impl OverlayDirective {
+    pub fn inactive_from_config(cfg: &AppConfig) -> Self {
+        Self {
+            active: false,
+            cursor_x: None,
+            cursor_y: None,
+            cursor_trail: None,
+            click_ripple: false,
+            highlight_box: None,
+            subtitle: None,
+            cursor_color: cfg.cursor_color.clone(),
+            show_edge_glow: cfg.show_edge_glow,
+            show_subtitles: cfg.show_subtitles,
+            opacity: cfg.overlay_opacity,
+        }
+    }
+}
+
+pub struct AgentController {
+    revision: AtomicU64,
+    stop_generation: AtomicU64,
+    next_task_id: AtomicU64,
+    state: Mutex<RuntimeState>,
+}
+
+impl AgentController {
+    pub fn new(is_elevated: bool, restricted_input: bool) -> Self {
+        let initial = RuntimeState {
+            active: false,
+            task_id: None,
+            revision: 1,
+            stop_generation: 1,
+            pause_reason: None,
+            command_bar_open: false,
+            is_elevated,
+            restricted_input,
+            privacy_shield: false,
+            current_task: None,
+            last_outcome: None,
+            status_message: "就绪".to_string(),
+            planner_wait_message: None,
+            last_steps: Vec::new(),
+            pending_prompt: None,
+        };
+        Self {
+            revision: AtomicU64::new(1),
+            stop_generation: AtomicU64::new(1),
+            next_task_id: AtomicU64::new(1),
+            state: Mutex::new(initial),
+        }
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> RuntimeState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn set_command_bar_open(&self, open: bool) -> RuntimeState {
+        let mut s = self.state.lock().unwrap();
+        s.command_bar_open = open;
+        s.clone()
+    }
+
+    pub fn set_privacy_shield(&self, enabled: bool) -> RuntimeState {
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut s = self.state.lock().unwrap();
+        s.privacy_shield = enabled;
+        s.revision = rev;
+        if enabled {
+            if s.active {
+                s.pause_reason = Some("privacy".to_string());
+                s.status_message = "已开启一键隐私遮蔽，暂停画面采集与执行".to_string();
+            } else {
+                s.status_message = "隐私遮蔽已开启（全局停采）".to_string();
+            }
+        } else if s.pause_reason.as_deref() == Some("privacy") {
+            s.pause_reason = Some("manual".to_string());
+            s.status_message = "隐私遮蔽已关闭，点击继续或输入新指令".to_string();
+        } else if !s.active {
+            s.status_message = "就绪".to_string();
+        }
+        s.clone()
+    }
+
+    pub fn bump_revision_on_typing(&self, task_id: u64, paused: bool) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active || s.task_id != Some(task_id) {
+            return None;
+        }
+        if paused {
+            if s.pause_reason.is_none() {
+                let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                s.revision = rev;
+                s.pause_reason = Some("typing".to_string());
+                s.status_message = "已暂停，输入纠偏指令后回车继续".to_string();
+                return Some(s.clone());
+            }
+        } else if s.pause_reason.as_deref() == Some("typing") {
+            s.pause_reason = None;
+            s.status_message = "继续执行中…".to_string();
+            return Some(s.clone());
+        }
+        None
+    }
+
+    pub fn handle_human_takeover(&self, detail: &str) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active || s.pause_reason.is_some() {
+            return None;
+        }
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        s.revision = rev;
+        s.pause_reason = Some("mouse".to_string());
+        s.command_bar_open = true;
+        s.status_message = format!("已手动接管（{detail}）");
+        Some(s.clone())
+    }
+
+    /// Checks whether all 5 idle auto-resume invariants from DESIGN.md §5 are satisfied.
+    pub fn try_idle_auto_resume(
+        &self,
+        takeover_idle_ms: u64,
+        idle_elapsed_ms: u64,
+        any_key_held: bool,
+    ) -> Option<RuntimeState> {
+        if takeover_idle_ms == 0 || any_key_held || idle_elapsed_ms < takeover_idle_ms {
+            return None;
+        }
+        let mut s = self.state.lock().unwrap();
+        if !s.active
+            || s.privacy_shield
+            || s.pending_prompt.is_some()
+            || s.pause_reason.as_deref() != Some("mouse")
+        {
+            return None;
+        }
+        s.pause_reason = None;
+        s.status_message = "键鼠静止，已自动继续任务并重新观察桌面…".to_string();
+        Some(s.clone())
+    }
+
+    pub fn resume_task(&self, task_id: Option<u64>) -> Result<RuntimeState, String> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active {
+            return Err("当前没有可继续的运行中任务".to_string());
+        }
+        if let Some(tid) = task_id {
+            if s.task_id != Some(tid) {
+                return Err("任务已切换，无法恢复旧任务".to_string());
+            }
+        }
+        if s.privacy_shield {
+            return Err("隐私遮蔽处于开启状态，请先关闭后再继续".to_string());
+        }
+        if s.pending_prompt.is_some() {
+            return Err("请先处理当前屏幕询问卡".to_string());
+        }
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        s.revision = rev;
+        s.pause_reason = None;
+        s.status_message = "已恢复执行，正在重新观察桌面…".to_string();
+        Ok(s.clone())
+    }
+
+    pub fn emergency_stop(&self, reason: &str) -> RuntimeState {
+        release_all_held_keys();
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut s = self.state.lock().unwrap();
+        s.active = false;
+        s.task_id = None;
+        s.revision = rev;
+        s.stop_generation = gen;
+        s.pause_reason = None;
+        s.current_task = None;
+        s.planner_wait_message = None;
+        s.pending_prompt = None;
+        s.last_outcome = Some("stopped".to_string());
+        s.status_message = format!("已停止：{reason}");
+        s.clone()
+    }
+
+    /// WebView-local double-Esc stop fallback with generation fence to reject stale pairs.
+    pub fn window_escape_stop(&self, generation: u64) -> Option<RuntimeState> {
+        let current_gen = self.stop_generation.load(Ordering::Acquire);
+        if generation != current_gen {
+            return None;
+        }
+        let s = self.state.lock().unwrap();
+        if !s.active && s.pending_prompt.is_none() {
+            return None;
+        }
+        drop(s);
+        Some(self.emergency_stop("双击 Esc 急停（窗口兜底）"))
+    }
+
+    pub fn trigger_demo_prompt(&self) -> RuntimeState {
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut s = self.state.lock().unwrap();
+        s.revision = rev;
+        s.stop_generation = gen;
+        s.command_bar_open = true;
+        s.pending_prompt = Some(UserPromptCard {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: "confirmation".to_string(),
+            title: "高危操作确认（测试预览）".to_string(),
+            detail: "准备点击【发送】按钮提交消息，请确认是否放行（也可切换到其他窗口双击 Esc 测试急停）".to_string(),
+            risk_level: "high".to_string(),
+            options: vec![
+                UserPromptOption {
+                    id: "reject".to_string(),
+                    label: "拒绝".to_string(),
+                    style: "secondary".to_string(),
+                },
+                UserPromptOption {
+                    id: "approve".to_string(),
+                    label: "允许".to_string(),
+                    style: "primary".to_string(),
+                },
+            ],
+        });
+        s.status_message = "等待人工确认（测试弹窗）".to_string();
+        s.clone()
+    }
+
+    pub fn resolve_prompt(&self, id: &str, choice: &str) -> Result<RuntimeState, String> {
+        let mut s = self.state.lock().unwrap();
+        let Some(prompt) = s.pending_prompt.as_ref() else {
+            return Err("当前没有待处理的询问卡".to_string());
+        };
+        if prompt.id != id {
+            return Err("询问卡已过期".to_string());
+        }
+        let label = prompt
+            .options
+            .iter()
+            .find(|o| o.id == choice)
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| choice.to_string());
+
+        s.pending_prompt = None;
+        if s.pause_reason.as_deref() == Some("confirmation")
+            || s.pause_reason.as_deref() == Some("privacy")
+        {
+            s.pause_reason = None;
+        }
+        s.status_message = format!("已处理确认：{label}");
+        Ok(s.clone())
+    }
+
+    /// M1 task submission entrypoint: exercises Revision & state transitions and reports M1 readiness
+    /// cleanly until M2 connects Qwen-Omni Realtime execution loop.
+    pub fn submit_task_m1(&self, task: String, cfg: &AppConfig) -> Result<RuntimeState, String> {
+        let trimmed = task.trim();
+        if trimmed.is_empty() {
+            return Err("任务内容不能为空".to_string());
+        }
+        if self.state.lock().unwrap().privacy_shield {
+            return Err("隐私遮蔽已开启，请先关闭后再执行任务".to_string());
+        }
+        let controller_ready = cfg.controller_provider == "ollama"
+            || cfg
+                .providers
+                .iter()
+                .find(|p| p.id == cfg.controller_provider)
+                .map(|p| !p.api_key.trim().is_empty())
+                .unwrap_or(false);
+        if !controller_ready {
+            return Err(format!(
+                "主控服务商 {} 尚未配置 API Key，请先在设置页填写",
+                cfg.controller_provider
+            ));
+        }
+
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen = self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let tid = self.next_task_id.fetch_add(1, Ordering::AcqRel);
+        let mut s = self.state.lock().unwrap();
+        s.active = true;
+        s.task_id = Some(tid);
+        s.revision = rev;
+        s.stop_generation = gen;
+        s.pause_reason = None;
+        s.current_task = Some(trimmed.to_string());
+        s.last_outcome = None;
+        s.status_message = format!(
+            "M1 本地底座就绪（已锁定主控 {} / {}，M2 将接入实时视频流执行；当前可测试物理接管与双击 Esc 急停）",
+            cfg.controller_provider, cfg.controller_model
+        );
+        Ok(s.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_and_generation_fence_reject_stale_escape() {
+        let ctrl = AgentController::new(false, false);
+        let s1 = ctrl.trigger_demo_prompt();
+        assert!(s1.pending_prompt.is_some());
+        let old_gen = s1.stop_generation;
+
+        // Wrong generation must be rejected
+        assert!(ctrl.window_escape_stop(old_gen + 99).is_none());
+
+        // Matching generation succeeds and clears pending prompt
+        let stopped = ctrl.window_escape_stop(old_gen).expect("valid generation");
+        assert!(!stopped.active);
+        assert!(stopped.pending_prompt.is_none());
+        assert_eq!(stopped.last_outcome.as_deref(), Some("stopped"));
+
+        // Replaying old generation after stop is rejected
+        assert!(ctrl.window_escape_stop(old_gen).is_none());
+    }
+
+    #[test]
+    fn idle_auto_resume_enforces_five_safety_invariants() {
+        let ctrl = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        cfg.controller_provider = "ollama".to_string();
+        ctrl.submit_task_m1("测试任务".to_string(), &cfg).unwrap();
+
+        // Human takeover sets pause_reason = "mouse"
+        let taken = ctrl.handle_human_takeover("移动鼠标").unwrap();
+        assert_eq!(taken.pause_reason.as_deref(), Some("mouse"));
+
+        // 1. Key still held -> must NOT resume
+        assert!(ctrl.try_idle_auto_resume(1000, 1500, true).is_none());
+        // 2. Idle not long enough -> must NOT resume
+        assert!(ctrl.try_idle_auto_resume(1000, 500, false).is_none());
+        // 3. takeoverIdleMs == 0 (manual only) -> must NOT resume
+        assert!(ctrl.try_idle_auto_resume(0, 5000, false).is_none());
+        // 4. All invariants satisfied -> resumes cleanly
+        let resumed = ctrl.try_idle_auto_resume(1000, 1200, false).unwrap();
+        assert!(resumed.pause_reason.is_none());
+
+        // 5. Privacy shield pause must NEVER auto-resume
+        ctrl.set_privacy_shield(true);
+        assert!(ctrl.try_idle_auto_resume(1000, 5000, false).is_none());
+    }
+}
