@@ -48,7 +48,7 @@ async fn main() {
                         receipt_json: "{\"ok\":true,\"code\":\"ok\",\"screen_changed\":true}".to_string(),
                     }).collect();
                     session.push_frame(b64.clone(), true).await.unwrap();
-                    session.send_tool_results(outputs, None, "请继续调用下一个工具。".to_string()).await.unwrap();
+                    session.send_tool_results(outputs, b64.clone(), None, "请继续调用下一个工具。".to_string()).await.unwrap();
                     turn_started = Instant::now();
                     break;
                 }

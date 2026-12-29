@@ -111,6 +111,7 @@ pub async fn execute_primitive(
     }
 
     // 4. Execute primitive on blocking thread so tokio event loop stays responsive (< 100ms interrupt)
+    let is_visual_lead = cfg.cursor_preview_mode != "sync_parallel";
     let action_clone = action.clone();
     let monitor_clone = monitor.clone();
     let selector = cfg.capture_monitor.clone();
@@ -133,8 +134,52 @@ pub async fn execute_primitive(
                 if avoided {
                     std::thread::sleep(Duration::from_millis(30));
                 }
+                if is_visual_lead {
+                    // Plan 2 (视觉先行、落点再点): Overlay blue cursor leads first while physical cursor stays still;
+                    // right when the lead animation lands (and ripple starts), physical cursor snaps to target and clicks.
+                    let (cur_x, cur_y) = input::get_cursor_pos();
+                    let dx = (px - cur_x) as f64;
+                    let dy = (py - cur_y) as f64;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let lead_ms: u64 = if dist < 8.0 {
+                        30
+                    } else {
+                        ((dist / 4.8).clamp(110.0, 220.0)) as u64
+                    };
+
+                    if let Some(cb) = &on_motion_start {
+                        let lead_trail = CursorTrail {
+                            id: chrono::Utc::now().timestamp_millis() as u64,
+                            from_x: (cur_x - monitor_clone.x) as f64,
+                            from_y: (cur_y - monitor_clone.y) as f64,
+                            ctrl_x: ((cur_x + px) as f64 * 0.5) - (monitor_clone.x as f64) + (-dy / dist.max(1.0)) * (dist * 0.06).min(30.0),
+                            ctrl_y: ((cur_y + py) as f64 * 0.5) - (monitor_clone.y as f64) + (dx / dist.max(1.0)) * (dist * 0.06).min(30.0),
+                            to_x: (px - monitor_clone.x) as f64,
+                            to_y: (py - monitor_clone.y) as f64,
+                            duration_ms: lead_ms,
+                        };
+                        cb(lead_trail, true);
+                    }
+
+                    input::sleep_interruptible(lead_ms, is_cancelled)?;
+                    if is_cancelled() {
+                        return Err("动作已取消".to_string());
+                    }
+                    let trail = input::move_mouse_smooth(&monitor_clone, px, py, Some(0), is_cancelled)?;
+                    input::click_mouse(&button, clicks)?;
+                    return Ok((
+                        format!(
+                            "clicked {button} x{clicks} at ({px},{py}) after {lead_ms}ms visual lead{}",
+                            if avoided { " [pill avoided]" } else { "" }
+                        ),
+                        Some(trail),
+                        true,
+                        None,
+                    ));
+                }
+
+                // Plan 1 (同步双驱动): shared clock for physical and overlay cursor
                 let plan = input::plan_mouse_move(&monitor_clone, px, py, None);
-                // Single-clock dual-drive: emit preview to Overlay at the exact moment physical motion begins
                 if let Some(cb) = &on_motion_start {
                     cb(plan.trail.clone(), true);
                 }
@@ -211,18 +256,28 @@ pub async fn execute_primitive(
                 if let Some(h) = pill_hwnd {
                     let _ = window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect());
                 }
-                let plan = input::plan_mouse_move(&monitor_clone, px, py, Some(110));
-                if let Some(cb) = &on_motion_start {
-                    cb(plan.trail.clone(), false);
-                }
-                input::run_mouse_move_plan(&plan, is_cancelled)?;
+                let trail = if is_visual_lead {
+                    let plan = input::plan_mouse_move(&monitor_clone, px, py, Some(90));
+                    if let Some(cb) = &on_motion_start {
+                        cb(plan.trail.clone(), false);
+                    }
+                    input::sleep_interruptible(90, is_cancelled)?;
+                    input::move_mouse_smooth(&monitor_clone, px, py, Some(0), is_cancelled)?
+                } else {
+                    let plan = input::plan_mouse_move(&monitor_clone, px, py, Some(110));
+                    if let Some(cb) = &on_motion_start {
+                        cb(plan.trail.clone(), false);
+                    }
+                    input::run_mouse_move_plan(&plan, is_cancelled)?;
+                    plan.trail
+                };
                 if is_cancelled() {
                     return Err("动作已取消".to_string());
                 }
                 input::scroll_mouse(delta_x, delta_y)?;
                 Ok((
                     format!("scrolled ({delta_x}, {delta_y}) at ({px},{py})"),
-                    Some(plan.trail),
+                    Some(trail),
                     false,
                     None,
                 ))

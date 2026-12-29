@@ -23,10 +23,12 @@ pub trait ModelSession: Send + Sync {
     async fn send_user_text(&self, text: String, trigger_response: bool) -> Result<(), String>;
 
     /// Sends objective execution receipts for one or more tool calls from a finished response,
-    /// attaches a fresh screen frame (or ROI crop), and triggers the next model turn.
+    /// attaches the exact fresh post-action frame (`post_action_frame_b64`) and triggers the next model turn.
+    /// `visual_frame_b64` must be freshly captured AFTER execution so the model never acts on stale pixels.
     async fn send_tool_results(
         &self,
         results: Vec<ToolResultPayload>,
+        visual_frame_b64: String,
         roi_image_b64: Option<String>,
         next_turn_note: String,
     ) -> Result<(), String>;

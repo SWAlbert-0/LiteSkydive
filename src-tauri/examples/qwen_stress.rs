@@ -28,7 +28,8 @@ async fn main() {
 
     let raw = liteskydive_lib::platform::capture::capture_raw_frame("primary").expect("capture");
     let (jpg, _, _) = liteskydive_lib::platform::capture::encode_rgb_to_jpeg_bytes(&raw.rgb, 1280, 80).unwrap();
-    session.push_frame(BASE64.encode(&jpg), true).await.unwrap();
+    let b64_frame = BASE64.encode(&jpg);
+    session.push_frame(b64_frame.clone(), true).await.unwrap();
 
     // 1. Initial turn
     session.send_user_text("任务：在记事本输入测试文字。请调用第一个工具。".to_string(), true).await.unwrap();
@@ -92,7 +93,7 @@ async fn main() {
             receipt_json: "{\"ok\":true,\"code\":\"ok\",\"detail\":\"压测模拟回执\",\"screen_changed\":true}".to_string(),
         }).collect();
         println!("=== Sending follow-up tool result after stress ===");
-        session.send_tool_results(outputs, None, "请继续调用下一个工具。".to_string()).await.unwrap();
+        session.send_tool_results(outputs, b64_frame.clone(), None, "请继续调用下一个工具。".to_string()).await.unwrap();
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut got_followup = false;
         while tokio::time::Instant::now() < deadline2 {

@@ -233,6 +233,27 @@ where
     Ok(plan.trail)
 }
 
+/// Interruptible sleep used by lead-in visual cursor preview (Plan 2) so human takeover / Esc
+/// aborts within ~16ms before the physical click ever lands.
+pub fn sleep_interruptible<F>(ms: u64, is_cancelled: F) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
+    let target = Duration::from_millis(ms);
+    let started = Instant::now();
+    while started.elapsed() < target {
+        if is_cancelled() {
+            return Err("动作已取消".to_string());
+        }
+        let remain = target.saturating_sub(started.elapsed());
+        thread::sleep(remain.min(Duration::from_millis(16)));
+    }
+    if is_cancelled() {
+        return Err("动作已取消".to_string());
+    }
+    Ok(())
+}
+
 /// Sends relative mouse delta (`MOUSEEVENTF_MOVE` without `ABSOLUTE`), compatible with 3D locked-cursor games.
 #[cfg(windows)]
 pub fn move_mouse_relative(dx: i32, dy: i32) -> Result<(), String> {
@@ -866,6 +887,19 @@ mod tests {
         assert_eq!(normalized_to_physical(&m, 0.0, 0.0), (-1920, 0));
         assert_eq!(normalized_to_physical(&m, 1000.0, 1000.0), (-1, 1079));
         assert_eq!(normalized_to_physical(&m, 500.0, 500.0), (-960, 540));
+    }
+
+    #[test]
+    fn interruptible_sleep_aborts_immediately_when_cancelled() {
+        let start = std::time::Instant::now();
+        let err = sleep_interruptible(500, || true).unwrap_err();
+        assert_eq!(err, "动作已取消");
+        assert!(start.elapsed().as_millis() < 50);
+
+        // Normal sleep respects requested duration
+        let start2 = std::time::Instant::now();
+        sleep_interruptible(40, || false).unwrap();
+        assert!(start2.elapsed().as_millis() >= 38);
     }
 
     #[test]
