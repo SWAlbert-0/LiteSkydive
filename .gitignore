@@ -37,3 +37,6 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Archived diagram drafts (kept locally, excluded from open-source repo)
+docs/diagrams/archive/

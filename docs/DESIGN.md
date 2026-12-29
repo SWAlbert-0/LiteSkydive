@@ -100,6 +100,8 @@
 
 ### 4.2 技术栈与系统形态
 
+![LiteSkydive 总体系统分层架构图](diagrams/01-system-architecture.png)
+
 #### 1. 整体技术栈（纯 Tauri v2 + Rust 一体化）
 - **桌面外壳与前端**：沿用现有 **Tauri v2 + React 19 + TypeScript + Vite** 三窗口结构（Settings / Pill / Overlay），保留既有视觉风格，仅对前后端胶水代码做契约对齐。
 - **一体化 Rust 后端**：基于 `tokio` 异步运行时构建单一原生后端进程，通过 `windows` crate 直接调用 Win32 / DXGI / 低级键鼠 Hook / UIA / Windows OCR / DPAPI，无外部 Python/Node 运行时依赖，兼顾安装包体积、启动速度与 `<100ms` 急停接管确定性。
@@ -127,6 +129,8 @@
   - `traces/<task-id>/`：`trace.jsonl` 与关键帧图片目录，供排障复盘与自动化评测。
 
 ### 4.3 Agent 核心执行架构
+
+![LiteSkydive 实时视频流双通道数据流图](diagrams/02-dual-channel-dataflow.png)
 
 #### 1. 双通道执行架构：持续热流感知 + 受控可打断执行
 对标 OpenAI Skydive 的实时视觉体感，将“感知”与“执行”拆分为两种节奏的解耦通道：
@@ -168,6 +172,8 @@
 - **存储治理**：支持开关控制，默认自动保留最近 50 条任务轨迹并滚动清理，防止占用过多磁盘空间。
 
 ### 4.4 多模型协作与任务完成机制
+
+![LiteSkydive 安全栅栏与多模型协作流程图](diagrams/03-safety-planner-recovery.png)
 
 #### 1. 视觉主控与按需 Planner 分工及低延迟策略
 - **任务启动零开销**：任务开始时 Planner 处于待命状态（仅保持 HTTP 连接池就绪，不发首步请求），简单任务全程 0 次调用，绝不阻塞首步操作。
@@ -242,6 +248,8 @@
   - 主循环内置可在设置页调整的**单任务最大步数上限**（默认如 35 步）与**单任务/单日费用预算上限**；触达时暂停并弹出屏幕询问卡展示已耗步数与费用，由用户决定追加额度继续或停止。
 
 ### 4.6 经验记忆与实施路线
+
+![LiteSkydive 三层记忆与 UI 改版自愈流程图](diagrams/04-memory-ui-recovery.png)
 
 #### 1. 三层轻量记忆体系（零向量库、纯本地 JSON、适配 `Playbooks.tsx`）
 结合 AWM（语义工作流自蒸馏）、MemoryRepair（漂移检测与定向自愈）与消费级透明可控理念，构建不绑架实时观察的三层记忆：

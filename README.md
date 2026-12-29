@@ -17,7 +17,32 @@
 
 ---
 
-## 二、大致功能设计
+## 二、核心架构与数据流
+
+### 总体系统分层架构
+
+![LiteSkydive 总体系统分层架构图](docs/diagrams/01-system-architecture.png)
+
+### 实时视频流双通道数据流
+
+![LiteSkydive 实时视频流双通道数据流图](docs/diagrams/02-dual-channel-dataflow.png)
+
+<details>
+<summary>展开查看：安全栅栏与多模型协作 / 三层记忆与 UI 改版自愈流程图</summary>
+
+#### 安全栅栏与多模型协作流程
+
+![LiteSkydive 安全栅栏与多模型协作流程图](docs/diagrams/03-safety-planner-recovery.png)
+
+#### 三层记忆与 UI 改版自愈流程
+
+![LiteSkydive 三层记忆与 UI 改版自愈流程图](docs/diagrams/04-memory-ui-recovery.png)
+
+</details>
+
+---
+
+## 三、大致功能设计
 
 ### 1. 三窗口交互界面（前端 UI 已就位）
 
@@ -40,7 +65,7 @@
 
 ---
 
-## 三、主要创新点
+## 四、主要创新点
 
 1. **无感悬浮与无缝人机接管**：悬浮条默认可见却不遮挡 Agent 观察与点击（截图排除 + 路径自动避让）；人类动鼠标或敲键盘瞬间抢回控制权，松手静止后按配置自然交还，且手动暂停与高危拦截绝不被自动绕过。
 2. **模型主权的通解架构**：严格划分“模型决策”与“工程事实”的边界，工程层只输出新鲜度校验、执行回执与客观状态变化，绝不替模型做业务语义裁决。
@@ -50,7 +75,7 @@
 
 ---
 
-## 四、当前状态与下一步
+## 五、当前状态与下一步
 
 - **已就位**：前端三窗口 UI 视觉与交互代码（`src/`、`*.html`、`package.json`、`vite.config.ts`、`tsconfig.json`）。
 - **架构设计已定稿**：详见 [docs/DESIGN.md](docs/DESIGN.md)，涵盖产品边界、纯 Tauri v2 + Rust 技术栈、实时视频流双通道执行架构、按需多模型协作、Windows 安全边界、三层记忆体系与 M1–M5 分阶段实施路线。

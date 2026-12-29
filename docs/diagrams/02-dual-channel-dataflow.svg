@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160" viewBox="0 0 1920 1080" role="img" aria-labelledby="title">
+<title id="title">图 2　LiteSkydive 实时视频流双通道数据流图</title>
+<style>text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}.code{font-family:Consolas,"SFMono-Regular","Liberation Mono","Microsoft YaHei",monospace}</style>
+<defs><filter id="shadow" x="-15%" y="-25%" width="130%" height="160%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#254476" flood-opacity=".105"/></filter>
+<marker id="m215ab8" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#215ab8"/></marker>
+<marker id="m087763" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#087763"/></marker>
+<marker id="m6540bc" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#6540bc"/></marker>
+<marker id="m95530a" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#95530a"/></marker>
+<marker id="mbc3448" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#bc3448"/></marker>
+<marker id="m334155" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#334155"/></marker>
+</defs>
+<rect x="0" y="0" width="1920" height="1080" rx="0" fill="#fff" stroke="none" stroke-width="1.7"/>
+<path d="M32 982H1888" fill="none" stroke="#ccdaea" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="40" y="1042" font-size="29" fill="#17263f" font-weight="700" text-anchor="start">图 2　LiteSkydive 实时视频流双通道数据流图</text>
+<rect x="31" y="23" width="1854" height="318" rx="14" fill="#f8fbff" stroke="#91b6ed" stroke-width="1.4"/>
+<text x="55" y="72" font-size="28" fill="#215ab8" font-weight="700" text-anchor="start" class="code">(a)</text>
+<text x="115" y="72" font-size="28" fill="#17263f" font-weight="700" text-anchor="start">持续热流感知</text>
+<text x="499" y="72" font-size="23" fill="#475b74" font-weight="400" text-anchor="start">采屏独立运行，等待动作时仍可持续推帧</text>
+<g transform="translate(101.5 124.5) scale(1.703125)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h56v37H4z" stroke="#215ab8" fill="#ecf4ff"/><path d="M25 47v8m14-8v8M16 56h32M12 24v-7h8M44 17h8v7M12 31v7h8M44 38h8v-7" stroke="#334155" fill="none"/></g>
+<text x="156" y="283" font-size="23" fill="#17263f" font-weight="400" text-anchor="middle">排除自身窗口</text>
+<rect x="302" y="121" width="211" height="128" rx="10" fill="#ecf4ff" stroke="#91b6ed" stroke-width="1.7"/>
+<text x="407.5" y="179" font-size="28" fill="#215ab8" font-weight="700" text-anchor="middle" class="code">DXGI</text>
+<text x="407.5" y="216" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">硬件采屏</text>
+<g transform="translate(604.5 118.5) scale(1.796875)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20h43v34H5z" stroke="#215ab8" fill="#ecf4ff"/><path d="M12 14h43v33M19 8h42v33M12 45l10-10 7 6 6-6 6 9M34 27a3 3 0 1 0 6 0a3 3 0 1 0-6 0" stroke="#334155" fill="none"/></g>
+<text x="662" y="283" font-size="23" fill="#17263f" font-weight="400" text-anchor="middle">切窗补高清帧</text>
+<rect x="810" y="121" width="220" height="128" rx="10" fill="#ecf4ff" stroke="#91b6ed" stroke-width="1.7"/>
+<text x="920" y="179" font-size="28" fill="#215ab8" font-weight="700" text-anchor="middle">动态帧率</text>
+<text x="920" y="216" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">静帧跳过</text>
+<text x="920" y="294" font-size="22" fill="#475b74" font-weight="400" text-anchor="middle">动作后提帧 1–2 秒</text>
+<rect x="1113" y="105" width="310" height="160" rx="10" fill="#f1edff" stroke="#6540bc" stroke-width="2.3" filter="url(#shadow)"/>
+<text x="1268" y="179" font-size="31" fill="#6540bc" font-weight="700" text-anchor="middle" class="code">ModelSession</text>
+<text x="1268" y="216" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">持续推帧</text>
+<rect x="1512" y="100" width="337" height="170" rx="10" fill="#f1edff" stroke="#b6a4eb" stroke-width="1.7"/>
+<text x="1680" y="148" font-size="27" fill="#6540bc" font-weight="700" text-anchor="middle">视觉主控</text>
+<text x="1680" y="195" font-size="24" fill="#334155" font-weight="500" text-anchor="middle" class="code">Qwen-Omni Realtime</text>
+<text x="1680" y="238" font-size="23" fill="#334155" font-weight="400" text-anchor="middle">MiniCPM-o 全双工</text>
+<path d="M225 185H299" fill="none" stroke="#215ab8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m215ab8)"/>
+<path d="M515 185H597" fill="none" stroke="#215ab8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m215ab8)"/>
+<path d="M730 185H807" fill="none" stroke="#215ab8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m215ab8)"/>
+<path d="M1032 185H1110" fill="none" stroke="#215ab8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m215ab8)"/>
+<path d="M1424 185H1509" fill="none" stroke="#215ab8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m215ab8)"/>
+<rect x="31" y="447" width="1854" height="289" rx="14" fill="#f7fcfa" stroke="#84cbb8" stroke-width="1.4"/>
+<text x="55" y="496" font-size="28" fill="#087763" font-weight="700" text-anchor="start" class="code">(b)</text>
+<text x="115" y="496" font-size="28" fill="#17263f" font-weight="700" text-anchor="start">受控串行执行</text>
+<text x="537" y="496" font-size="23" fill="#475b74" font-weight="400" text-anchor="start">同一时刻只执行一个物理动作</text>
+<path d="M1680 271V534" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<rect x="1583.5" y="374" width="193" height="40" rx="10" fill="#fff" stroke="none" stroke-width="1.7"/>
+<text x="1680" y="402" font-size="23" fill="#334155" font-weight="500" text-anchor="middle">标准动作事件</text>
+<g transform="translate(1632.5 538.5) scale(1.484375)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10h52v44H6z" stroke="#6540bc" fill="#f1edff"/><path d="M13 21l3 3 6-7M29 21h20M13 33l3 3 6-7M29 33h20M13 45l3 3 6-7M29 45h20" stroke="#334155" fill="none"/></g>
+<text x="1680" y="685" font-size="23" fill="#17263f" font-weight="600" text-anchor="middle">动作提案 · 10 个正交原语</text>
+<rect x="1008" y="519" width="349" height="180" rx="10" fill="#fff4d9" stroke="#95530a" stroke-width="2.3" filter="url(#shadow)"/>
+<text x="1183" y="567" font-size="29" fill="#95530a" font-weight="700" text-anchor="middle">四级安全栅栏</text>
+<text x="1183" y="617" font-size="23" fill="#17263f" font-weight="400" text-anchor="middle">Revision 校验与隐私检查</text>
+<text x="1183" y="661" font-size="23" fill="#17263f" font-weight="400" text-anchor="middle">物理与权限、高危确认</text>
+<g transform="translate(676 520) scale(1.5625)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18h40v31H3z M49 24a6 6 0 0 1 12 0v19a6 6 0 0 1-12 0Z" stroke="#087763" fill="#e6f8f1"/><path d="M10 26h2m6 0h2m6 0h2m6 0h2M10 33h2m6 0h2m6 0h2m6 0h2M15 41h16M55 19v9m-6 2h12" stroke="#334155" fill="none"/></g>
+<text x="726" y="656" font-size="25" fill="#17263f" font-weight="600" text-anchor="middle">Windows 键鼠执行</text>
+<text x="726" y="697" font-size="22" fill="#475b74" font-weight="400" text-anchor="middle">ScanCode 与悬浮条避让</text>
+<rect x="106" y="534" width="372" height="150" rx="10" fill="#e6f8f1" stroke="#84cbb8" stroke-width="1.7"/>
+<text x="292" y="603" font-size="28" fill="#087763" font-weight="700" text-anchor="middle">客观回执</text>
+<text x="292" y="640" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">状态、耗时与受阻/拦截原因</text>
+<path d="M1612 610H1360" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<path d="M1006 610H798" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<path d="M652 610H481" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<path d="M400 532V394H1188V268" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)" stroke-dasharray="8 7"/>
+<rect x="539" y="371" width="442" height="46" rx="10" fill="#fff" stroke="none" stroke-width="1.7"/>
+<text x="568" y="403" font-size="23" fill="#334155" font-weight="400" text-anchor="start">回传模型</text>
+<text x="833" y="403" font-size="23" fill="#334155" font-weight="500" text-anchor="middle" class="code">send_tool_result</text>
+<rect x="31" y="796" width="1854" height="157" rx="14" fill="#f8fafd" stroke="#bdcbdc" stroke-width="1.7"/>
+<text x="55" y="842" font-size="26" fill="#334155" font-weight="700" text-anchor="start" class="code">(c)</text>
+<text x="55" y="883" font-size="23" fill="#17263f" font-weight="700" text-anchor="start">反馈与打断</text>
+<g transform="translate(257.5 833.5) scale(1.078125)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14C9 2 55 2 55 14V50C55 62 9 62 9 50Z" stroke="#087763" fill="#e6f8f1"/><path d="M9 14c0 12 46 12 46 0M9 26c0 12 46 12 46 0M9 38c0 12 46 12 46 0" stroke="#334155" fill="none"/></g>
+<text x="292" y="928" font-size="22" fill="#17263f" font-weight="400" text-anchor="middle">轨迹日志与关键帧</text>
+<g transform="translate(691 832) scale(1.09375)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9h54v43H5z" stroke="#215ab8" fill="#ecf4ff"/><path d="M5 20h54M11 14h2m5 0h2M12 44q8-19 19-13M35 27l19 11-9 3 5 11-6 3-5-12-6 6z" stroke="#334155" fill="none"/></g>
+<text x="726" y="928" font-size="22" fill="#17263f" font-weight="400" text-anchor="middle">Overlay 光标轨迹</text>
+<path d="M292 686V827" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)" stroke-dasharray="8 7"/>
+<path d="M726 736V827" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)" stroke-dasharray="8 7"/>
+<rect x="1008" y="817" width="413" height="115" rx="10" fill="#fff0f1" stroke="#bc3448" stroke-width="2.3" filter="url(#shadow)"/>
+<text x="1214.5" y="868.5" font-size="30" fill="#bc3448" font-weight="700" text-anchor="middle" class="code">Revision + 1</text>
+<text x="1214.5" y="905.5" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">中断生成，作废在途旧动作</text>
+<rect x="1510" y="817" width="337" height="115" rx="10" fill="#fff0f1" stroke="#eb9aa6" stroke-width="1.7"/>
+<text x="1678.5" y="868.5" font-size="24" fill="#bc3448" font-weight="700" text-anchor="middle">双击 Esc 或物理接管</text>
+<text x="1678.5" y="905.5" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">响应目标小于 100 ms</text>
+<path d="M1508 874H1424" fill="none" stroke="#bc3448" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<path d="M1183 815V702" fill="none" stroke="#bc3448" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<path d="M1446 610H1474" fill="none" stroke="#f7fcfa" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M1446 610Q1460 588 1474 610" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M1395 815V766H1460V613M1460 588V367H1370V268" fill="none" stroke="#bc3448" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<rect x="1374" y="487" width="175" height="82" rx="9" fill="#fff" stroke="#eb9aa6" stroke-width="1.7"/>
+<text x="1461" y="518" font-size="21" fill="#bc3448" font-weight="600" text-anchor="middle">中断生成</text>
+<text x="1461" y="552" font-size="22" fill="#bc3448" font-weight="700" text-anchor="middle" class="code">interrupt</text>
+<path d="M905 1031h65" fill="none" stroke="#215ab8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m215ab8)"/>
+<text x="988" y="1039" font-size="22" fill="#334155" font-weight="500" text-anchor="start">视频帧流</text>
+<path d="M1180 1031h65" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<text x="1263" y="1039" font-size="22" fill="#334155" font-weight="500" text-anchor="start">指令与反馈</text>
+<path d="M1519 1031h65" fill="none" stroke="#bc3448" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<text x="1602" y="1039" font-size="22" fill="#334155" font-weight="500" text-anchor="start">急停与接管</text>
+</svg>

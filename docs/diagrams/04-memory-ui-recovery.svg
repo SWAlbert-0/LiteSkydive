@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160" viewBox="0 0 1920 1080" role="img" aria-labelledby="title">
+<title id="title">图 4　LiteSkydive 三层记忆与 UI 改版自愈流程图</title>
+<style>text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}.code{font-family:Consolas,"SFMono-Regular","Liberation Mono","Microsoft YaHei",monospace}</style>
+<defs><filter id="shadow" x="-15%" y="-25%" width="130%" height="160%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#254476" flood-opacity=".105"/></filter>
+<marker id="m215ab8" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#215ab8"/></marker>
+<marker id="m087763" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#087763"/></marker>
+<marker id="m6540bc" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#6540bc"/></marker>
+<marker id="m95530a" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#95530a"/></marker>
+<marker id="mbc3448" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#bc3448"/></marker>
+<marker id="m334155" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto"><path d="M1 1L15 8L1 15Z" fill="#334155"/></marker>
+</defs>
+<rect x="0" y="0" width="1920" height="1080" rx="0" fill="#fff" stroke="none" stroke-width="1.7"/>
+<path d="M32 982H1888" fill="none" stroke="#ccdaea" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="40" y="1042" font-size="29" fill="#17263f" font-weight="700" text-anchor="start">图 4　LiteSkydive 三层记忆与 UI 改版自愈流程图</text>
+<rect x="31" y="24" width="440" height="925" rx="14" fill="#f8fbff" stroke="#91b6ed" stroke-width="1.4"/>
+<text x="55" y="73" font-size="28" fill="#215ab8" font-weight="700" text-anchor="start" class="code">(a)</text>
+<text x="115" y="73" font-size="28" fill="#17263f" font-weight="700" text-anchor="start">三层记忆结构</text>
+<rect x="58" y="101" width="374" height="252" rx="10" fill="#fff" stroke="#91b6ed" stroke-width="1.7"/>
+<g transform="translate(207 119) scale(1.1875)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5h42v42L41 59H11Z" stroke="#95530a" fill="#fff4d9"/><path d="M41 59V46h12M20 18h24M20 27h24M20 36h16" stroke="#334155" fill="none"/></g>
+<text x="245" y="227" font-size="26" fill="#17263f" font-weight="700" text-anchor="middle">本局短期工作笔记</text>
+<text x="245" y="280" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">纯内存，任务结束即销毁</text>
+<text x="245" y="323" font-size="22" fill="#475b74" font-weight="400" text-anchor="middle">记录快捷键与已完成项</text>
+<rect x="58" y="380" width="374" height="252" rx="10" fill="#fff" stroke="#91b6ed" stroke-width="1.7"/>
+<g transform="translate(207 398) scale(1.1875)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10h52v44H6z" stroke="#215ab8" fill="#ecf4ff"/><path d="M13 21l3 3 6-7M29 21h20M13 33l3 3 6-7M29 33h20M13 45l3 3 6-7M29 45h20" stroke="#334155" fill="none"/></g>
+<text x="245" y="506" font-size="26" fill="#17263f" font-weight="700" text-anchor="middle">单应用记忆</text>
+<rect x="119" y="528" width="252" height="40" rx="9" fill="#ecf4ff" stroke="#91b6ed" stroke-width="1.25"/>
+<text x="245" y="556" font-size="22" fill="#215ab8" font-weight="600" text-anchor="middle" class="code">playbooks.json</text>
+<text x="245" y="602" font-size="22" fill="#475b74" font-weight="400" text-anchor="middle">过滤固定像素坐标</text>
+<rect x="58" y="659" width="374" height="252" rx="10" fill="#fff" stroke="#91b6ed" stroke-width="1.7"/>
+<g transform="translate(207 677) scale(1.1875)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h24v19H4zM36 39h24v19H36z" stroke="#6540bc" fill="#f1edff"/><path d="M35 15h13v17m-6-6 6 6 6-6M29 49H16V32m-6 6 6-6 6 6" stroke="#334155" fill="none"/></g>
+<text x="245" y="785" font-size="26" fill="#17263f" font-weight="700" text-anchor="middle">跨应用工作流</text>
+<rect x="119" y="807" width="252" height="40" rx="9" fill="#f1edff" stroke="#b6a4eb" stroke-width="1.25"/>
+<text x="245" y="835" font-size="22" fill="#6540bc" font-weight="600" text-anchor="middle" class="code">workflows.json</text>
+<text x="245" y="881" font-size="22" fill="#475b74" font-weight="400" text-anchor="middle">记录语义步骤与成功信号</text>
+<rect x="554" y="24" width="1332" height="439" rx="14" fill="#faf9ff" stroke="#b6a4eb" stroke-width="1.4"/>
+<text x="578" y="73" font-size="28" fill="#6540bc" font-weight="700" text-anchor="start" class="code">(b)</text>
+<text x="638" y="73" font-size="28" fill="#17263f" font-weight="700" text-anchor="start">确定性召回与本局临时屏蔽</text>
+<path d="M433 465H510V746H433" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M510 465V225H587" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<rect x="590" y="148" width="237" height="154" rx="10" fill="#ecf4ff" stroke="#91b6ed" stroke-width="1.7"/>
+<text x="708.5" y="219" font-size="28" fill="#215ab8" font-weight="700" text-anchor="middle">轻量匹配</text>
+<text x="708.5" y="256" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">进程与关键词</text>
+<text x="709" y="355" font-size="23" fill="#475b74" font-weight="400" text-anchor="middle">结合应用别名</text>
+<path d="M829 225H873" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<g transform="translate(905.5 146.5) scale(2.046875)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20h43v34H5z" stroke="#6540bc" fill="#f1edff"/><path d="M12 14h43v33M19 8h42v33M12 45l10-10 7 6 6-6 6 9M34 27a3 3 0 1 0 6 0a3 3 0 1 0-6 0" stroke="#334155" fill="none"/></g>
+<text x="971" y="316" font-size="23" fill="#17263f" font-weight="600" text-anchor="middle">召回 1–2 条摘要</text>
+<text x="971" y="361" font-size="21" fill="#475b74" font-weight="400" text-anchor="middle">仅作参考，实时画面优先</text>
+<path d="M1054 225H1135" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<path d="M1140 218L1298 111Q1306 105 1314 111L1472 218Q1482 225 1472 232L1314 339Q1306 345 1298 339L1140 232Q1130 225 1140 218Z" fill="#fff4d9" stroke="#e6b562" stroke-width="2.2"/><text x="1306" y="216" font-size="25" fill="#95530a" font-weight="700" text-anchor="middle">旧路径失效</text>
+<text x="1306" y="253" font-size="25" fill="#95530a" font-weight="700" text-anchor="middle">或停滞？</text>
+<path d="M1479 225H1543" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<text x="1510" y="202" font-size="22" fill="#334155" font-weight="400" text-anchor="middle">是</text>
+<rect x="1546" y="138" width="308" height="171" rx="10" fill="#f1edff" stroke="#6540bc" stroke-width="2.3" filter="url(#shadow)"/>
+<text x="1700" y="199" font-size="27" fill="#6540bc" font-weight="700" text-anchor="middle">本局临时屏蔽</text>
+<text x="1700" y="255" font-size="24" fill="#6540bc" font-weight="500" text-anchor="middle" class="code">Session Bypass</text>
+<text x="1700" y="357" font-size="23" fill="#334155" font-weight="400" text-anchor="middle">本局撤出旧记忆</text>
+<text x="1700" y="401" font-size="23" fill="#334155" font-weight="400" text-anchor="middle">按实时画面重新探索</text>
+<path d="M1306 343V385" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)" stroke-dasharray="8 7"/>
+<text x="1351" y="373" font-size="21" fill="#334155" font-weight="400" text-anchor="middle">否</text>
+<rect x="1177" y="388" width="258" height="55" rx="9" fill="#fff" stroke="#84cbb8" stroke-width="1.7"/>
+<text x="1306" y="424" font-size="23" fill="#087763" font-weight="600" text-anchor="middle">沿用当前路径</text>
+<rect x="554" y="516" width="1332" height="324" rx="14" fill="#f7fcfa" stroke="#84cbb8" stroke-width="1.4"/>
+<text x="578" y="565" font-size="28" fill="#087763" font-weight="700" text-anchor="start" class="code">(c)</text>
+<text x="638" y="565" font-size="28" fill="#17263f" font-weight="700" text-anchor="start">任务结束后的记忆更新</text>
+<path d="M1700 419V489H1108V595" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<path d="M1700 489V595" fill="none" stroke="#bc3448" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<rect x="587" y="598" width="635" height="171" rx="10" fill="#e6f8f1" stroke="#087763" stroke-width="2.3" filter="url(#shadow)"/>
+<g transform="translate(615.5 634.5) scale(1.359375)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M32 5a27 27 0 1 0 0 54a27 27 0 1 0 0-54" stroke="#087763" fill="#e6f8f1"/><path d="M18 32l10 10 18-21" stroke="#334155" fill="none"/></g>
+<text x="736" y="646" font-size="27" fill="#087763" font-weight="700" text-anchor="start">绕开旧路径后成功</text>
+<text x="736" y="696" font-size="23" fill="#334155" font-weight="400" text-anchor="start">后台异步对比新旧轨迹，定向更新</text>
+<text x="736" y="738" font-size="22" fill="#334155" font-weight="400" text-anchor="start">保留旧版备份并标记“已自愈”</text>
+<rect x="1251" y="598" width="601" height="171" rx="10" fill="#fff4d9" stroke="#e6b562" stroke-width="1.7"/>
+<text x="1552" y="641" font-size="24" fill="#95530a" font-weight="700" text-anchor="middle">失败或中止，连续失败计数加一</text>
+<text x="1285" y="696" font-size="22" fill="#95530a" font-weight="700" text-anchor="start">连败 2 次</text>
+<text x="1440" y="696" font-size="22" fill="#334155" font-weight="400" text-anchor="start">降权并提示疑似过期</text>
+<text x="1285" y="738" font-size="22" fill="#bc3448" font-weight="700" text-anchor="start">连败 3 次</text>
+<text x="1440" y="738" font-size="22" fill="#334155" font-weight="400" text-anchor="start">隔离，停止注入并标红</text>
+<path d="M586 646H536V550H512" fill="none" stroke="#087763" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m087763)" stroke-dasharray="8 7"/>
+<path d="M1552 771V808H510V751" fill="none" stroke="#bc3448" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<rect x="757" y="788" width="296" height="40" rx="10" fill="#fff" stroke="none" stroke-width="1.7"/>
+<text x="905" y="816" font-size="23" fill="#bc3448" font-weight="500" text-anchor="middle">更新失败计数与可用状态</text>
+<rect x="554" y="866" width="1332" height="83" rx="12" fill="#fff0f1" stroke="#eb9aa6" stroke-width="1.7" filter="url(#shadow)"/>
+<rect x="555" y="870" width="9" height="75" rx="4" fill="#bc3448" stroke="none" stroke-width="1.7"/>
+<g transform="translate(587.5 881.5) scale(0.796875)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 27h42v30H11z" stroke="#bc3448" fill="#fff0f1"/><path d="M19 27V17a13 13 0 0 1 26 0v10M32 39v8M30 38a2 2 0 1 0 4 0a2 2 0 1 0-4 0" stroke="#334155" fill="none"/></g>
+<text x="664" y="918" font-size="27" fill="#bc3448" font-weight="700" text-anchor="start">隐私约束</text>
+<text x="822" y="917" font-size="24" fill="#bc3448" font-weight="600" text-anchor="start">命中隐私黑名单或启用隐私遮蔽的任务严禁自动学习，即使成功也不例外。</text>
+<path d="M990 1031h65" fill="none" stroke="#334155" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m334155)"/>
+<text x="1073" y="1039" font-size="22" fill="#334155" font-weight="500" text-anchor="start">召回与执行</text>
+<path d="M1290 1031h65" fill="none" stroke="#087763" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#m087763)" stroke-dasharray="8 7"/>
+<text x="1373" y="1039" font-size="22" fill="#334155" font-weight="500" text-anchor="start">自愈更新</text>
+<path d="M1575 1031h65" fill="none" stroke="#bc3448" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#mbc3448)" stroke-dasharray="8 7"/>
+<text x="1658" y="1039" font-size="22" fill="#334155" font-weight="500" text-anchor="start">失败处理</text>
+</svg>
