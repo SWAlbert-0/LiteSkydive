@@ -50,6 +50,10 @@ pub struct AppConfig {
     pub show_edge_glow: bool,
     pub show_subtitles: bool,
     pub overlay_opacity: f32,
+    /// `"sync_parallel"` (Plan 1: zero-latency single-clock dual-drive) or
+    /// `"visual_lead"` (Plan 2: visual trajectory lead-in before physical click).
+    #[serde(default = "default_cursor_preview_mode")]
+    pub cursor_preview_mode: String,
 
     // Safety, privacy & budget guardrails
     pub confirm_send_message: bool,
@@ -64,6 +68,10 @@ pub struct AppConfig {
     // Trace export governance
     pub trace_recording_enabled: bool,
     pub max_stored_traces: u32,
+}
+
+fn default_cursor_preview_mode() -> String {
+    "visual_lead".to_string()
 }
 
 impl Default for AppConfig {
@@ -92,6 +100,7 @@ impl Default for AppConfig {
             show_edge_glow: true,
             show_subtitles: true,
             overlay_opacity: 0.92,
+            cursor_preview_mode: default_cursor_preview_mode(),
 
             confirm_send_message: true,
             confirm_delete_file: true,

@@ -550,16 +550,14 @@ impl ModelSession for QwenRealtimeSession {
     async fn send_tool_results(
         &self,
         results: Vec<ToolResultPayload>,
+        visual_frame_b64: String,
         roi_image_b64: Option<String>,
         next_turn_note: String,
     ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("WebSocket 会话已关闭".to_string());
         }
-        let visual = match roi_image_b64 {
-            Some(roi) => roi,
-            None => self.latest_frame_or_err()?,
-        };
+        let visual = roi_image_b64.unwrap_or(visual_frame_b64);
         self.cmd_tx
             .send(OutboundCmd::StartTurn {
                 tool_outputs: results,

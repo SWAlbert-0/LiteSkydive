@@ -1437,6 +1437,25 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
+                        <div className="row-title">AI 光标轨迹模式</div>
+                        <div className="row-sub">
+                          {config.cursorPreviewMode === "visual_lead"
+                            ? "视觉先行：蓝标先平滑飞到目标，到位起波纹时真实点击才落下（画面零抢跑，每步约多 100–200ms）"
+                            : "同步双驱动：蓝标与真实鼠标共用同一轨迹时钟同步移动（零额外延迟，手感极速跟手）"}
+                        </div>
+                      </div>
+                      <select
+                        className="select compact"
+                        value={config.cursorPreviewMode || "visual_lead"}
+                        onChange={(e) => setField("cursorPreviewMode", e.target.value)}
+                      >
+                        <option value="visual_lead">视觉先行（先轨迹后落点）</option>
+                        <option value="sync_parallel">同步双驱动（零延迟同步）</option>
+                      </select>
+                    </div>
+
+                    <div className="row">
+                      <div className="row-info">
                         <div className="row-title">整体不透明度</div>
                       </div>
                       <div className="range-wrap">

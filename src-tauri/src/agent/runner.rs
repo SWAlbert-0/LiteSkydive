@@ -367,9 +367,10 @@ pub async fn run_task(
                                 "ok": true, "code": "user_replied", "detail": format!("用户回复/纠偏：{steer_text}")
                             });
                             let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                            let _ = session.push_frame(b64, true).await;
+                            let _ = session.push_frame(b64.clone(), true).await;
                             let _ = session.send_tool_results(
                                 vec![ToolResultPayload { call_id, receipt_json: receipt.to_string() }],
+                                b64.clone(),
                                 None,
                                 format!("用户已回答/补充要求：{steer_text}。请结合最新画面继续任务。"),
                             ).await;
@@ -377,7 +378,7 @@ pub async fn run_task(
                             flush_unanswered_outputs!();
                             tokio::time::sleep(Duration::from_millis(80)).await;
                             let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                            let _ = session.push_frame(b64, true).await;
+                            let _ = session.push_frame(b64.clone(), true).await;
                             let _ = session.send_user_text(
                                 format!("用户中途纠偏指令（优先级最高）：{steer_text}\n请结合最新桌面截图立即调整后续操作。"),
                                 true,
@@ -415,7 +416,7 @@ pub async fn run_task(
                             flush_unanswered_outputs!();
                             tokio::time::sleep(Duration::from_millis(80)).await;
                             let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                            let _ = session.push_frame(b64, true).await;
+                            let _ = session.push_frame(b64.clone(), true).await;
                             let _ = session.send_user_text(
                                 "用户已交还控制权，请重新观察最新提交的桌面画面继续执行原任务。".to_string(),
                                 true,
@@ -439,7 +440,7 @@ pub async fn run_task(
                                     allow_privacy_once.store(true, Ordering::Release);
                                 }
                                 let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                let _ = session.push_frame(b64, true).await;
+                                let _ = session.push_frame(b64.clone(), true).await;
                                 let _ = session.send_user_text(
                                     "隐私暂停已解除，请基于当前最新画面继续执行任务。".to_string(),
                                     true,
@@ -450,7 +451,7 @@ pub async fn run_task(
                             "budget" => {
                                 max_steps = max_steps.saturating_add(15);
                                 let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                let _ = session.push_frame(b64, true).await;
+                                let _ = session.push_frame(b64.clone(), true).await;
                                 let _ = session.send_user_text(
                                     "用户已批准追加 15 步预算，请基于最新画面继续完成任务。".to_string(),
                                     true,
@@ -476,7 +477,7 @@ pub async fn run_task(
                                 flush_unanswered_outputs!();
                                 tokio::time::sleep(Duration::from_millis(80)).await;
                                 let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                let _ = session.push_frame(b64, true).await;
+                                let _ = session.push_frame(b64.clone(), true).await;
                                 let _ = session.send_user_text(
                                     "继续执行原任务：请观察最新桌面画面，调用下一个工具。".to_string(),
                                     true,
@@ -491,9 +492,10 @@ pub async fn run_task(
                                         "ok": true, "code": "user_replied", "detail": format!("用户选择/回复：{choice}")
                                     });
                                     let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                    let _ = session.push_frame(b64, true).await;
+                                    let _ = session.push_frame(b64.clone(), true).await;
                                     let _ = session.send_tool_results(
                                         vec![ToolResultPayload { call_id, receipt_json: receipt.to_string() }],
+                                        b64.clone(),
                                         None,
                                         format!("用户已回复：{choice}。请结合最新画面继续完成任务。"),
                                     ).await;
@@ -718,12 +720,13 @@ pub async fn run_task(
                                 screen_changed: false,
                             };
                             let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                            let _ = session.push_frame(b64, true).await;
+                            let _ = session.push_frame(b64.clone(), true).await;
                             let _ = session.send_tool_results(
                                 vec![ToolResultPayload {
                                     call_id,
                                     receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
                                 }],
+                                b64.clone(),
                                 None,
                                 "上一次工具参数不合法，请修正参数并调用一个正确的工具。".to_string(),
                             ).await;
@@ -789,6 +792,7 @@ pub async fn run_task(
                         // Execute proposed calls serially (single-lane), collect receipts for ALL tool call_ids
                         let mut tool_results: Vec<ToolResultPayload> = Vec::new();
                         let mut last_roi_b64: Option<String> = None;
+                        let mut last_post_action_jpg: Option<Vec<u8>> = None;
                         let mut aborted_batch = false;
 
                         for call in calls.into_iter() {
@@ -815,7 +819,7 @@ pub async fn run_task(
                                 );
                                 // Flush earlier tool receipts if any so history stays valid
                                 if !tool_results.is_empty() {
-                                    let _ = session.send_tool_results(std::mem::take(&mut tool_results), None, "上一步已执行。".to_string()).await;
+                                    let _ = session.send_tool_results(std::mem::take(&mut tool_results), b64_of_latest_or_capture(&hot_stream, &cfg).await, None, "上一步已执行。".to_string()).await;
                                 }
                                 let rt = agent.finish_task(task_id, final_outcome, &summary);
                                 broadcast_runtime_state_ext(&app, &rt);
@@ -825,8 +829,8 @@ pub async fn run_task(
                             if let Action::AskUser { question, options } = &call.action {
                                 if !tool_results.is_empty() {
                                     let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                    let _ = session.push_frame(b64, true).await;
-                                    let _ = session.send_tool_results(std::mem::take(&mut tool_results), None, "上一步已执行。".to_string()).await;
+                                    let _ = session.push_frame(b64.clone(), true).await;
+                                    let _ = session.send_tool_results(std::mem::take(&mut tool_results), b64_of_latest_or_capture(&hot_stream, &cfg).await, None, "上一步已执行。".to_string()).await;
                                 }
                                 awaiting_model = false;
                                 pending_ask_call_id = Some(call.call_id.clone());
@@ -959,6 +963,9 @@ pub async fn run_task(
                             if outcome.roi_image_b64.is_some() {
                                 last_roi_b64 = outcome.roi_image_b64;
                             }
+                            if outcome.frame_after_jpeg.is_some() {
+                                last_post_action_jpg = outcome.frame_after_jpeg.clone();
+                            }
 
                             // Stop further batch actions if Revision changed mid-execution
                             if agent.current_revision() != expected_rev {
@@ -968,11 +975,13 @@ pub async fn run_task(
                         }
 
                         if pending_ask_call_id.is_some() || agent.snapshot().pause_reason.is_some() {
-                            // Unexecuted tail call_ids (if any) must receive a cancelled receipt to keep FC history valid
                             if !tool_results.is_empty() {
-                                let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                let _ = session.push_frame(b64, true).await;
-                                let _ = session.send_tool_results(std::mem::take(&mut tool_results), last_roi_b64, "上一步工具执行完毕（其余待用户确认后继续）。".to_string()).await;
+                                let post_b64 = match &last_post_action_jpg {
+                                    Some(j) => BASE64.encode(j),
+                                    None => b64_of_latest_or_capture(&hot_stream, &cfg).await,
+                                };
+                                let _ = session.push_frame(post_b64.clone(), true).await;
+                                let _ = session.send_tool_results(std::mem::take(&mut tool_results), post_b64, last_roi_b64, "上一步工具执行完毕（其余待用户确认后继续）。".to_string()).await;
                             }
                             continue;
                         }
@@ -984,14 +993,19 @@ pub async fn run_task(
 
                         if !tool_results.is_empty() {
                             drain_stale_events(&mut events_rx);
-                            let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                            let _ = session.push_frame(b64, true).await;
-                            let note = if model_note.is_empty() {
-                                "以上是上一步工具执行结果与最新桌面截图。请继续调用一个工具推进任务；若已全部完成或客观受阻，请调用 finish。".to_string()
-                            } else {
-                                format!("结合你的上一步判断（{model_note}）、工具回执与最新桌面截图，请调用下一个工具继续执行；若已完成请调用 finish。")
+                            // CRITICAL: bind the EXACT freshly captured post-action frame to this tool result
+                            // (never a stale hot-stream cache frame from before the click).
+                            let post_b64 = match &last_post_action_jpg {
+                                Some(j) => BASE64.encode(j),
+                                None => b64_of_latest_or_capture(&hot_stream, &cfg).await,
                             };
-                            if let Err(e) = session.send_tool_results(tool_results, last_roi_b64, note).await {
+                            let _ = session.push_frame(post_b64.clone(), true).await;
+                            let note = if model_note.is_empty() {
+                                "以上是上一步工具执行结果与刚执行完毕后的最新桌面截图。请严格按屏幕实际显示的数值/状态判断：若结果有误先修正重算，确认无误后再 finish；否则调用下一个工具推进。".to_string()
+                            } else {
+                                format!("你上一步的想法是「{model_note}」。这是执行后的最新桌面截图，请以画面中真实显示的数值为准（不要凭记忆猜结果）；若有误先修正，无误则继续或调用 finish。")
+                            };
+                            if let Err(e) = session.send_tool_results(tool_results, post_b64, last_roi_b64, note).await {
                                 tracing::warn!("回传工具结果发送失败: {e}");
                             }
                             turn_started = Instant::now();
@@ -1012,7 +1026,7 @@ pub async fn run_task(
                             consecutive_text_nudges += 1;
                             if consecutive_text_nudges <= 2 {
                                 let b64 = b64_of_latest_or_capture(&hot_stream, &cfg).await;
-                                let _ = session.push_frame(b64, true).await;
+                                let _ = session.push_frame(b64.clone(), true).await;
                                 let _ = session.send_user_text(
                                     "请直接调用一个桌面工具函数继续执行；若任务已确认完成或客观受阻，请调用 finish 工具。".to_string(),
                                     true,
@@ -1087,21 +1101,26 @@ pub async fn run_task(
 }
 
 async fn b64_of_latest_or_capture(hot: &HotStreamHandle, cfg: &AppConfig) -> String {
-    let (_, cached_jpg, _) = hot.snapshot_latest();
-    if let Some(jpg) = cached_jpg {
-        return BASE64.encode(&jpg);
-    }
+    // Always prefer a freshly captured frame so steering / resume / fallback never use stale cached pixels.
     let selector = cfg.capture_monitor.clone();
     let max_w = cfg.capture_max_width.min(1280).max(960);
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
+    let fresh = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let raw = capture::capture_raw_frame(&selector)?;
         let (jpg, _, _) = capture::encode_rgb_to_jpeg_bytes(&raw.rgb, max_w, 80)?;
         Ok(BASE64.encode(&jpg))
     })
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .unwrap_or_default()
+    .await;
+    if let Ok(Ok(b64)) = fresh {
+        if !b64.is_empty() {
+            return b64;
+        }
+    }
+    // Fallback to hot-stream cache only if live capture failed
+    let (_, cached_jpg, _) = hot.snapshot_latest();
+    match cached_jpg {
+        Some(jpg) => BASE64.encode(&jpg),
+        None => String::new(),
+    }
 }
 
 async fn rebuild_clean_session(
@@ -1131,7 +1150,7 @@ async fn rebuild_clean_session(
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
     let b64 = b64_of_latest_or_capture(&hot_stream, cfg).await;
-    let _ = session.push_frame(b64, true).await;
+    let _ = session.push_frame(b64.clone(), true).await;
     session.send_user_text(reason_text, true).await?;
     let _ = app;
     Ok((session, events_rx, hot_stream))

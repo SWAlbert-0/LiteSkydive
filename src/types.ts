@@ -33,6 +33,7 @@ export interface AppConfig {
   showEdgeGlow: boolean;
   showSubtitles: boolean;
   overlayOpacity: number;
+  cursorPreviewMode: "sync_parallel" | "visual_lead" | string;
 
   confirmSendMessage: boolean;
   confirmDeleteFile: boolean;
