@@ -38,5 +38,6 @@ pnpm-debug.log*
 Thumbs.db
 desktop.ini
 
-# Archived diagram drafts (kept locally, excluded from open-source repo)
+# Archived diagram drafts & local design zip snapshots (kept locally, excluded from open-source repo)
 docs/diagrams/archive/
+docs/archive/
