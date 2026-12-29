@@ -1,3 +1,4 @@
+pub mod planner;
 pub mod qwen_realtime;
 pub mod session;
 pub mod tools;
@@ -67,6 +68,9 @@ pub enum Action {
         status: String,
         summary: String,
     },
+    ConsultPlanner {
+        question: String,
+    },
 }
 
 impl Action {
@@ -106,6 +110,10 @@ impl Action {
             }
             Action::AskUser { .. } => "ask_user".to_string(),
             Action::Finish { status, .. } => format!("finish({status})"),
+            Action::ConsultPlanner { question } => {
+                let preview: String = question.chars().take(16).collect();
+                format!("consult_planner(\"{preview}\")")
+            }
         }
     }
 }

@@ -309,7 +309,7 @@ pub async fn execute_primitive(
                     Some(b64),
                 ))
             }
-            Action::AskUser { .. } | Action::Finish { .. } => {
+            Action::AskUser { .. } | Action::Finish { .. } | Action::ConsultPlanner { .. } => {
                 Ok(("control action handled by runner".to_string(), None, false, None))
             }
         }

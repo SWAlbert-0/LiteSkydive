@@ -841,9 +841,13 @@ mod tests {
     fn qwen_tools_use_nested_function_wrapper() {
         let defs = qwen_tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 11);
         assert!(arr[0].get("name").is_none());
         assert_eq!(arr[0].get("function").unwrap().get("name").unwrap(), "click");
+        assert_eq!(
+            arr[10].get("function").unwrap().get("name").unwrap(),
+            "consult_planner"
+        );
     }
 
     #[test]

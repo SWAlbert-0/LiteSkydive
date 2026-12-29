@@ -1,4 +1,5 @@
 pub mod executor;
+pub mod guard;
 pub mod runner;
 
 use serde::{Deserialize, Serialize};
@@ -161,6 +162,15 @@ impl AgentController {
         let mut s = self.state.lock().unwrap();
         s.command_bar_open = open;
         s.clone()
+    }
+
+    pub fn set_planner_wait(&self, task_id: u64, msg: Option<String>) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active || s.task_id != Some(task_id) {
+            return None;
+        }
+        s.planner_wait_message = msg;
+        Some(s.clone())
     }
 
     pub fn set_privacy_shield(&self, enabled: bool) -> RuntimeState {

@@ -16,7 +16,7 @@ pub fn build_controller_system_prompt(goal: &str, scratchpad: &str) -> String {
          3. 精准观察与探索：遇到小字、密集按钮或游戏角标看不清时，优先调用 request_zoom 局部高清放大；遇到纯图标不知含义时，可先 move 悬停看 Tooltip 或低成本试探后按 Esc 返回。\n\
          4. 等待与加载：若窗口或目标已经出现在当前画面中就直接操作，不要无意义长等；确需等待加载时调用 wait（预算通常 800~1200ms 即可，画面稳定后系统会自动提前结束等待并返回最新画面）。\n\
          5. 长文本与算式输入：输入算式、长数字、网址或搜索词时，优先直接 type_text 输入完整字符串；若需要得出计算结果或提交搜索，务必设置 submit=true（回车，在计算器中等同于按“=”），不要只输入不提交而停在中间态。\n\
-         6. 人工求助与收尾：遇到登录密码、扫码、验证码或需要用户做主的选择时调用 ask_user；任务目标确认达成且**最新截图中真实显示的结果与预期一致**时调用 finish。\n\
+         6. 人工求助、按需规划与收尾：遇到登录密码、扫码、验证码或需要用户做主的选择时调用 ask_user；遇到复杂多步规划、方案权衡或连续受阻时可调用 consult_planner 向规划顾问请求建议；任务目标确认达成且**最新截图中真实显示的结果与预期一致**时调用 finish。\n\
          7. 严禁编造结果与盲点重复：汇报结果时【必须如实复述最新截图中屏幕上真实显示的内容】，严禁用自己心算/预期的答案代替屏幕读数（例如计算器必须看清屏幕大数字，发现多按了数字或结果不对，先点击 C 清零重新计算并核实后再 finish）。每次动作以回执里的最新截图为准——若回执显示画面未变化，先检查是否焦点偏移或坐标偏差，不要盲目对同一坐标连续点击（否则可能多输入一个字符或重复运算）。\n",
     );
 
@@ -189,6 +189,18 @@ pub fn realtime_tool_definitions() -> Value {
                     "summary": { "type": "string", "description": "面向用户的简洁中文结果总结" }
                 },
                 "required": ["status", "summary"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "consult_planner",
+            "description": "当任务需要复杂多步拆解、方案权衡或界面操作遇阻时，向按需规划模型（Planner）咨询策略建议。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "向规划模型咨询的具体问题或当前卡点描述" }
+                },
+                "required": ["question"]
             }
         }
     ])
@@ -365,6 +377,18 @@ pub fn parse_action_from_tool_call(name: &str, args_json: &str) -> Result<(Actio
                 .to_string();
             Action::Finish { status, summary }
         }
+        "consult_planner" => {
+            let question = v
+                .get("question")
+                .and_then(|q| q.as_str())
+                .ok_or_else(|| "缺少字符串参数 `question`".to_string())?
+                .trim()
+                .to_string();
+            if question.is_empty() {
+                return Err("`question` 不能为空".to_string());
+            }
+            Action::ConsultPlanner { question }
+        }
         other => return Err(format!("未知工具名 `{other}`")),
     };
 
@@ -379,7 +403,7 @@ mod tests {
     fn tool_definitions_contain_exact_10_orthogonal_primitives() {
         let defs = realtime_tool_definitions();
         let arr = defs.as_array().expect("tools array");
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 11);
         let names: Vec<&str> = arr
             .iter()
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
@@ -396,9 +420,26 @@ mod tests {
                 "wait",
                 "request_zoom",
                 "ask_user",
-                "finish"
+                "finish",
+                "consult_planner"
             ]
         );
+    }
+
+    #[test]
+    fn parses_consult_planner_tool_call() {
+        let (act, _) = parse_action_from_tool_call(
+            "consult_planner",
+            r#"{"question": "连续两次点击提交按钮没反应，应该怎么排查？"}"#,
+        )
+        .unwrap();
+        match act {
+            Action::ConsultPlanner { question } => {
+                assert!(question.contains("提交按钮"));
+            }
+            _ => panic!("expected Action::ConsultPlanner"),
+        }
+        assert!(parse_action_from_tool_call("consult_planner", r#"{"question": "   "}"#).is_err());
     }
 
     #[test]

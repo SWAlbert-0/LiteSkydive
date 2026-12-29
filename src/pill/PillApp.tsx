@@ -106,6 +106,8 @@ export default function PillApp() {
       ? runtime.statusMessage || "已暂停，点击继续或输入新指令"
       : runtime.pauseReason === "confirmation"
       ? "等待下方确认操作…"
+      : runtime.pauseReason === "budget"
+      ? "费用/步数预算已触发，请处理下方确认卡…"
       : "已暂停，按回车纠偏，按 Esc 取消输入";
 
   const isDefaultIdle = !runtime.statusMessage || runtime.statusMessage === "就绪";
