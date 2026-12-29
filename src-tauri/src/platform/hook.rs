@@ -72,11 +72,48 @@ pub struct HookControl {
 static GLOBAL_HOOK_CTRL: OnceLock<Arc<HookControl>> = OnceLock::new();
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 static HOOK_INTERRUPT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Incremented when physical keyboard/click input targets an external (non-LiteSkydive) window.
+/// Used during high-risk confirmation to detect same-window chat/tab switches without
+/// false-triggering when the user moves/clicks on LiteSkydive's own Pill card (P0-01).
+static EXTERNAL_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic atomic counter incremented synchronously inside OS low-level hook callbacks
 /// whenever double-Esc emergency stop or armed human takeover fires (P0-02 fast cancel).
 pub fn global_interrupt_epoch() -> u64 {
     HOOK_INTERRUPT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Monotonic atomic counter incremented on physical clicks/keys targeting external (non-self) windows.
+pub fn global_external_input_epoch() -> u64 {
+    EXTERNAL_INPUT_EPOCH.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn is_external_foreground_window() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid != std::process::id()
+    }
+}
+
+#[cfg(windows)]
+fn is_external_point(pt: windows::Win32::Foundation::POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+    unsafe {
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid != std::process::id()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -372,6 +409,9 @@ unsafe extern "system" fn keyboard_hook_proc(
                     }
                 } else if is_down {
                     ctrl.mark_human_activity();
+                    if is_external_foreground_window() {
+                        EXTERNAL_INPUT_EPOCH.fetch_add(1, Ordering::Release);
+                    }
                     let _ = ctrl.tx.send(HookEvent::HumanActivity);
                     if ctrl.armed_for_takeover.load(Ordering::Relaxed) {
                         HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);
@@ -418,6 +458,11 @@ unsafe extern "system" fn mouse_hook_proc(
 
                 if is_click_or_wheel {
                     ctrl.mark_human_activity();
+                    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+                        && is_external_point(ms.pt)
+                    {
+                        EXTERNAL_INPUT_EPOCH.fetch_add(1, Ordering::Release);
+                    }
                     let _ = ctrl.tx.send(HookEvent::HumanActivity);
                     if ctrl.armed_for_takeover.load(Ordering::Relaxed) {
                         HOOK_INTERRUPT_EPOCH.fetch_add(1, Ordering::Release);

@@ -27,6 +27,7 @@ use crate::model::session::{open_controller_session, ModelSession, ToolResultPay
 use crate::model::tools::build_controller_system_prompt;
 use crate::model::{Action, SessionEvent, TokenUsage, ToolReceipt, TurnContext};
 use crate::platform::capture::{self, MonitorInfo};
+use crate::platform::hook;
 use crate::platform::input;
 use crate::platform::privilege;
 use crate::platform::uia::{self, ElementInfo, UiaQueryOutcome};
@@ -113,9 +114,12 @@ struct PendingHighRisk {
     paused_at: Instant,
     paused_revision: u64,
     paused_interruption_seq: u64,
+    /// Snapshot of external (non-LiteSkydive) physical click/key epoch to detect same-window chat/tab switches (P0-01).
+    paused_external_input_epoch: u64,
     /// Snapshot of original target window & UIA element verified right before approved execution (P0-01).
     target_hwnd: Option<isize>,
     target_exe: String,
+    target_title: String,
     target_uia: Option<ElementInfo>,
     model_note: String,
 }
@@ -235,6 +239,9 @@ fn high_risk_target_still_matches(
             return false;
         }
         if !hr.target_exe.is_empty() && !fg.exe_name.eq_ignore_ascii_case(&hr.target_exe) {
+            return false;
+        }
+        if !hr.target_title.is_empty() && fg.title != hr.target_title {
             return false;
         }
     }
@@ -474,7 +481,9 @@ pub async fn run_task(
     let mut total_in_tokens: u64 = 0;
     let mut total_out_tokens: u64 = 0;
     let mut total_cost_cny: f64 = 0.0;
+    let mut latest_today_cost_cny: f64 = telemetry::load_usage_stats().today_cost_cny;
     let mut unknown_price_calls: u64 = 0;
+    let privacy_shield_flag = agent.privacy_shield_flag();
     let mut privacy_touched = false;
     let allow_privacy_once = Arc::new(AtomicBool::new(false));
     let mut consecutive_malformed: u32 = 0;
@@ -607,8 +616,17 @@ pub async fn run_task(
                     })
                     .collect();
                 if let Err(e) = session.deliver_tool_outputs_only(outputs).await {
-                    tracing::warn!(task_id = task_id, error = %e, "补发未回答工具回执失败，标记会话需重建");
-                    disconnected_while_paused = true;
+                    let s_now = agent.snapshot();
+                    let is_paused_now = s_now.pause_reason.is_some()
+                        || s_now.privacy_shield
+                        || active_prompt.is_some();
+                    if is_paused_now {
+                        tracing::warn!(task_id = task_id, error = %e, "暂停态补发未回答工具回执失败，标记恢复时重建会话");
+                        disconnected_while_paused = true;
+                    } else {
+                        // P1-01: NEVER disable events_rx while actively running — keep receiving StreamClosed to auto-reconnect!
+                        tracing::warn!(task_id = task_id, error = %e, "运行态补发工具回执失败，保持事件循环以触发自动重连");
+                    }
                 }
             }
         }};
@@ -680,6 +698,7 @@ pub async fn run_task(
                 }
             }
             let _ = app.emit("usage-updated", &snap);
+            latest_today_cost_cny = snap.today_cost_cny;
             snap.today_cost_cny
         }};
     }
@@ -1257,11 +1276,12 @@ pub async fn run_task(
                                         flush_unanswered_outputs!();
                                         continue;
                                     }
-                                    // P0-01: verify elapsed <= 15s, no external interruption, immutable resolved_revision,
-                                    // AND original foreground HWND + UIA element still match!
+                                    // P0-01: verify elapsed <= 15s, no external interruption or external click/key (same-window chat/tab switch),
+                                    // immutable resolved_revision, AND original foreground HWND/title/UIA still match!
                                     let elapsed = hr.paused_at.elapsed();
                                     let interrupted_during_prompt =
                                         agent.interruption_seq() != hr.paused_interruption_seq
+                                            || hook::global_external_input_epoch() != hr.paused_external_input_epoch
                                             || agent.current_revision() != resolved_revision;
                                     let cur_fg = uia::foreground_context();
                                     let cur_uia = match &hr.action {
@@ -1539,6 +1559,14 @@ pub async fn run_task(
                                         call_id: vf.call_id,
                                         receipt_json: serde_json::to_string(&receipt).unwrap_or_default(),
                                     };
+                                    // P1-02: check task-level cost budget (e.g. if verification itself pushed cost over limit) before resuming!
+                                    if let Some(exceed) =
+                                        budget_guard.check_exceeded(total_cost_cny, latest_today_cost_cny)
+                                    {
+                                        let _ = session.deliver_tool_outputs_only(vec![payload]).await;
+                                        pause_for_cost_exceed!(exceed, latest_today_cost_cny);
+                                        continue;
+                                    }
                                     match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
                                         Ok(jpg) => {
                                             let b64 = BASE64.encode(&jpg);
@@ -1867,6 +1895,16 @@ pub async fn run_task(
                             unanswered_call_ids.push(call_id);
                             unanswered_call_ids.extend(sibling_call_ids);
                             flush_unanswered_outputs!();
+                            continue;
+                        }
+                        // P1-02: check cost budget before starting a malformed-retry turn
+                        if let Some(exceed) =
+                            budget_guard.check_exceeded(total_cost_cny, latest_today_cost_cny)
+                        {
+                            unanswered_call_ids.push(call_id);
+                            unanswered_call_ids.extend(sibling_call_ids);
+                            flush_unanswered_outputs!();
+                            pause_for_cost_exceed!(exceed, latest_today_cost_cny);
                             continue;
                         }
                         total_model_turns += 1;
@@ -2231,7 +2269,7 @@ pub async fn run_task(
                                     &agent,
                                     task_id,
                                     expected_rev,
-                                    planner::verify_completion(&cfg, &pctx, &summary),
+                                    planner::verify_completion(&cfg, &pctx, &summary, Some(&privacy_shield_flag)),
                                 )
                                 .await
                                 .flatten();
@@ -2503,7 +2541,7 @@ pub async fn run_task(
                                     &agent,
                                     task_id,
                                     expected_rev,
-                                    planner::consult_planner(&cfg, &pctx),
+                                    planner::consult_planner(&cfg, &pctx, Some(&privacy_shield_flag)),
                                 )
                                 .await
                                 .flatten();
@@ -2712,6 +2750,7 @@ pub async fn run_task(
                                     if let Some(rt) = agent.pause_with_prompt(task_id, "confirmation", card) {
                                         let paused_rev = rt.revision;
                                         let paused_iseq = agent.interruption_seq();
+                                        let paused_ext_epoch = hook::global_external_input_epoch();
                                         set_active_prompt!(
                                             card_id,
                                             PendingInteraction::HighRisk(PendingHighRisk {
@@ -2722,8 +2761,10 @@ pub async fn run_task(
                                                 paused_at: Instant::now(),
                                                 paused_revision: paused_rev,
                                                 paused_interruption_seq: paused_iseq,
+                                                paused_external_input_epoch: paused_ext_epoch,
                                                 target_hwnd: fg.as_ref().map(|f| f.hwnd),
                                                 target_exe: fg.as_ref().map(|f| f.exe_name.clone()).unwrap_or_default(),
+                                                target_title: fg.as_ref().map(|f| f.title.clone()).unwrap_or_default(),
                                                 target_uia: uia_outcome.as_info().cloned(),
                                                 model_note: model_note.clone(),
                                             })
@@ -3004,7 +3045,7 @@ pub async fn run_task(
                                     &agent,
                                     task_id,
                                     expected_rev,
-                                    planner::consult_planner(&cfg, &pctx),
+                                    planner::consult_planner(&cfg, &pctx, Some(&privacy_shield_flag)),
                                 )
                                 .await
                                 .flatten();
@@ -3664,8 +3705,10 @@ mod tests {
             paused_at: Instant::now(),
             paused_revision: 5,
             paused_interruption_seq: 2,
+            paused_external_input_epoch: 0,
             target_hwnd: Some(1001),
             target_exe: "chrome.exe".to_string(),
+            target_title: "收银台".to_string(),
             target_uia: Some(ElementInfo {
                 name: "提交订单".to_string(),
                 automation_id: "pay-btn".to_string(),
@@ -3703,6 +3746,10 @@ mod tests {
 
         // Matching window + matching UIA button -> allowed
         assert!(high_risk_target_still_matches(&hr, Some(&same_win), Some(&same_btn)));
+        // Same window, changed title (e.g. switched browser tab / chat contact) -> BLOCKED (P0-01)
+        let mut diff_tab = same_win.clone();
+        diff_tab.title = "另一标签页".to_string();
+        assert!(!high_risk_target_still_matches(&hr, Some(&diff_tab), Some(&same_btn)));
         // P0-01: user switched to Window B during confirmation -> BLOCKED!
         assert!(!high_risk_target_still_matches(&hr, Some(&other_win), Some(&same_btn)));
         // Same window, different element under coordinates (e.g. switched tab/scrolled) -> BLOCKED!

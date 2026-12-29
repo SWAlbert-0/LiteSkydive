@@ -454,23 +454,63 @@ impl QwenRealtimeSession {
                                 break;
                             }
                         }
+                        let mut aborted_for_privacy = false;
                         if send_ok {
                             if let Some(vb64) = visual_b64 {
-                                match build_manual_turn_commit_events(&vb64) {
-                                    Ok(events) => {
-                                        for ev in events {
-                                            if send_raw(&mut ws_sink, ev).await.is_err() {
-                                                send_ok = false;
-                                                break;
+                                // P0-02: re-check privacy shield right AFTER tool_outputs awaits, BEFORE image upload
+                                if is_privacy_shielded() {
+                                    tracing::info!(target: "qwen_wire", "回执发送后检测到隐私遮蔽开启，取消图片提交与回合");
+                                    aborted_for_privacy = true;
+                                } else {
+                                    match build_manual_turn_commit_events(&vb64) {
+                                        Ok(events) => {
+                                            let mut sent_any_buffer = false;
+                                            for ev in events {
+                                                if is_privacy_shielded() {
+                                                    aborted_for_privacy = true;
+                                                    if sent_any_buffer {
+                                                        // Partial buffer already appended -> close session so no stale buffer leaks
+                                                        tracing::info!(target: "qwen_wire", "缓冲上传中途触发隐私遮蔽，主动关闭连接清除残留缓冲");
+                                                        if !w_closed.load(Ordering::Acquire) {
+                                                            let _ = w_err_tx.send(SessionEvent::StreamClosed(
+                                                                "隐私遮蔽开启，终止在途缓冲上传".to_string(),
+                                                            ));
+                                                        }
+                                                        send_ok = false;
+                                                    }
+                                                    break;
+                                                }
+                                                if send_raw(&mut ws_sink, ev).await.is_err() {
+                                                    send_ok = false;
+                                                    break;
+                                                }
+                                                sent_any_buffer = true;
                                             }
                                         }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(target: "qwen_wire", "跳过发送超限帧: {e}");
-                                        send_ok = false;
+                                        Err(e) => {
+                                            tracing::warn!(target: "qwen_wire", "跳过发送超限帧: {e}");
+                                            send_ok = false;
+                                        }
                                     }
                                 }
                             }
+                        }
+                        if aborted_for_privacy {
+                            w_resp_active.store(false, Ordering::Release);
+                            if !send_ok {
+                                break;
+                            }
+                            continue;
+                        }
+                        if send_ok && is_privacy_shielded() {
+                            w_resp_active.store(false, Ordering::Release);
+                            tracing::info!(target: "qwen_wire", "response.create 前检测到隐私遮蔽开启，主动关闭连接避免残留提交");
+                            if !w_closed.load(Ordering::Acquire) {
+                                let _ = w_err_tx.send(SessionEvent::StreamClosed(
+                                    "隐私遮蔽开启，终止响应创建".to_string(),
+                                ));
+                            }
+                            break;
                         }
                         if send_ok {
                             let resp = json!({

@@ -3,7 +3,8 @@ use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, ProviderProfile};
@@ -381,7 +382,11 @@ async fn execute_planner_call<T: DeserializeOwned>(
     system_prompt: &str,
     user_text: &str,
     screenshot_jpeg_b64: Option<&str>,
+    privacy_shield: Option<&Arc<AtomicBool>>,
 ) -> Option<PlannerCallOutcome<T>> {
+    if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return None;
+    }
     let provider = find_planner_provider(cfg)?;
     let model = cfg.planner_model.trim().to_string();
     let base = provider.api_base.trim().trim_end_matches('/').to_string();
@@ -414,6 +419,11 @@ async fn execute_planner_call<T: DeserializeOwned>(
         let mut use_vision = initial_use_vision;
 
         for attempt in 0..2 {
+            // P0-02: final lock-free privacy check right before EVERY HTTP submit (including fallback retry)
+            if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+                tracing::info!(provider = %provider_id, "HTTP 发送前检测到隐私遮蔽开启，中止 Planner 请求");
+                return None;
+            }
             let img_arg = if use_vision {
                 capped_image.as_deref()
             } else {
@@ -548,6 +558,7 @@ fn format_context_block(ctx: &PlannerContext) -> String {
 pub async fn consult_planner(
     cfg: &AppConfig,
     ctx: &PlannerContext,
+    privacy_shield: Option<&Arc<AtomicBool>>,
 ) -> Option<PlannerCallOutcome<PlannerAdvice>> {
     let system_prompt = "你是 LiteSkydive 的按需桌面任务规划顾问（Planner）。\n\
          要求：\n\
@@ -562,6 +573,7 @@ pub async fn consult_planner(
         system_prompt,
         &user_text,
         ctx.screenshot_jpeg_b64.as_deref(),
+        privacy_shield,
     )
     .await
 }
@@ -571,6 +583,7 @@ pub async fn verify_completion(
     cfg: &AppConfig,
     ctx: &PlannerContext,
     claimed_summary: &str,
+    privacy_shield: Option<&Arc<AtomicBool>>,
 ) -> Option<PlannerCallOutcome<VerifyResult>> {
     let system_prompt = "你是 LiteSkydive 的任务完成核验器（Verifier）。\n\
          请根据任务目标、近期执行记录和当前最新桌面截图，客观判断任务是否真实完成。\n\
@@ -596,6 +609,7 @@ pub async fn verify_completion(
         system_prompt,
         &user_text,
         ctx.screenshot_jpeg_b64.as_deref(),
+        privacy_shield,
     )
     .await
 }
