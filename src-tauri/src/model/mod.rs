@@ -1,3 +1,7 @@
+pub mod qwen_realtime;
+pub mod session;
+pub mod tools;
+
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -65,6 +69,47 @@ pub enum Action {
     },
 }
 
+impl Action {
+    pub fn short_label(&self) -> String {
+        match self {
+            Action::Click {
+                x,
+                y,
+                button,
+                clicks,
+            } => format!("click({button}x{clicks} @ {:.0},{:.0})", x, y),
+            Action::Move { x, y, relative } => {
+                if *relative {
+                    format!("move(rel {:.0},{:.0})", x, y)
+                } else {
+                    format!("move({:.0},{:.0})", x, y)
+                }
+            }
+            Action::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => format!("drag({:.0},{:.0}->{:.0},{:.0})", from_x, from_y, to_x, to_y),
+            Action::Scroll { delta_y, .. } => format!("scroll(dy={delta_y})"),
+            Action::TypeText { text, submit } => {
+                let preview: String = text.chars().take(16).collect();
+                format!("type(\"{preview}\"{})", if *submit { "+Enter" } else { "" })
+            }
+            Action::PressKey { keys, hold_ms } => match hold_ms {
+                Some(ms) if *ms > 50 => format!("key({} {}ms)", keys.join("+"), ms),
+                _ => format!("key({})", keys.join("+")),
+            },
+            Action::Wait { ms, .. } => format!("wait({ms}ms)"),
+            Action::RequestZoom { x, y, w, h } => {
+                format!("zoom({:.0},{:.0} {:.0}x{:.0})", x, y, w, h)
+            }
+            Action::AskUser { .. } => "ask_user".to_string(),
+            Action::Finish { status, .. } => format!("finish({status})"),
+        }
+    }
+}
+
 fn default_left_button() -> String {
     "left".to_string()
 }
@@ -90,14 +135,26 @@ pub struct ToolReceipt {
     pub screen_changed: bool,
 }
 
+/// Protocol-agnostic structured tool call proposal emitted once per response.
+#[derive(Debug, Clone)]
+pub struct ProposedToolCall {
+    pub call_id: String,
+    pub action: Action,
+    pub reason: String,
+}
+
 /// Protocol-agnostic events emitted upward from any `ModelSession` adapter (Qwen-Omni / MiniCPM-o / HTTP VLM).
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Subtitle(String),
-    ActionProposed {
+    ToolCallsBatch {
+        calls: Vec<ProposedToolCall>,
+        model_note: String,
+    },
+    MalformedAction {
         call_id: String,
-        action: Action,
-        reason: String,
+        name: String,
+        error: String,
     },
     TurnFinished {
         summary: String,
@@ -109,13 +166,11 @@ pub enum SessionEvent {
     Reconnecting {
         attempt: u32,
     },
+    /// Non-fatal protocol/server error: log, backoff/retry or pause for user, never silently kill task.
+    RecoverableError(String),
+    /// Transport closed (unexpected disconnect) -> trigger automatic reconnect.
+    StreamClosed(String),
     Error(String),
-}
-
-/// Protocol-agnostic session interface to be implemented by Qwen-Omni (M2) and MiniCPM-o (M5).
-#[allow(dead_code)]
-pub trait ModelSession: Send + Sync {
-    fn protocol_id(&self) -> &'static str;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

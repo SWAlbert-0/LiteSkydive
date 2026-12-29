@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { CursorTrail, OverlayDirective, PointerCompletedPayload } from "../types";
+import type { CursorTrail, OverlayDirective, PointerTrailPayload } from "../types";
 
 function minimumJerk(u: number): number {
   const c = Math.max(0, Math.min(1, u));
@@ -21,6 +21,7 @@ interface ActiveTrailRender {
   origin: { x: number; y: number };
   trailOpacity: number;
   ripple: boolean;
+  rippleKey: string;
   id: number;
 }
 
@@ -55,29 +56,36 @@ export default function OverlayApp() {
       if (disposed || !active) return;
       clear();
       const dpr = window.devicePixelRatio || 1;
+      // Shared clock starts NOW — identical to when Rust begins executing SendInput loop.
       const started = performance.now();
-      const moveMs = trail.durationMs > 0 ? Math.max(80, trail.durationMs) : 0;
+      const moveMs = Math.max(0, trail.durationMs);
       const origin = { x: trail.fromX / dpr, y: trail.fromY / dpr };
+      const rippleKey = `${trail.id}-${Math.round(started)}`;
+
       const tick = (now: number) => {
         const elapsed = Math.max(0, now - started);
-        const fade = Math.max(0, elapsed - moveMs) / 420;
+        const fade = moveMs > 0 ? Math.max(0, elapsed - moveMs) / 420 : Math.max(0, elapsed - 120) / 300;
         if (fade >= 1) {
           clear();
           return;
         }
-        const u = moveMs ? Math.min(1, elapsed / moveMs) : 1;
+        const u = moveMs > 0 ? Math.min(1, elapsed / moveMs) : 1;
         const start = Math.max(0, u - 0.68 * (1 - fade));
-        const points = moveMs
-          ? Array.from({ length: 23 }, (_, i) =>
-              evalBezier(trail, dpr, start + ((u - start) * i) / 22)
-            )
-          : [];
+        const points =
+          moveMs > 0
+            ? Array.from({ length: 23 }, (_, i) =>
+                evalBezier(trail, dpr, start + ((u - start) * i) / 22)
+              )
+            : [];
+        // Latch ripple once click time (u == 1) is reached so the ripple animation never unmounts early
+        const showRipple = ripple && elapsed >= moveMs;
         setTrailRender({
           points,
           origin,
           head: evalBezier(trail, dpr, u),
           trailOpacity: 1 - fade * fade,
-          ripple: ripple && u === 1,
+          ripple: showRipple,
+          rippleKey,
           id: trail.id,
         });
         frame = requestAnimationFrame(tick);
@@ -91,13 +99,13 @@ export default function OverlayApp() {
       setDirective(payload);
       if (!active) clear();
     });
-    const completed = listen<PointerCompletedPayload>("overlay-pointer-completed", ({ payload }) => {
+    const startedListener = listen<PointerTrailPayload>("overlay-pointer-start", ({ payload }) => {
       play(payload.trail, payload.clickRipple);
     });
     return () => {
       disposed = true;
       if (frame !== undefined) cancelAnimationFrame(frame);
-      for (const listener of [directives, completed]) void listener.then((stop) => stop());
+      for (const listener of [directives, startedListener]) void listener.then((stop) => stop());
     };
   }, []);
 
@@ -262,7 +270,7 @@ export default function OverlayApp() {
         >
           {trailRender?.ripple && (
             <div
-              key={trailRender.id}
+              key={trailRender.rippleKey}
               style={{
                 position: "absolute",
                 left: 2,

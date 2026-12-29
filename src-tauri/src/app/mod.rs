@@ -6,8 +6,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
 use tokio::sync::mpsc;
 
+use crate::agent::runner::{self, RunnerCommand};
 use crate::agent::{
-    AgentController, HighlightBox, OverlayDirective, PointerCompletedPayload, RuntimeState,
+    AgentController, HighlightBox, OverlayDirective, PointerTrailPayload, RuntimeState,
 };
 use crate::config::{self, AppConfig};
 use crate::memory::{self, PlaybookEntry, PlaybookMap, WorkflowEntry};
@@ -24,7 +25,40 @@ pub struct AppState {
     pub agent: Arc<AgentController>,
     pub hooks: Arc<HookControl>,
     pub overlay_generation: AtomicU64,
+    pub active_runner_tx: Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
     pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+}
+
+fn send_runner_cmd(state: &AppState, cmd: RunnerCommand) {
+    if let Ok(guard) = state.active_runner_tx.lock() {
+        if let Some((_, tx)) = guard.as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+}
+
+pub fn broadcast_runtime_state_ext(app: &AppHandle, rt: &RuntimeState) {
+    let state = app.state::<AppState>();
+    broadcast_runtime_state(app, &state, rt);
+}
+
+pub fn show_pill_ext(app: &AppHandle, focus_input: bool) {
+    let state = app.state::<AppState>();
+    show_pill_internal(app, &state, focus_input);
+}
+
+pub fn show_overlay_ext(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    directive: &OverlayDirective,
+) -> Result<(MonitorInfo, u64), String> {
+    let state = app.state::<AppState>();
+    show_overlay_internal(app, &state, cfg, directive)
+}
+
+pub fn hide_overlay_ext(app: &AppHandle, cfg: &AppConfig) {
+    let state = app.state::<AppState>();
+    hide_overlay_internal(app, &state, cfg);
 }
 
 #[cfg(windows)]
@@ -265,25 +299,30 @@ pub fn submit_task(
     task: String,
 ) -> Result<RuntimeState, String> {
     let cfg = state.config.lock().unwrap().clone();
-    let rt = state.agent.submit_task_m1(task, &cfg)?;
+    let trimmed = task.trim().to_string();
+    let (rt, is_new) = state.agent.submit_or_steer(trimmed.clone(), &cfg)?;
     state.hooks.reset_mouse_anchor();
     broadcast_runtime_state(&app, &state, &rt);
 
-    // Show subtle edge glow & subtitle on overlay during active state
-    let directive = OverlayDirective {
-        active: true,
-        cursor_x: None,
-        cursor_y: None,
-        cursor_trail: None,
-        click_ripple: false,
-        highlight_box: None,
-        subtitle: Some(rt.status_message.clone()),
-        cursor_color: cfg.cursor_color.clone(),
-        show_edge_glow: cfg.show_edge_glow,
-        show_subtitles: cfg.show_subtitles,
-        opacity: cfg.overlay_opacity,
-    };
-    let _ = show_overlay_internal(&app, &state, &cfg, &directive);
+    if is_new {
+        if let Some(tid) = rt.task_id {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
+            {
+                let mut slot = state.active_runner_tx.lock().unwrap();
+                if let Some((_, old_tx)) = slot.take() {
+                    let _ = old_tx.send(RunnerCommand::Stop);
+                }
+                *slot = Some((tid, cmd_tx));
+            }
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                runner::run_task(app_clone, tid, trimmed, cfg, cmd_rx).await;
+            });
+        }
+    } else {
+        // Mid-task steering into the active runner
+        send_runner_cmd(&state, RunnerCommand::Steer(trimmed));
+    }
 
     Ok(rt)
 }
@@ -296,6 +335,11 @@ pub fn set_user_typing_pause(
     paused: bool,
 ) {
     if let Some(rt) = state.agent.bump_revision_on_typing(task_id, paused) {
+        if paused {
+            send_runner_cmd(&state, RunnerCommand::Interrupt);
+        } else {
+            send_runner_cmd(&state, RunnerCommand::Resume);
+        }
         broadcast_runtime_state(&app, &state, &rt);
     }
 }
@@ -308,12 +352,14 @@ pub fn resume_task(
 ) -> Result<RuntimeState, String> {
     let rt = state.agent.resume_task(task_id)?;
     state.hooks.reset_mouse_anchor();
+    send_runner_cmd(&state, RunnerCommand::Resume);
     broadcast_runtime_state(&app, &state, &rt);
     Ok(rt)
 }
 
 #[tauri::command]
 pub fn emergency_stop(app: AppHandle, state: State<'_, AppState>, reason: String) -> RuntimeState {
+    send_runner_cmd(&state, RunnerCommand::Stop);
     let rt = state.agent.emergency_stop(&reason);
     let cfg = state.config.lock().unwrap().clone();
     hide_overlay_internal(&app, &state, &cfg);
@@ -324,6 +370,7 @@ pub fn emergency_stop(app: AppHandle, state: State<'_, AppState>, reason: String
 #[tauri::command]
 pub fn window_escape_stop(app: AppHandle, state: State<'_, AppState>, generation: u64) {
     if let Some(rt) = state.agent.window_escape_stop(generation) {
+        send_runner_cmd(&state, RunnerCommand::Stop);
         state.hooks.record_esc_handled();
         let cfg = state.config.lock().unwrap().clone();
         hide_overlay_internal(&app, &state, &cfg);
@@ -339,6 +386,7 @@ pub fn set_privacy_shield(
 ) -> RuntimeState {
     let rt = state.agent.set_privacy_shield(enabled);
     if enabled {
+        send_runner_cmd(&state, RunnerCommand::Interrupt);
         let cfg = state.config.lock().unwrap().clone();
         hide_overlay_internal(&app, &state, &cfg);
     }
@@ -354,6 +402,7 @@ pub fn resolve_prompt(
     choice: String,
 ) -> Result<RuntimeState, String> {
     let rt = state.agent.resolve_prompt(&id, &choice)?;
+    send_runner_cmd(&state, RunnerCommand::PromptResolved { id, choice });
     let cfg = state.config.lock().unwrap().clone();
     if !rt.active {
         hide_overlay_internal(&app, &state, &cfg);
@@ -415,25 +464,25 @@ pub async fn test_send_input(
     let rev_before = state.agent.current_revision();
     let agent = state.agent.clone();
     let monitor_clone = monitor.clone();
-    let trail: CursorTrail = tokio::task::spawn_blocking(move || {
-        input::move_mouse_smooth(&monitor_clone, tx, ty, Some(240), || {
-            agent.current_revision() != rev_before
-        })
-    })
+    let plan = input::plan_mouse_move(&monitor_clone, tx, ty, Some(240));
+
+    let _ = app.emit_to(
+        "overlay",
+        "overlay-pointer-start",
+        PointerTrailPayload {
+            trail: plan.trail.clone(),
+            click_ripple: action == "click",
+        },
+    );
+
+    tokio::task::spawn_blocking(move || input::run_mouse_move_plan(&plan, || {
+        agent.current_revision() != rev_before
+    }))
     .await
     .map_err(|e| format!("输入注入线程异常: {e}"))??;
 
     // Brief yield so the dedicated low-level hook thread processes the last WM_MOUSEMOVE.
     tokio::time::sleep(Duration::from_millis(30)).await;
-
-    let _ = app.emit_to(
-        "overlay",
-        "overlay-pointer-completed",
-        PointerCompletedPayload {
-            trail,
-            click_ripple: action == "click",
-        },
-    );
 
     let app_for_hide = app.clone();
     let cfg_for_hide = cfg.clone();
@@ -496,8 +545,8 @@ pub async fn demo_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<
     let (_m, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
     let _ = app.emit_to(
         "overlay",
-        "overlay-pointer-completed",
-        PointerCompletedPayload {
+        "overlay-pointer-start",
+        PointerTrailPayload {
             trail,
             click_ripple: true,
         },
@@ -618,12 +667,74 @@ pub fn clear_all_memory() -> Result<(), String> {
 // =========================
 
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    // Persist tracing logs to %APPDATA%/LiteSkydive/logs/liteskydive.log in addition to stderr
+    // so diagnostics remain available when started from an external terminal.
+    let log_file: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>> = {
+        let path = crate::storage::data_dir()
+            .ok()
+            .map(|d| d.join("logs").join("liteskydive.log"));
+        path.and_then(|p| {
+            let _ = std::fs::create_dir_all(p.parent()?);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&p)
+                .ok()
+                .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)))
+        })
+    };
+
+    struct SharedLogWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+    impl std::io::Write for SharedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut f) = self.0.lock() {
+                let n = f.write(buf)?;
+                let _ = f.flush();
+                Ok(n)
+            } else {
+                Ok(buf.len())
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Ok(mut f) = self.0.lock() {
+                let _ = f.flush();
+            }
+            Ok(())
+        }
+    }
+    #[derive(Clone)]
+    struct SharedMakeWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedMakeWriter {
+        type Writer = SharedLogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedLogWriter(self.0.clone())
+        }
+    }
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let registry = tracing_subscriber::registry();
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+    match log_file {
+        Some(f) => {
+            let file_layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(SharedMakeWriter(f));
+            let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+            registry
+                .with(filter)
+                .with(stderr_layer.and_then(file_layer))
+                .init();
+        }
+        None => {
+            registry
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .init();
+        }
+    }
 
     let cfg = config::load_config();
     let is_elevated = privilege::is_process_elevated();
@@ -644,6 +755,7 @@ pub fn run() {
         agent,
         hooks: hooks.clone(),
         overlay_generation: AtomicU64::new(0),
+        active_runner_tx: Mutex::new(None),
         privacy_tray_item: Mutex::new(None),
     };
 
@@ -732,12 +844,14 @@ pub fn run() {
                             let next = !state.agent.snapshot().privacy_shield;
                             let rt = state.agent.set_privacy_shield(next);
                             if next {
+                                send_runner_cmd(&state, RunnerCommand::Interrupt);
                                 let cfg = state.config.lock().unwrap().clone();
                                 hide_overlay_internal(app, &state, &cfg);
                             }
                             broadcast_runtime_state(app, &state, &rt);
                         }
                         "emergency_stop" => {
+                            send_runner_cmd(&state, RunnerCommand::Stop);
                             let rt = state.agent.emergency_stop("托盘急停");
                             let cfg = state.config.lock().unwrap().clone();
                             hide_overlay_internal(app, &state, &cfg);
@@ -775,6 +889,7 @@ pub fn run() {
                     let state = hook_handle.state::<AppState>();
                     match ev {
                         HookEvent::DoubleEscEmergencyStop { source } => {
+                            send_runner_cmd(&state, RunnerCommand::Stop);
                             state.hooks.record_esc_handled();
                             let rt = state.agent.emergency_stop("双击 Esc 急停");
                             let cfg = state.config.lock().unwrap().clone();
@@ -790,6 +905,7 @@ pub fn run() {
                         }
                         HookEvent::HumanTakeover { detail } => {
                             if let Some(rt) = state.agent.handle_human_takeover(&detail) {
+                                send_runner_cmd(&state, RunnerCommand::Interrupt);
                                 show_pill_internal(&hook_handle, &state, false);
                                 broadcast_runtime_state(&hook_handle, &state, &rt);
                                 let _ = hook_handle.emit(
@@ -825,6 +941,7 @@ pub fn run() {
                             .try_idle_auto_resume(takeover_idle_ms, idle_ms, any_held)
                     {
                         state.hooks.reset_mouse_anchor();
+                        send_runner_cmd(&state, RunnerCommand::Resume);
                         broadcast_runtime_state(&resume_handle, &state, &rt);
                         let _ = resume_handle.emit(
                             "hook-signal",
@@ -852,6 +969,7 @@ pub fn run() {
                         let rt = if state.agent.snapshot().pending_prompt.is_some()
                             || state.agent.snapshot().active
                         {
+                            send_runner_cmd(&state, RunnerCommand::Stop);
                             let stopped = state.agent.emergency_stop("关闭悬浮条");
                             let cfg = state.config.lock().unwrap().clone();
                             hide_overlay_internal(app, &state, &cfg);

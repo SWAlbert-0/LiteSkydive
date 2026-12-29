@@ -21,6 +21,8 @@ export default function PillApp() {
   const [inputFocused, setInputFocused] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const prevTypingRef = useRef<{ taskId: number | null; paused: boolean }>({ taskId: null, paused: false });
+  const suppressNextTypingEffect = useRef(false);
 
   useEffect(() => {
     invoke<RuntimeState>("get_runtime_state").then(setRuntime).catch(console.error);
@@ -44,10 +46,24 @@ export default function PillApp() {
   const taskId = runtime?.taskId;
   const typingPaused = Boolean(runtime?.active && (inputFocused || input.trim().length > 0));
   useEffect(() => {
-    if (taskId == null) return;
-    invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) =>
-      setErrMsg(String(e))
-    );
+    if (suppressNextTypingEffect.current) {
+      suppressNextTypingEffect.current = false;
+      prevTypingRef.current = { taskId: taskId ?? null, paused: typingPaused };
+      return;
+    }
+    if (taskId == null) {
+      prevTypingRef.current = { taskId: null, paused: false };
+      return;
+    }
+    const prev = prevTypingRef.current;
+    if (prev.taskId === taskId && prev.paused === typingPaused) return;
+    prevTypingRef.current = { taskId, paused: typingPaused };
+    // Only signal pause on actual typing, or resume when backend is specifically paused for typing.
+    if (typingPaused || runtime?.pauseReason === "typing") {
+      invoke("set_user_typing_pause", { taskId, paused: typingPaused }).catch((e) =>
+        setErrMsg(String(e))
+      );
+    }
   }, [taskId, typingPaused]);
 
   function handleStartDrag(e: React.MouseEvent) {
@@ -61,11 +77,13 @@ export default function PillApp() {
     if (!task) return;
     setErrMsg("");
     try {
+      suppressNextTypingEffect.current = true;
       await invoke("submit_task", { task });
       setInput("");
       setInputFocused(false);
       inputRef.current?.blur();
     } catch (err) {
+      suppressNextTypingEffect.current = false;
       setErrMsg(String(err));
     }
   }
