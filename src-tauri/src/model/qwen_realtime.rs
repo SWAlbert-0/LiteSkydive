@@ -1,0 +1,867 @@
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::config::ProviderProfile;
+use crate::model::session::{ModelSession, ToolResultPayload};
+use crate::model::tools::{parse_action_from_tool_call, realtime_tool_definitions};
+use crate::model::{ProposedToolCall, SessionEvent, TokenUsage};
+
+/// Qwen-Omni-Realtime WebSocket server enforces max single frame length = 262144 bytes
+/// and officially recommends raw JPEG <= 190KB.
+const MAX_JPEG_RAW_BYTES: usize = 180_000;
+
+enum OutboundCmd {
+    /// A complete next-turn trigger (commit visual frame + response.create) with optional tool outputs first.
+    StartTurn {
+        tool_outputs: Vec<ToolResultPayload>,
+        visual_b64: Option<String>,
+        next_note: String,
+    },
+    /// Only deliver pending tool outputs (no commit, no response.create).
+    DeliverOutputsOnly(Vec<ToolResultPayload>),
+    Cancel,
+    Close,
+}
+
+pub fn qwen_tool_definitions() -> Value {
+    let mut arr = realtime_tool_definitions();
+    for item in arr.as_array_mut().expect("array").iter_mut() {
+        let name = item.get("name").cloned().unwrap_or(Value::Null);
+        let description = item.get("description").cloned().unwrap_or(Value::Null);
+        let parameters = item.get("parameters").cloned().unwrap_or(Value::Null);
+        *item = json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters
+            }
+        });
+    }
+    arr
+}
+
+pub fn ensure_jpeg_within_limit(jpeg_bytes: &[u8]) -> Vec<u8> {
+    if jpeg_bytes.len() <= MAX_JPEG_RAW_BYTES {
+        return jpeg_bytes.to_vec();
+    }
+    let Ok(img) = image::load_from_memory_with_format(jpeg_bytes, image::ImageFormat::Jpeg) else {
+        return jpeg_bytes.to_vec();
+    };
+    let mut max_w = 1024u32;
+    let mut quality = 68u8;
+    for _ in 0..8 {
+        let rgb = img.resize(max_w, 2000, image::imageops::FilterType::Triangle).into_rgb8();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+        if enc
+            .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+            .is_ok()
+        {
+            let out = buf.into_inner();
+            if out.len() <= MAX_JPEG_RAW_BYTES || (quality <= 35 && max_w <= 768) {
+                return out;
+            }
+        }
+        if quality > 40 {
+            quality -= 10;
+        } else {
+            max_w = (max_w * 3) / 4;
+            quality = 60;
+        }
+    }
+    jpeg_bytes.to_vec()
+}
+
+fn decode_and_cap_b64(b64: &str) -> String {
+    if let Ok(bytes) = BASE64.decode(b64) {
+        if bytes.len() <= MAX_JPEG_RAW_BYTES {
+            return b64.to_string();
+        }
+        return BASE64.encode(ensure_jpeg_within_limit(&bytes));
+    }
+    b64.to_string()
+}
+
+/// 400ms of 16kHz mono PCM16 silence (6400 samples * 2 = 12800 bytes).
+/// Minimum commit duration on DashScope is >100ms; 400ms is safely above threshold and costs ~28 tokens.
+fn silence_audio_b64() -> &'static str {
+    static ONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| BASE64.encode(vec![0u8; 12_800])).as_str()
+}
+
+pub fn build_manual_turn_commit_events(image_b64: &str) -> Vec<String> {
+    vec![
+        json!({ "type": "input_audio_buffer.append", "audio": silence_audio_b64() }).to_string(),
+        json!({ "type": "input_image_buffer.append", "image": decode_and_cap_b64(image_b64) }).to_string(),
+        json!({ "type": "input_audio_buffer.commit" }).to_string(),
+    ]
+}
+
+/// Strictly turn-serialized Qwen-Omni Realtime adapter (Manual turn mode).
+/// - Never sends `response.create` while a response is active on the server.
+/// - Interrupts cancel the active response and queue only the latest pending turn (dropping superseded turns),
+///   preventing DashScope's `Turn queue overflow: capacity=8`.
+pub struct QwenRealtimeSession {
+    cmd_tx: mpsc::UnboundedSender<OutboundCmd>,
+    latest_cached_frame: Arc<Mutex<Option<String>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl QwenRealtimeSession {
+    pub async fn connect(
+        provider: &ProviderProfile,
+        model: &str,
+        system_prompt: String,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), String> {
+        let ws_host = provider.ws_host.trim();
+        if ws_host.is_empty() {
+            return Err(format!("服务商 {} 缺少 Realtime WebSocket 地址", provider.name));
+        }
+        let api_key = provider.api_key.trim();
+        if api_key.is_empty() {
+            return Err(format!("请先填写 {} 的 API Key", provider.name));
+        }
+
+        let ws_url = if ws_host.contains('?') {
+            format!("{ws_host}&model={model}")
+        } else {
+            format!("{ws_host}?model={model}")
+        };
+
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("构造 WebSocket 请求失败: {e}"))?;
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {api_key}"))
+                .map_err(|e| format!("API Key Header 非法: {e}"))?,
+        );
+
+        if provider.id == "openai" {
+            req.headers_mut()
+                .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
+        }
+        if !provider.workspace_id.trim().is_empty() {
+            if let Ok(ws_id) = HeaderValue::from_str(provider.workspace_id.trim()) {
+                req.headers_mut().insert("X-DashScope-WorkSpace", ws_id);
+            }
+        }
+
+        let (ws_stream, _resp) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .map_err(|_| "连接 Qwen-Omni Realtime 超时 (10s)".to_string())?
+        .map_err(|e| format!("WebSocket 握手失败: {e}"))?;
+
+        let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+        // 1. Wait for session.created
+        let mut got_created = false;
+        for _ in 0..4 {
+            if let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_secs(5), ws_source.next()).await
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "error" => return Err(format!("服务端建连失败: {}", extract_error_message(&v))),
+                        "session.created" => {
+                            got_created = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if !got_created {
+            tracing::warn!("未显式读到 session.created，继续发送 session.update");
+        }
+
+        // 2. Send session.update and wait for session.updated
+        let session_update = json!({
+            "type": "session.update",
+            "session": {
+                "modalities": ["text"],
+                "instructions": system_prompt,
+                "turn_detection": Value::Null,
+                "tools": qwen_tool_definitions(),
+                "tool_choice": "auto",
+                "max_tokens": 4096
+            }
+        });
+        ws_sink
+            .send(Message::Text(session_update.to_string().into()))
+            .await
+            .map_err(|e| format!("发送 session.update 失败: {e}"))?;
+
+        let updated_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut confirmed = false;
+        while tokio::time::Instant::now() < updated_deadline {
+            let remain = updated_deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remain, ws_source.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                            "session.updated" => {
+                                confirmed = true;
+                                break;
+                            }
+                            "error" => {
+                                return Err(format!(
+                                    "session.update 参数被服务端拒绝: {}",
+                                    extract_error_message(&v)
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !confirmed {
+            return Err("等待服务端 session.updated 确认超时".to_string());
+        }
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundCmd>();
+        let latest_cached_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        // Shared turn-serialization state between writer and reader tasks
+        let response_active = Arc::new(AtomicBool::new(false));
+        let server_response_started = Arc::new(AtomicBool::new(false));
+        let response_done_notify = Arc::new(Notify::new());
+
+        // Writer task: enforces strict single-response-at-a-time ordering
+        let w_closed = closed.clone();
+        let w_err_tx = event_tx.clone();
+        let w_resp_active = response_active.clone();
+        let w_srv_started = server_response_started.clone();
+        let w_notify = response_done_notify.clone();
+        tokio::spawn(async move {
+            let mut pending_turn: Option<OutboundCmd> = None;
+            let mut pending_pre_outputs: Vec<ToolResultPayload> = Vec::new();
+            let mut cancel_deadline: Option<tokio::time::Instant> = None;
+            let mut pending_cancel: bool = false;
+
+            async fn send_raw<S>(sink: &mut S, text: String) -> Result<(), String>
+            where
+                S: futures_util::Sink<Message> + Unpin,
+                S::Error: std::fmt::Display,
+            {
+                sink.send(Message::Text(text.into()))
+                    .await
+                    .map_err(|e| format!("{e}"))
+            }
+
+            loop {
+                // Determine flush availability for queued turn
+                let cancel_expired = cancel_deadline
+                    .map(|d| tokio::time::Instant::now() >= d)
+                    .unwrap_or(false);
+                let can_flush_turn = pending_turn.is_some()
+                    && (!w_resp_active.load(Ordering::Acquire) || cancel_expired);
+
+                if can_flush_turn {
+                    if let Some(turn) = pending_turn.take() {
+                        pending_cancel = false;
+                        cancel_deadline = None;
+                        // Double-check response still not active right before sending
+                        if w_resp_active.load(Ordering::Acquire) {
+                            // Queue back and cancel once more
+                            pending_turn = Some(turn);
+                        } else {
+                            let (tool_outputs, visual_b64, next_note) = match turn {
+                                OutboundCmd::StartTurn {
+                                    tool_outputs,
+                                    visual_b64,
+                                    next_note,
+                                } => (tool_outputs, visual_b64, next_note),
+                                _ => continue,
+                            };
+                            let mut all_outputs = std::mem::take(&mut pending_pre_outputs);
+                            all_outputs.extend(tool_outputs);
+                            tracing::info!(target: "qwen_wire", "FLUSH StartTurn: {} tool_outputs, has_visual={}, cancel_expired={}", all_outputs.len(), visual_b64.is_some(), cancel_expired);
+                            let mut send_ok = true;
+                            for tr in all_outputs {
+                                let payload = json!({
+                                    "type": "conversation.item.create",
+                                    "item": {
+                                        "type": "function_call_output",
+                                        "call_id": tr.call_id,
+                                        "output": tr.receipt_json
+                                    }
+                                });
+                                if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
+                                    send_ok = false;
+                                    break;
+                                }
+                            }
+                            if send_ok {
+                                if let Some(vb64) = visual_b64 {
+                                    for ev in build_manual_turn_commit_events(&vb64) {
+                                        if send_raw(&mut ws_sink, ev).await.is_err() {
+                                            send_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if send_ok {
+                                let resp = json!({
+                                    "type": "response.create",
+                                    "response": {
+                                        "modalities": ["text"],
+                                        "instructions": next_note
+                                    }
+                                });
+                                // Optimistically mark active BEFORE releasing to prevent any race
+                                w_resp_active.store(true, Ordering::Release);
+                                if send_raw(&mut ws_sink, resp.to_string()).await.is_err() {
+                                    w_resp_active.store(false, Ordering::Release);
+                                    let _ = w_err_tx.send(SessionEvent::StreamClosed("发送 response.create 失败".to_string()));
+                                    break;
+                                }
+                            } else {
+                                w_resp_active.store(false, Ordering::Release);
+                                if !w_closed.load(Ordering::Acquire) {
+                                    let _ = w_err_tx.send(SessionEvent::StreamClosed("发送工具结果/帧失败".to_string()));
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(OutboundCmd::StartTurn { .. }) => {
+                                if w_resp_active.load(Ordering::Acquire) {
+                                    // Supersede any older queued turn, cancel current response, and queue latest
+                                    pending_turn = cmd;
+                                    if !pending_cancel {
+                                        if w_srv_started.load(Ordering::Acquire) {
+                                            let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                                        }
+                                        pending_cancel = true;
+                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                    }
+                                } else {
+                                    pending_turn = cmd;
+                                    // Loop immediately flushes
+                                    continue;
+                                }
+                            }
+                            Some(OutboundCmd::DeliverOutputsOnly(outputs)) => {
+                                if w_resp_active.load(Ordering::Acquire) || pending_turn.is_some() {
+                                    pending_pre_outputs.extend(outputs);
+                                    continue;
+                                }
+                                for tr in outputs {
+                                    let payload = json!({
+                                        "type": "conversation.item.create",
+                                        "item": { "type": "function_call_output", "call_id": tr.call_id, "output": tr.receipt_json }
+                                    });
+                                    if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(OutboundCmd::Cancel) => {
+                                if w_resp_active.load(Ordering::Acquire) && w_srv_started.load(Ordering::Acquire) && !pending_cancel {
+                                    let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                                    pending_cancel = true;
+                                    cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                }
+                                // Also suppress any already-queued turn on explicit user pause
+                                pending_turn = None;
+                            }
+                            Some(OutboundCmd::Close) | None => {
+                                let _ = ws_sink.close().await;
+                                break;
+                            }
+                        }
+                    }
+                    _ = w_notify.notified() => {
+                        pending_cancel = false;
+                        // Loop re-evaluates flush of pending_turn
+                        continue;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                        // Periodic tick to re-check expired cancel deadlines
+                        continue;
+                    }
+                }
+            }
+            w_closed.store(true, Ordering::Release);
+        });
+
+        // Reader task
+        let r_closed = closed.clone();
+        let r_resp_active = response_active.clone();
+        let r_srv_started = server_response_started.clone();
+        let r_notify = response_done_notify.clone();
+        tokio::spawn(async move {
+            let mut parser = QwenEventParser::default();
+            while let Some(msg_res) = ws_source.next().await {
+                match msg_res {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            let t = val.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            // Clear response_active directly on terminal server events regardless of parser details
+                            if t == "response.done" {
+                                r_resp_active.store(false, Ordering::Release);
+                                r_srv_started.store(false, Ordering::Release);
+                            }
+                            if t == "response.created" {
+                                r_resp_active.store(true, Ordering::Release);
+                                r_srv_started.store(true, Ordering::Release);
+                            }
+                            match t {
+                                "response.created" | "response.done" | "response.function_call_arguments.done" | "error" => {
+                                    let extra = if t == "response.done" {
+                                        val.get("response").and_then(|r| r.get("status")).and_then(|s| s.as_str()).unwrap_or("")
+                                    } else if t == "response.function_call_arguments.done" {
+                                        val.get("name").and_then(|s| s.as_str()).unwrap_or("")
+                                    } else { "" };
+                                    tracing::info!(target: "qwen_wire", "RECV {} ({}) id={}", t, extra, val.get("event_id").and_then(|e| e.as_str()).unwrap_or(""));
+                                }
+                                _ => {}
+                            }
+                            if let Some(ev_list) = parser.handle_server_event(&val) {
+                                for ev in ev_list {
+                                    match &ev {
+                                        SessionEvent::ContentFiltered { .. } => {
+                                            r_resp_active.store(false, Ordering::Release);
+                                            r_srv_started.store(false, Ordering::Release);
+                                        }
+                                        _ => {}
+                                    }
+                                    // Always notify writer on response completion (even status="cancelled")
+                                    let is_terminal = val.get("type").and_then(|x| x.as_str()) == Some("response.done");
+                                    if is_terminal {
+                                        r_notify.notify_one();
+                                    }
+                                    if event_tx.send(ev).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Message::Close(frame)) => {
+                        r_resp_active.store(false, Ordering::Release);
+                        if !r_closed.load(Ordering::Acquire) {
+                            let detail = frame
+                                .map(|f| format!("code={} reason={}", f.code, f.reason))
+                                .unwrap_or_else(|| "服务端关闭连接".to_string());
+                            let _ = event_tx.send(SessionEvent::StreamClosed(detail));
+                        }
+                        break;
+                    }
+                    Ok(Message::Ping(_))
+                    | Ok(Message::Pong(_))
+                    | Ok(Message::Binary(_))
+                    | Ok(Message::Frame(_)) => {}
+                    Err(e) => {
+                        r_resp_active.store(false, Ordering::Release);
+                        if !r_closed.load(Ordering::Acquire) {
+                            let _ = event_tx.send(SessionEvent::StreamClosed(format!("WebSocket 读取异常: {e}")));
+                        }
+                        break;
+                    }
+                }
+            }
+            r_closed.store(true, Ordering::Release);
+        });
+
+        Ok((
+            Self {
+                cmd_tx,
+                latest_cached_frame,
+                closed,
+            },
+            event_rx,
+        ))
+    }
+
+    fn latest_frame_or_err(&self) -> Result<String, String> {
+        self.latest_cached_frame
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "尚未采集到可用屏幕画面".to_string())
+    }
+}
+
+#[async_trait]
+impl ModelSession for QwenRealtimeSession {
+    fn protocol_id(&self) -> &'static str {
+        "qwen-omni-realtime-ws"
+    }
+
+    async fn push_frame(&self, frame_jpeg_b64: String, _is_keyframe: bool) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("WebSocket 会话已关闭".to_string());
+        }
+        *self.latest_cached_frame.lock().unwrap() = Some(decode_and_cap_b64(&frame_jpeg_b64));
+        Ok(())
+    }
+
+    async fn send_user_text(&self, text: String, trigger_response: bool) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("WebSocket 会话已关闭".to_string());
+        }
+        if trigger_response {
+            let frame_b64 = self.latest_frame_or_err()?;
+            self.cmd_tx
+                .send(OutboundCmd::StartTurn {
+                    tool_outputs: Vec::new(),
+                    visual_b64: Some(frame_b64),
+                    next_note: text,
+                })
+                .map_err(|_| "发送任务回合失败：通道已关闭".to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn send_tool_results(
+        &self,
+        results: Vec<ToolResultPayload>,
+        roi_image_b64: Option<String>,
+        next_turn_note: String,
+    ) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("WebSocket 会话已关闭".to_string());
+        }
+        let visual = match roi_image_b64 {
+            Some(roi) => roi,
+            None => self.latest_frame_or_err()?,
+        };
+        self.cmd_tx
+            .send(OutboundCmd::StartTurn {
+                tool_outputs: results,
+                visual_b64: Some(visual),
+                next_note: if next_turn_note.is_empty() {
+                    "以上是上一步执行结果与最新画面，请继续调用工具推进任务。".to_string()
+                } else {
+                    next_turn_note
+                },
+            })
+            .map_err(|_| "回传工具结果失败：通道已关闭".to_string())?;
+        Ok(())
+    }
+
+    async fn deliver_tool_outputs_only(&self, results: Vec<ToolResultPayload>) -> Result<(), String> {
+        if results.is_empty() {
+            return Ok(());
+        }
+        let _ = self.cmd_tx.send(OutboundCmd::DeliverOutputsOnly(results));
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _ = self.cmd_tx.send(OutboundCmd::Cancel);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), String> {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(OutboundCmd::Close);
+        Ok(())
+    }
+}
+
+fn is_content_filter_signal(code: &str, message: &str) -> bool {
+    let c = code.to_ascii_lowercase();
+    let m = message.to_ascii_lowercase();
+    c.contains("data_inspection")
+        || c.contains("content_filter")
+        || c.contains("inappropriate")
+        || c.contains("moderation")
+        || m.contains("data_inspection")
+        || m.contains("inappropriate content")
+        || m.contains("content filter")
+        || m.contains("敏感信息")
+        || m.contains("内容安全")
+}
+
+fn is_benign_protocol_error(code: &str, message: &str) -> bool {
+    let c = code.to_ascii_lowercase();
+    let m = message.to_ascii_lowercase();
+    let cancel_related = c.contains("cancel") || m.contains("cancel");
+    if cancel_related
+        && (m.contains("no active")
+            || m.contains("not active")
+            || m.contains("nothing to cancel")
+            || m.contains("already")
+            || c.contains("response_cancel"))
+    {
+        return true;
+    }
+    if m.contains("no active response") || m.contains("cannot cancel response before") {
+        return true;
+    }
+    false
+}
+
+fn extract_error_message(val: &Value) -> String {
+    let err = val.get("error").unwrap_or(val);
+    let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
+    let msg = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("未知服务端错误");
+    if code.is_empty() {
+        msg.to_string()
+    } else {
+        format!("[{code}] {msg}")
+    }
+}
+
+pub struct QwenEventParser {
+    text_buf: String,
+    collected_calls: Vec<(String, String, String)>,
+    seen_call_ids: HashSet<String>,
+}
+
+impl Default for QwenEventParser {
+    fn default() -> Self {
+        Self {
+            text_buf: String::new(),
+            collected_calls: Vec::new(),
+            seen_call_ids: HashSet::new(),
+        }
+    }
+}
+
+impl QwenEventParser {
+    pub fn handle_server_event(&mut self, val: &Value) -> Option<Vec<SessionEvent>> {
+        let mut out = Vec::new();
+        let ev_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+        match ev_type {
+            "response.created" => {
+                self.text_buf.clear();
+                self.collected_calls.clear();
+            }
+            "response.text.delta" => {
+                if let Some(delta) = val.get("delta").and_then(|d| d.as_str()) {
+                    self.text_buf.push_str(delta);
+                    let preview = self.text_buf.trim();
+                    if !preview.is_empty() {
+                        out.push(SessionEvent::Subtitle(preview.chars().take(120).collect()));
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let call_id = val.get("call_id").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                let args = val.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}").to_string();
+                if !call_id.is_empty() && self.seen_call_ids.insert(call_id.clone()) {
+                    self.collected_calls.push((call_id, name, args));
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = val.get("item") {
+                    if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                        let call_id = item.get("call_id").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                        let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                        let args = item.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}").to_string();
+                        if !call_id.is_empty() && self.seen_call_ids.insert(call_id.clone()) {
+                            self.collected_calls.push((call_id, name, args));
+                        }
+                    }
+                }
+            }
+            "response.done" => {
+                if let Some(resp) = val.get("response") {
+                    if let Some(usage) = resp.get("usage") {
+                        let input_tokens = usage.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let output_tokens = usage.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        if input_tokens > 0 || output_tokens > 0 {
+                            out.push(SessionEvent::Usage(TokenUsage {
+                                input_tokens,
+                                output_tokens,
+                            }));
+                        }
+                    }
+
+                    let status = resp.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                    if status == "failed" || status == "incomplete" {
+                        let details = resp.get("status_details");
+                        let err_obj = details.and_then(|d| d.get("error")).unwrap_or(resp);
+                        let code = err_obj.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                        let reason = details.and_then(|d| d.get("reason")).and_then(|r| r.as_str()).unwrap_or("");
+                        let msg = err_obj.get("message").and_then(|m| m.as_str()).unwrap_or(reason);
+
+                        if is_content_filter_signal(code, msg)
+                            || reason.to_ascii_lowercase().contains("content_filter")
+                        {
+                            out.push(SessionEvent::ContentFiltered {
+                                detail: if msg.is_empty() {
+                                    "云端模型触发内容安全审核或输出被截断".to_string()
+                                } else {
+                                    msg.to_string()
+                                },
+                            });
+                            return Some(out);
+                        }
+
+                        if status == "failed" {
+                            out.push(SessionEvent::RecoverableError(format!(
+                                "模型响应失败: code={code} msg={msg}"
+                            )));
+                            return Some(out);
+                        }
+                    }
+
+                    if status == "cancelled" {
+                        return Some(out);
+                    }
+
+                    if !self.collected_calls.is_empty() {
+                        let mut calls = Vec::new();
+                        for (call_id, name, args) in std::mem::take(&mut self.collected_calls) {
+                            match parse_action_from_tool_call(&name, &args) {
+                                Ok((action, reason)) => {
+                                    let final_reason = if reason.is_empty() {
+                                        self.text_buf.trim().chars().take(100).collect()
+                                    } else {
+                                        reason
+                                    };
+                                    calls.push(ProposedToolCall {
+                                        call_id,
+                                        action,
+                                        reason: final_reason,
+                                    });
+                                }
+                                Err(error) => {
+                                    out.push(SessionEvent::MalformedAction {
+                                        call_id,
+                                        name,
+                                        error,
+                                    });
+                                    return Some(out);
+                                }
+                            }
+                        }
+                        out.push(SessionEvent::ToolCallsBatch {
+                            calls,
+                            model_note: self.text_buf.trim().to_string(),
+                        });
+                    } else {
+                        out.push(SessionEvent::TurnFinished {
+                            summary: self.text_buf.trim().to_string(),
+                        });
+                    }
+                } else {
+                    out.push(SessionEvent::TurnFinished {
+                        summary: self.text_buf.trim().to_string(),
+                    });
+                }
+            }
+            "error" => {
+                let err = val.get("error").unwrap_or(val);
+                let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                if is_benign_protocol_error(code, msg) {
+                    tracing::debug!("忽略良性服务端错误回执: code={} msg={}", code, msg);
+                    return None;
+                }
+                if is_content_filter_signal(code, msg) {
+                    out.push(SessionEvent::ContentFiltered {
+                        detail: extract_error_message(val),
+                    });
+                } else {
+                    out.push(SessionEvent::RecoverableError(extract_error_message(val)));
+                }
+            }
+            _ => {}
+        }
+
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_tools_use_nested_function_wrapper() {
+        let defs = qwen_tool_definitions();
+        let arr = defs.as_array().unwrap();
+        assert_eq!(arr.len(), 10);
+        assert!(arr[0].get("name").is_none());
+        assert_eq!(arr[0].get("function").unwrap().get("name").unwrap(), "click");
+    }
+
+    #[test]
+    fn silence_audio_is_large_enough_for_commit() {
+        let decoded = BASE64.decode(silence_audio_b64()).unwrap();
+        assert_eq!(decoded.len(), 12_800); // 400ms at 16kHz mono 16-bit
+    }
+
+    #[test]
+    fn oversized_jpeg_is_compressed_below_limit() {
+        let mut img = image::RgbImage::new(1920, 1200);
+        for (i, p) in img.pixels_mut().enumerate() {
+            let v = ((i * 7919) % 255) as u8;
+            *p = image::Rgb([v, 255u8.wrapping_sub(v), (i % 251) as u8]);
+        }
+        let mut raw = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, 95);
+        enc.encode(img.as_raw(), 1920, 1200, image::ExtendedColorType::Rgb8).unwrap();
+        let big = raw.into_inner();
+        assert!(big.len() > MAX_JPEG_RAW_BYTES);
+        let small = ensure_jpeg_within_limit(&big);
+        assert!(small.len() <= MAX_JPEG_RAW_BYTES);
+        assert!(BASE64.encode(&small).len() < 262_144);
+    }
+
+    #[test]
+    fn benign_cancel_error_ignored_and_tool_batch_emitted_on_done() {
+        let mut p = QwenEventParser::default();
+        assert!(p.handle_server_event(&json!({
+            "type": "error",
+            "error": { "code": "response_cancel_not_active", "message": "There is no active response to cancel." }
+        })).is_none());
+
+        p.handle_server_event(&json!({"type": "response.created"}));
+        p.handle_server_event(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_1", "name": "click", "arguments": "{\"x\": 500, \"y\": 300}"
+        }));
+        let done = p.handle_server_event(&json!({
+            "type": "response.done",
+            "response": { "status": "completed", "usage": { "input_tokens": 100, "output_tokens": 10 } }
+        })).unwrap();
+        assert!(matches!(done.last(), Some(SessionEvent::ToolCallsBatch { .. })));
+    }
+}

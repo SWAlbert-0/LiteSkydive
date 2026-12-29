@@ -1,6 +1,9 @@
+pub mod trace;
+
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::model::{Action, ToolReceipt};
@@ -77,8 +80,7 @@ impl Default for UsageStatsSnapshot {
     }
 }
 
-/// Model-agnostic Trace Schema (`traces/<task-id>/meta.json` + `trace.jsonl`), prepared for M2.
-#[allow(dead_code)]
+/// Model-agnostic Trace Schema (`traces/<task-id>/meta.json` + `trace.jsonl`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceMeta {
@@ -99,7 +101,6 @@ pub struct TraceMeta {
     pub estimated_cost_cny: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceStepRecord {
@@ -117,8 +118,41 @@ pub struct TraceStepRecord {
     pub frame_after: Option<String>,
 }
 
+/// Reference per-1M-token CNY pricing `(input_cny_per_1m, output_cny_per_1m)`.
+/// Returns `None` for unknown models so UI accurately shows "费用未知".
+pub fn estimate_cost_cny(model: &str, input_tokens: u64, output_tokens: u64) -> Option<f64> {
+    let m = model.to_ascii_lowercase();
+    let (in_per_m, out_per_m) = if m.contains("omni-flash") {
+        (2.0, 6.0)
+    } else if m.contains("omni-plus") || m.contains("omni-turbo") {
+        (4.0, 12.0)
+    } else if m.contains("minicpm-o") || m.contains("minicpm-v") {
+        (2.0, 6.0)
+    } else if m.contains("minimax-m4") || m.contains("minimax-m3") {
+        (2.0, 8.0)
+    } else if m.contains("qwen") && m.contains("max") {
+        (2.4, 9.6)
+    } else if m.contains("deepseek") {
+        (2.0, 8.0)
+    } else if m.contains("gpt-realtime") {
+        (36.0, 144.0)
+    } else if m.contains("ollama") {
+        (0.0, 0.0)
+    } else {
+        return None;
+    };
+
+    let cost = (input_tokens as f64 / 1_000_000.0) * in_per_m
+        + (output_tokens as f64 / 1_000_000.0) * out_per_m;
+    Some(cost)
+}
+
 fn usage_summary_path() -> Result<PathBuf, String> {
     Ok(storage::data_dir()?.join("usage-summary.json"))
+}
+
+fn usage_jsonl_path() -> Result<PathBuf, String> {
+    Ok(storage::data_dir()?.join("usage.jsonl"))
 }
 
 pub fn load_usage_stats() -> UsageStatsSnapshot {
@@ -152,5 +186,108 @@ pub fn save_usage_stats(stats: &UsageStatsSnapshot) -> Result<(), String> {
 pub fn reset_usage_stats() -> Result<UsageStatsSnapshot, String> {
     let fresh = UsageStatsSnapshot::default();
     save_usage_stats(&fresh)?;
+    if let Ok(p) = usage_jsonl_path() {
+        let _ = fs::remove_file(p);
+    }
     Ok(fresh)
+}
+
+/// Records a single model call into `usage.jsonl` and updates `usage-summary.json`.
+pub fn record_model_usage(
+    provider_id: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> (UsageStatsSnapshot, Option<f64>) {
+    let mut snap = load_usage_stats();
+    let total = input_tokens.saturating_add(output_tokens);
+    let cost_opt = estimate_cost_cny(model, input_tokens, output_tokens);
+    let cost = cost_opt.unwrap_or(0.0);
+
+    snap.today_input_tokens = snap.today_input_tokens.saturating_add(input_tokens);
+    snap.today_output_tokens = snap.today_output_tokens.saturating_add(output_tokens);
+    snap.today_total_tokens = snap.today_total_tokens.saturating_add(total);
+    snap.today_cost_cny += cost;
+
+    snap.total_calls = snap.total_calls.saturating_add(1);
+    snap.total_input_tokens = snap.total_input_tokens.saturating_add(input_tokens);
+    snap.total_output_tokens = snap.total_output_tokens.saturating_add(output_tokens);
+    snap.total_tokens = snap.total_tokens.saturating_add(total);
+    snap.total_cost_cny += cost;
+
+    if let Some(bucket) = snap
+        .by_model
+        .iter_mut()
+        .find(|b| b.provider_id == provider_id && b.model == model)
+    {
+        bucket.calls += 1;
+        bucket.input_tokens += input_tokens;
+        bucket.output_tokens += output_tokens;
+        bucket.total_tokens += total;
+        bucket.estimated_cost_cny += cost;
+        bucket.price_known = bucket.price_known && cost_opt.is_some();
+    } else {
+        snap.by_model.push(ModelUsageBucket {
+            price_known: cost_opt.is_some(),
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+            calls: 1,
+            input_tokens,
+            output_tokens,
+            total_tokens: total,
+            estimated_cost_cny: cost,
+        });
+    }
+
+    let _ = save_usage_stats(&snap);
+
+    if let Ok(path) = usage_jsonl_path() {
+        let entry = serde_json::json!({
+            "ts": chrono::Utc::now().timestamp_millis(),
+            "date": snap.today_date,
+            "providerId": provider_id,
+            "model": model,
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "estimatedCostCny": cost_opt,
+        });
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{}", entry);
+        }
+    }
+
+    (snap, cost_opt)
+}
+
+/// Appends a finished task record to `recent_tasks` (capped at 40) and persists the snapshot.
+pub fn record_task_summary(
+    task: String,
+    engine: String,
+    steps: u32,
+    input_tokens: u64,
+    output_tokens: u64,
+    estimated_cost_cny: f64,
+    unknown_calls: u64,
+) -> UsageStatsSnapshot {
+    let mut snap = load_usage_stats();
+    let rec = TaskUsageRecord {
+        accounting: if unknown_calls > 0 {
+            Some(TaskAccounting { unknown_calls })
+        } else {
+            None
+        },
+        timestamp: chrono::Utc::now().timestamp_millis(),
+        date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        task,
+        engine,
+        steps,
+        input_tokens,
+        output_tokens,
+        total_tokens: input_tokens.saturating_add(output_tokens),
+        estimated_cost_cny,
+    };
+    snap.recent_tasks.insert(0, rec);
+    snap.recent_tasks.truncate(40);
+    let _ = save_usage_stats(&snap);
+    snap
 }

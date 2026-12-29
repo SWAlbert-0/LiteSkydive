@@ -1,3 +1,6 @@
+pub mod executor;
+pub mod runner;
+
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -89,7 +92,7 @@ pub struct OverlayDirective {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PointerCompletedPayload {
+pub struct PointerTrailPayload {
     pub trail: CursorTrail,
     pub click_ripple: bool,
 }
@@ -339,25 +342,47 @@ impl AgentController {
             .unwrap_or_else(|| choice.to_string());
 
         s.pending_prompt = None;
-        if s.pause_reason.as_deref() == Some("confirmation")
-            || s.pause_reason.as_deref() == Some("privacy")
-        {
+        if matches!(
+            s.pause_reason.as_deref(),
+            Some("confirmation" | "privacy" | "budget" | "content_filter" | "manual")
+        ) {
             s.pause_reason = None;
         }
         s.status_message = format!("已处理确认：{label}");
         Ok(s.clone())
     }
 
-    /// M1 task submission entrypoint: exercises Revision & state transitions and reports M1 readiness
-    /// cleanly until M2 connects Qwen-Omni Realtime execution loop.
-    pub fn submit_task_m1(&self, task: String, cfg: &AppConfig) -> Result<RuntimeState, String> {
+    pub fn is_active_task(&self, task_id: u64) -> bool {
+        let s = self.state.lock().unwrap();
+        s.active && s.task_id == Some(task_id)
+    }
+
+    /// Starts a new task if idle, or injects mid-task steering if a task is already active.
+    /// Returns `(RuntimeState, bool_is_new_task)`.
+    pub fn submit_or_steer(
+        &self,
+        task: String,
+        cfg: &AppConfig,
+    ) -> Result<(RuntimeState, bool), String> {
         let trimmed = task.trim();
         if trimmed.is_empty() {
             return Err("任务内容不能为空".to_string());
         }
-        if self.state.lock().unwrap().privacy_shield {
-            return Err("隐私遮蔽已开启，请先关闭后再执行任务".to_string());
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.privacy_shield {
+                return Err("隐私遮蔽已开启，请先关闭后再执行任务".to_string());
+            }
+            if s.active && s.task_id.is_some() {
+                let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                s.revision = rev;
+                s.pause_reason = None;
+                s.pending_prompt = None;
+                s.status_message = format!("已注入中途纠偏：{trimmed}");
+                return Ok((s.clone(), false));
+            }
         }
+
         let controller_ready = cfg.controller_provider == "ollama"
             || cfg
                 .providers
@@ -381,13 +406,102 @@ impl AgentController {
         s.revision = rev;
         s.stop_generation = gen;
         s.pause_reason = None;
+        s.pending_prompt = None;
+        s.planner_wait_message = None;
         s.current_task = Some(trimmed.to_string());
         s.last_outcome = None;
+        s.last_steps.clear();
         s.status_message = format!(
-            "M1 本地底座就绪（已锁定主控 {} / {}，M2 将接入实时视频流执行；当前可测试物理接管与双击 Esc 急停）",
-            cfg.controller_provider, cfg.controller_model
+            "正在连接 {} ({}) …",
+            cfg.controller_model, cfg.controller_provider
         );
-        Ok(s.clone())
+        Ok((s.clone(), true))
+    }
+
+    pub fn record_step(
+        &self,
+        task_id: u64,
+        step: TaskStepLog,
+        status_message: String,
+    ) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active || s.task_id != Some(task_id) {
+            return None;
+        }
+        s.last_steps.push(step);
+        if s.last_steps.len() > 20 {
+            let drain = s.last_steps.len() - 20;
+            s.last_steps.drain(0..drain);
+        }
+        s.status_message = status_message;
+        Some(s.clone())
+    }
+
+    pub fn pause_with_prompt(
+        &self,
+        task_id: u64,
+        reason: &str,
+        card: UserPromptCard,
+    ) -> Option<RuntimeState> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active || s.task_id != Some(task_id) {
+            return None;
+        }
+        let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        s.revision = rev;
+        s.pause_reason = Some(reason.to_string());
+        s.command_bar_open = true;
+        s.status_message = card.title.clone();
+        s.pending_prompt = Some(card);
+        Some(s.clone())
+    }
+
+    pub fn pause_manual(&self, task_id: u64, detail: &str) -> RuntimeState {
+        let mut s = self.state.lock().unwrap();
+        if s.active && s.task_id == Some(task_id) {
+            let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            s.revision = rev;
+            s.pause_reason = Some("manual".to_string());
+            s.command_bar_open = true;
+            s.status_message = format!("已暂停：{detail}");
+        }
+        s.clone()
+    }
+
+    pub fn finish_task(&self, task_id: u64, outcome: &str, summary: &str) -> RuntimeState {
+        release_all_held_keys();
+        let mut s = self.state.lock().unwrap();
+        if s.task_id == Some(task_id) {
+            let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            s.revision = rev;
+            s.active = false;
+            s.task_id = None;
+            s.pause_reason = None;
+            s.pending_prompt = None;
+            s.planner_wait_message = None;
+            s.current_task = None;
+            s.last_outcome = Some(outcome.to_string());
+            s.status_message = summary.to_string();
+        }
+        s.clone()
+    }
+
+    pub fn fail_task(&self, task_id: u64, error: &str) -> RuntimeState {
+        release_all_held_keys();
+        let mut s = self.state.lock().unwrap();
+        if s.task_id == Some(task_id) {
+            let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            s.revision = rev;
+            s.active = false;
+            s.task_id = None;
+            s.pause_reason = None;
+            s.pending_prompt = None;
+            s.planner_wait_message = None;
+            s.current_task = None;
+            s.last_outcome = Some("failed".to_string());
+            s.status_message = error.to_string();
+        }
+        s.clone()
     }
 }
 
@@ -420,7 +534,15 @@ mod tests {
         let ctrl = AgentController::new(false, false);
         let mut cfg = AppConfig::default();
         cfg.controller_provider = "ollama".to_string();
-        ctrl.submit_task_m1("测试任务".to_string(), &cfg).unwrap();
+        let (started, is_new) = ctrl.submit_or_steer("测试任务".to_string(), &cfg).unwrap();
+        assert!(is_new);
+        assert!(started.active);
+
+        // Mid-task steer bumps revision and stays in same task
+        let (steered, is_new2) = ctrl.submit_or_steer("改点右边".to_string(), &cfg).unwrap();
+        assert!(!is_new2);
+        assert_eq!(steered.task_id, started.task_id);
+        assert!(steered.revision > started.revision);
 
         // Human takeover sets pause_reason = "mouse"
         let taken = ctrl.handle_human_takeover("移动鼠标").unwrap();
@@ -439,5 +561,35 @@ mod tests {
         // 5. Privacy shield pause must NEVER auto-resume
         ctrl.set_privacy_shield(true);
         assert!(ctrl.try_idle_auto_resume(1000, 5000, false).is_none());
+    }
+
+    #[test]
+    fn manual_pause_prompt_is_atomic_and_resolved_cleanly() {
+        let ctrl = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        cfg.controller_provider = "ollama".to_string();
+        let (started, _) = ctrl.submit_or_steer("计算器测试".to_string(), &cfg).unwrap();
+        let tid = started.task_id.unwrap();
+
+        let card = UserPromptCard {
+            id: "p1".to_string(),
+            kind: "ask_user".to_string(),
+            title: "重试继续".to_string(),
+            detail: "测试".to_string(),
+            risk_level: "medium".to_string(),
+            options: vec![UserPromptOption {
+                id: "continue".to_string(),
+                label: "继续".to_string(),
+                style: "primary".to_string(),
+            }],
+        };
+        let paused = ctrl.pause_with_prompt(tid, "manual", card).expect("pause with prompt");
+        // Both pause_reason and pending_prompt MUST be present in the same returned snapshot
+        assert_eq!(paused.pause_reason.as_deref(), Some("manual"));
+        assert!(paused.pending_prompt.is_some());
+
+        let resumed = ctrl.resolve_prompt("p1", "continue").expect("resolve prompt");
+        assert!(resumed.pending_prompt.is_none());
+        assert!(resumed.pause_reason.is_none(), "manual pause_reason must be cleared on resolve");
     }
 }

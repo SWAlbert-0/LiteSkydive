@@ -467,6 +467,110 @@ fn capture_gdi_bitblt(monitor: &MonitorInfo) -> Result<RgbImage, String> {
     }
 }
 
+/// Encodes an RGB frame to JPEG bytes, resizing proportionally if wider than `max_width`.
+pub fn encode_rgb_to_jpeg_bytes(
+    rgb: &RgbImage,
+    max_width: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let screen_width = rgb.width();
+    let screen_height = rgb.height();
+    let max_w = max_width.max(320);
+
+    let owned_resized;
+    let target: &RgbImage = if screen_width > max_w {
+        let new_h = ((screen_height as f64) * (max_w as f64 / screen_width as f64))
+            .round()
+            .max(1.0) as u32;
+        owned_resized = image::DynamicImage::ImageRgb8(rgb.clone())
+            .resize_exact(max_w, new_h, FilterType::Triangle)
+            .into_rgb8();
+        &owned_resized
+    } else {
+        rgb
+    };
+
+    let output_width = target.width();
+    let output_height = target.height();
+
+    let mut jpeg_buf = Cursor::new(Vec::with_capacity(64 * 1024));
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, quality.clamp(40, 95));
+    encoder
+        .encode(
+            target.as_raw(),
+            output_width,
+            output_height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+
+    Ok((jpeg_buf.into_inner(), output_width, output_height))
+}
+
+/// Captures a high-resolution native crop (ROI) for normalized `0..1000` coordinates
+/// without downscaling the region, allowing models to read tiny text or pure icons.
+pub fn capture_roi_zoom_jpeg(
+    selector: &str,
+    nx: f64,
+    ny: f64,
+    nw: f64,
+    nh: f64,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let frame = capture_raw_frame(selector)?;
+    let full_w = frame.rgb.width().max(1);
+    let full_h = frame.rgb.height().max(1);
+
+    let x0 = ((nx.clamp(0.0, 990.0) / 1000.0) * full_w as f64).floor() as u32;
+    let y0 = ((ny.clamp(0.0, 990.0) / 1000.0) * full_h as f64).floor() as u32;
+    let rw = ((nw.clamp(20.0, 1000.0) / 1000.0) * full_w as f64)
+        .round()
+        .max(64.0) as u32;
+    let rh = ((nh.clamp(20.0, 1000.0) / 1000.0) * full_h as f64)
+        .round()
+        .max(64.0) as u32;
+
+    let crop_w = rw.min(full_w.saturating_sub(x0)).max(1);
+    let crop_h = rh.min(full_h.saturating_sub(y0)).max(1);
+
+    let cropped = image::imageops::crop_imm(&frame.rgb, x0, y0, crop_w, crop_h).to_image();
+    encode_rgb_to_jpeg_bytes(&cropped, 1600, 90)
+}
+
+/// Fast sampled pixel difference ratio in `[0.0, 1.0]` between two frames of equal dimensions.
+/// Returns `1.0` if dimensions differ (e.g., monitor/resolution change).
+pub fn frame_changed_ratio(prev: &RgbImage, curr: &RgbImage) -> f32 {
+    if prev.dimensions() != curr.dimensions() {
+        return 1.0;
+    }
+    let a = prev.as_raw();
+    let b = curr.as_raw();
+    if a.len() < 3 {
+        return 0.0;
+    }
+    let pixel_count = a.len() / 3;
+    // Sample ~64,000 pixels (stride ~63) so small text changes (~3000 pixels) register reliably.
+    let stride = (pixel_count / 64_000).max(1);
+    let mut sampled = 0u32;
+    let mut changed = 0u32;
+    let mut p = 0usize;
+    while p < pixel_count {
+        let i = p * 3;
+        let dr = a[i].abs_diff(b[i]) as u16;
+        let dg = a[i + 1].abs_diff(b[i + 1]) as u16;
+        let db = a[i + 2].abs_diff(b[i + 2]) as u16;
+        if dr + dg + db > 24 {
+            changed += 1;
+        }
+        sampled += 1;
+        p += stride;
+    }
+    if sampled == 0 {
+        0.0
+    } else {
+        changed as f32 / sampled as f32
+    }
+}
+
 /// Captures the configured monitor, resizes proportionally to `max_width`,
 /// encodes as JPEG, and returns a data URL + timing metrics.
 pub fn capture_screen_jpeg(selector: &str, max_width: u32, quality: u8) -> Result<CaptureResult, String> {
@@ -475,33 +579,9 @@ pub fn capture_screen_jpeg(selector: &str, max_width: u32, quality: u8) -> Resul
     let screen_height = frame.rgb.height();
 
     let encode_started = Instant::now();
-    let max_w = max_width.max(320);
-    let resized = if screen_width > max_w {
-        let new_h = ((screen_height as f64) * (max_w as f64 / screen_width as f64))
-            .round()
-            .max(1.0) as u32;
-        image::DynamicImage::ImageRgb8(frame.rgb)
-            .resize_exact(max_w, new_h, FilterType::Triangle)
-            .into_rgb8()
-    } else {
-        frame.rgb
-    };
-
-    let output_width = resized.width();
-    let output_height = resized.height();
-
-    let mut jpeg_buf = Cursor::new(Vec::with_capacity(64 * 1024));
-    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, quality.clamp(40, 95));
-    encoder
-        .encode(
-            resized.as_raw(),
-            output_width,
-            output_height,
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| format!("JPEG 编码失败: {e}"))?;
-
-    let b64 = BASE64.encode(jpeg_buf.into_inner());
+    let (jpeg_bytes, output_width, output_height) =
+        encode_rgb_to_jpeg_bytes(&frame.rgb, max_width, quality)?;
+    let b64 = BASE64.encode(&jpeg_bytes);
     let encode_ms = encode_started.elapsed().as_millis() as u64;
 
     Ok(CaptureResult {

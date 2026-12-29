@@ -129,7 +129,7 @@ export interface OverlayDirective {
   opacity: number;
 }
 
-export interface PointerCompletedPayload {
+export interface PointerTrailPayload {
   trail: CursorTrail;
   clickRipple: boolean;
 }

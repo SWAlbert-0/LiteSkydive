@@ -115,19 +115,27 @@ fn send_mouse_abs_pixel(_px: i32, _py: i32, _extra_flags: u32, _mouse_data: u32)
     Ok(())
 }
 
-/// Moves the mouse smoothly using a Minimum-Jerk quadratic Bezier curve.
-/// Returns the `CursorTrail` expressed in monitor-local coordinates for Overlay rendering.
-/// Checks `is_cancelled()` every frame so emergency stop / takeover halts mid-flight within < 16ms.
-pub fn move_mouse_smooth<F>(
+/// Pre-computed mouse trajectory plan shared between physical `SendInput` and the Overlay cursor,
+/// guaranteeing single-clock dual-driven synchronization.
+#[derive(Debug, Clone)]
+pub struct MovePlan {
+    pub trail: CursorTrail,
+    pub start_px: i32,
+    pub start_py: i32,
+    pub ctrl_px: f64,
+    pub ctrl_py: f64,
+    pub end_px: i32,
+    pub end_py: i32,
+    pub duration_ms: u64,
+}
+
+/// Builds a deterministic Minimum-Jerk quadratic Bezier trajectory plan.
+pub fn plan_mouse_move(
     monitor: &MonitorInfo,
     target_px: i32,
     target_py: i32,
     duration_override_ms: Option<u64>,
-    is_cancelled: F,
-) -> Result<CursorTrail, String>
-where
-    F: Fn() -> bool,
-{
+) -> MovePlan {
     let (start_px, start_py) = get_cursor_pos();
     let dx = (target_px - start_px) as f64;
     let dy = (target_py - start_py) as f64;
@@ -141,55 +149,88 @@ where
         }
     });
 
-    // Subtle human-like curve offset perpendicular to motion vector
     let mid_x = (start_px as f64 + target_px as f64) * 0.5;
     let mid_y = (start_py as f64 + target_py as f64) * 0.5;
     let arc = (dist * 0.08).clamp(0.0, 42.0);
-    let (nx, ny) = if dist > 1.0 {
-        (-dy / dist, dx / dist)
-    } else {
-        (0.0, 0.0)
-    };
+    let (nx, ny) = if dist > 1.0 { (-dy / dist, dx / dist) } else { (0.0, 0.0) };
     let ctrl_px = mid_x + nx * arc;
     let ctrl_py = mid_y + ny * arc;
 
-    if duration_ms == 0 {
+    MovePlan {
+        trail: CursorTrail {
+            id: TRAIL_ID_SEQ.fetch_add(1, Ordering::Relaxed),
+            from_x: (start_px - monitor.x) as f64,
+            from_y: (start_py - monitor.y) as f64,
+            ctrl_x: ctrl_px - (monitor.x as f64),
+            ctrl_y: ctrl_py - (monitor.y as f64),
+            to_x: (target_px - monitor.x) as f64,
+            to_y: (target_py - monitor.y) as f64,
+            duration_ms,
+        },
+        start_px,
+        start_py,
+        ctrl_px,
+        ctrl_py,
+        end_px: target_px,
+        end_py: target_py,
+        duration_ms,
+    }
+}
+
+/// Executes physical `SendInput` steps strictly following `plan` and its wall-clock duration.
+pub fn run_mouse_move_plan<F>(plan: &MovePlan, is_cancelled: F) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
+    if plan.duration_ms == 0 {
         if is_cancelled() {
             return Err("动作已取消".to_string());
         }
-        send_mouse_abs_pixel(target_px, target_py, 0, 0)?;
-    } else {
-        let steps = ((duration_ms / 10).clamp(8, 32)) as usize;
-        let started = Instant::now();
-        for i in 1..=steps {
-            if is_cancelled() {
-                return Err("动作已取消".to_string());
-            }
-            let u = i as f64 / steps as f64;
-            let t = minimum_jerk(u);
-            let mt = 1.0 - t;
-            let x = (mt * mt * (start_px as f64) + 2.0 * mt * t * ctrl_px + t * t * (target_px as f64)).round() as i32;
-            let y = (mt * mt * (start_py as f64) + 2.0 * mt * t * ctrl_py + t * t * (target_py as f64)).round() as i32;
-            send_mouse_abs_pixel(x, y, 0, 0)?;
-
-            let desired = Duration::from_millis((duration_ms as f64 * u) as u64);
-            let elapsed = started.elapsed();
-            if desired > elapsed {
-                thread::sleep(desired - elapsed);
-            }
-        }
+        return send_mouse_abs_pixel(plan.end_px, plan.end_py, 0, 0);
     }
 
-    Ok(CursorTrail {
-        id: TRAIL_ID_SEQ.fetch_add(1, Ordering::Relaxed),
-        from_x: (start_px - monitor.x) as f64,
-        from_y: (start_py - monitor.y) as f64,
-        ctrl_x: ctrl_px - (monitor.x as f64),
-        ctrl_y: ctrl_py - (monitor.y as f64),
-        to_x: (target_px - monitor.x) as f64,
-        to_y: (target_py - monitor.y) as f64,
-        duration_ms,
-    })
+    let steps = ((plan.duration_ms / 10).clamp(8, 32)) as usize;
+    let started = Instant::now();
+    for i in 1..=steps {
+        if is_cancelled() {
+            return Err("动作已取消".to_string());
+        }
+        let u = i as f64 / steps as f64;
+        let t = minimum_jerk(u);
+        let mt = 1.0 - t;
+        let x = (mt * mt * (plan.start_px as f64)
+            + 2.0 * mt * t * plan.ctrl_px
+            + t * t * (plan.end_px as f64))
+        .round() as i32;
+        let y = (mt * mt * (plan.start_py as f64)
+            + 2.0 * mt * t * plan.ctrl_py
+            + t * t * (plan.end_py as f64))
+        .round() as i32;
+        send_mouse_abs_pixel(x, y, 0, 0)?;
+
+        let desired = Duration::from_millis((plan.duration_ms as f64 * u) as u64);
+        let elapsed = started.elapsed();
+        if desired > elapsed {
+            thread::sleep(desired - elapsed);
+        }
+    }
+    Ok(())
+}
+
+/// Convenience wrapper: plan + execute smooth mouse motion without a preview callback.
+pub fn move_mouse_smooth<F>(
+    monitor: &MonitorInfo,
+    target_px: i32,
+    target_py: i32,
+    duration_override_ms: Option<u64>,
+    is_cancelled: F,
+) -> Result<CursorTrail, String>
+where
+    F: Fn() -> bool,
+{
+    let plan = plan_mouse_move(monitor, target_px, target_py, duration_override_ms);
+    run_mouse_move_plan(&plan, is_cancelled)?;
+    Ok(plan.trail)
 }
 
 /// Sends relative mouse delta (`MOUSEEVENTF_MOVE` without `ABSOLUTE`), compatible with 3D locked-cursor games.
@@ -282,6 +323,139 @@ pub fn click_mouse(button: &str, clicks: u32) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn click_mouse(_button: &str, _clicks: u32) -> Result<(), String> {
     Ok(())
+}
+
+/// Smoothly drags from `(from_px, from_py)` to `(to_px, to_py)` using multi-step interpolation.
+/// Always releases left mouse button even if cancelled mid-drag so mouse state never gets stuck.
+#[cfg(windows)]
+pub fn drag_mouse_smooth<F>(
+    monitor: &MonitorInfo,
+    from_px: i32,
+    from_py: i32,
+    to_px: i32,
+    to_py: i32,
+    is_cancelled: F,
+) -> Result<CursorTrail, String>
+where
+    F: Fn() -> bool,
+{
+    use std::mem::size_of;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEINPUT,
+    };
+
+    // 1. Move smoothly to drag origin
+    move_mouse_smooth(monitor, from_px, from_py, Some(130), &is_cancelled)?;
+    if is_cancelled() {
+        return Err("动作已取消".to_string());
+    }
+
+    // 2. Press left button
+    let down = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_LEFTDOWN,
+                dwExtraInfo: AI_INJECTED_EXTRA_INFO,
+                ..Default::default()
+            },
+        },
+    };
+    let up = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_LEFTUP,
+                dwExtraInfo: AI_INJECTED_EXTRA_INFO,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        if SendInput(&[down], size_of::<INPUT>() as i32) == 0 {
+            return Err("拖拽按下注入失败".to_string());
+        }
+    }
+    thread::sleep(Duration::from_millis(35));
+
+    // 3. Interpolate smoothly to destination while holding left button
+    let dx = (to_px - from_px) as f64;
+    let dy = (to_py - from_py) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let duration_ms = (dist / 1.8).clamp(180.0, 480.0) as u64;
+    let steps = ((duration_ms / 12).clamp(12, 40)) as usize;
+    let started = Instant::now();
+
+    let mut cancelled = false;
+    let mut move_err: Option<String> = None;
+    for i in 1..=steps {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let u = i as f64 / steps as f64;
+        let t = minimum_jerk(u);
+        let x = (from_px as f64 + dx * t).round() as i32;
+        let y = (from_py as f64 + dy * t).round() as i32;
+        if let Err(e) = send_mouse_abs_pixel(x, y, 0, 0) {
+            move_err = Some(e);
+            break;
+        }
+        let desired = Duration::from_millis((duration_ms as f64 * u) as u64);
+        let elapsed = started.elapsed();
+        if desired > elapsed {
+            thread::sleep(desired - elapsed);
+        }
+    }
+
+    // 4. Always release left button
+    thread::sleep(Duration::from_millis(25));
+    unsafe {
+        let _ = SendInput(&[up], size_of::<INPUT>() as i32);
+    }
+
+    if let Some(e) = move_err {
+        return Err(e);
+    }
+    if cancelled {
+        return Err("动作已取消".to_string());
+    }
+
+    Ok(CursorTrail {
+        id: TRAIL_ID_SEQ.fetch_add(1, Ordering::Relaxed),
+        from_x: (from_px - monitor.x) as f64,
+        from_y: (from_py - monitor.y) as f64,
+        ctrl_x: ((from_px + to_px) as f64 * 0.5) - (monitor.x as f64),
+        ctrl_y: ((from_py + to_py) as f64 * 0.5) - (monitor.y as f64),
+        to_x: (to_px - monitor.x) as f64,
+        to_y: (to_py - monitor.y) as f64,
+        duration_ms,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn drag_mouse_smooth<F>(
+    monitor: &MonitorInfo,
+    from_px: i32,
+    from_py: i32,
+    to_px: i32,
+    to_py: i32,
+    _is_cancelled: F,
+) -> Result<CursorTrail, String>
+where
+    F: Fn() -> bool,
+{
+    Ok(CursorTrail {
+        id: TRAIL_ID_SEQ.fetch_add(1, Ordering::Relaxed),
+        from_x: (from_px - monitor.x) as f64,
+        from_y: (from_py - monitor.y) as f64,
+        ctrl_x: ((from_px + to_px) as f64 * 0.5) - (monitor.x as f64),
+        ctrl_y: ((from_py + to_py) as f64 * 0.5) - (monitor.y as f64),
+        to_x: (to_px - monitor.x) as f64,
+        to_y: (to_py - monitor.y) as f64,
+        duration_ms: 200,
+    })
 }
 
 #[cfg(windows)]
