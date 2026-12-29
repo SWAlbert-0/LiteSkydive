@@ -151,6 +151,14 @@ pub struct ProposedToolCall {
     pub reason: String,
 }
 
+/// Immutable turn identity bound when a model turn is initiated so late events
+/// from superseded turns can never adopt a newer Revision (P0-01 fence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnContext {
+    pub revision: u64,
+    pub turn_id: u64,
+}
+
 /// Protocol-agnostic events emitted upward from any `ModelSession` adapter (Qwen-Omni / MiniCPM-o / HTTP VLM).
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -158,14 +166,20 @@ pub enum SessionEvent {
     ToolCallsBatch {
         calls: Vec<ProposedToolCall>,
         model_note: String,
+        turn: TurnContext,
     },
     MalformedAction {
         call_id: String,
         name: String,
         error: String,
+        /// Sibling `call_id`s from the same server response that must still receive
+        /// cancellation outputs so function-call history never leaks unanswered IDs.
+        sibling_call_ids: Vec<String>,
+        turn: TurnContext,
     },
     TurnFinished {
         summary: String,
+        turn: TurnContext,
     },
     Usage(TokenUsage),
     ContentFiltered {

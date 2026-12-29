@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{AppConfig, ProviderProfile};
 use crate::model::qwen_realtime::QwenRealtimeSession;
-use crate::model::SessionEvent;
+use crate::model::{SessionEvent, TurnContext};
 
 /// Protocol-agnostic session interface shared by Qwen-Omni Realtime (M2),
 /// MiniCPM-o `fc_duplex` (M5), and future HTTP VLM adapters.
@@ -18,19 +18,28 @@ pub trait ModelSession: Send + Sync {
     ///   so turn boundaries always commit the freshest frame without stale frame pileup.
     async fn push_frame(&self, frame_jpeg_b64: String, is_keyframe: bool) -> Result<(), String>;
 
-    /// Sends a user instruction or mid-task steering message.
+    /// Clears any locally cached video frame (invoked immediately on privacy shield/blacklist hits).
+    async fn clear_cached_frame(&self) {}
+
+    /// Sends a user instruction or mid-task steering message bound to an immutable `turn` context.
     /// When `trigger_response` is true, commits the latest hot frame and starts model generation.
-    async fn send_user_text(&self, text: String, trigger_response: bool) -> Result<(), String>;
+    async fn send_user_text(
+        &self,
+        text: String,
+        trigger_response: bool,
+        turn: TurnContext,
+    ) -> Result<(), String>;
 
     /// Sends objective execution receipts for one or more tool calls from a finished response,
-    /// attaches the exact fresh post-action frame (`post_action_frame_b64`) and triggers the next model turn.
-    /// `visual_frame_b64` must be freshly captured AFTER execution so the model never acts on stale pixels.
+    /// attaches the exact fresh post-action frame (`visual_frame_b64`) and triggers the next model turn
+    /// bound to an immutable `turn` context.
     async fn send_tool_results(
         &self,
         results: Vec<ToolResultPayload>,
         visual_frame_b64: String,
         roi_image_b64: Option<String>,
         next_turn_note: String,
+        turn: TurnContext,
     ) -> Result<(), String>;
 
     /// Delivers leftover tool outputs whose turns were superseded by user pause/steering, without starting a turn.

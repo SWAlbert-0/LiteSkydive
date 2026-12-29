@@ -3,11 +3,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -15,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::config::ProviderProfile;
 use crate::model::session::{ModelSession, ToolResultPayload};
 use crate::model::tools::{parse_action_from_tool_call, realtime_tool_definitions};
-use crate::model::{ProposedToolCall, SessionEvent, TokenUsage};
+use crate::model::{ProposedToolCall, SessionEvent, TokenUsage, TurnContext};
 
 /// Qwen-Omni-Realtime WebSocket server enforces max single frame length = 262144 bytes
 /// and officially recommends raw JPEG <= 190KB.
@@ -27,12 +28,32 @@ enum OutboundCmd {
         tool_outputs: Vec<ToolResultPayload>,
         visual_b64: Option<String>,
         next_note: String,
+        turn: TurnContext,
     },
     /// Only deliver pending tool outputs (no commit, no response.create).
     DeliverOutputsOnly(Vec<ToolResultPayload>),
     Cancel,
     SessionUpdate(Value),
     Close,
+}
+
+/// Preserves any `tool_outputs` carried by a superseded or cancelled `StartTurn` into `pre_outputs`,
+/// deduplicating by `call_id` (keeping the earliest/actual execution output).
+fn preserve_turn_outputs(
+    superseded: Option<OutboundCmd>,
+    pre_outputs: &mut Vec<ToolResultPayload>,
+) {
+    if let Some(OutboundCmd::StartTurn { tool_outputs, .. }) = superseded {
+        append_dedup_outputs(pre_outputs, tool_outputs);
+    }
+}
+
+fn append_dedup_outputs(target: &mut Vec<ToolResultPayload>, incoming: Vec<ToolResultPayload>) {
+    for item in incoming {
+        if !target.iter().any(|existing| existing.call_id == item.call_id) {
+            target.push(item);
+        }
+    }
 }
 
 pub fn qwen_tool_definitions() -> Value {
@@ -112,12 +133,34 @@ pub fn build_manual_turn_commit_events(image_b64: &str) -> Vec<String> {
 
 /// Strictly turn-serialized Qwen-Omni Realtime adapter (Manual turn mode).
 /// - Never sends `response.create` while a response is active on the server.
-/// - Interrupts cancel the active response and queue only the latest pending turn (dropping superseded turns),
-///   preventing DashScope's `Turn queue overflow: capacity=8`.
+/// - Preserves tool outputs even when a queued turn is superseded/cancelled.
+/// - Binds every `response.create` to an immutable `TurnContext` propagated onto emitted events.
+/// - Cleanly aborts reader/writer tasks on close or drop.
 pub struct QwenRealtimeSession {
     cmd_tx: mpsc::UnboundedSender<OutboundCmd>,
     latest_cached_frame: Arc<Mutex<Option<String>>>,
     closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    reader_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for QwenRealtimeSession {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(OutboundCmd::Close);
+        self.close_notify.notify_waiters();
+        if let Ok(mut h) = self.writer_handle.lock() {
+            if let Some(handle) = h.take() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut h) = self.reader_handle.lock() {
+            if let Some(handle) = h.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl QwenRealtimeSession {
@@ -248,23 +291,27 @@ impl QwenRealtimeSession {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundCmd>();
         let latest_cached_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(Notify::new());
 
-        // Shared turn-serialization state between writer and reader tasks
+        // Shared turn-serialization & TurnContext binding between writer and reader tasks
         let response_active = Arc::new(AtomicBool::new(false));
         let server_response_started = Arc::new(AtomicBool::new(false));
-        let response_done_notify = Arc::new(Notify::new());
+        let response_state_notify = Arc::new(Notify::new());
+        let sent_turns: Arc<Mutex<VecDeque<TurnContext>>> = Arc::new(Mutex::new(VecDeque::new()));
 
-        // Writer task: enforces strict single-response-at-a-time ordering
+        // Writer task: enforces strict single-response-at-a-time ordering and preserves all tool outputs
         let w_closed = closed.clone();
         let w_err_tx = event_tx.clone();
         let w_resp_active = response_active.clone();
         let w_srv_started = server_response_started.clone();
-        let w_notify = response_done_notify.clone();
-        tokio::spawn(async move {
+        let w_notify = response_state_notify.clone();
+        let w_sent_turns = sent_turns.clone();
+        let writer_handle = tokio::spawn(async move {
             let mut pending_turn: Option<OutboundCmd> = None;
             let mut pending_pre_outputs: Vec<ToolResultPayload> = Vec::new();
             let mut cancel_deadline: Option<tokio::time::Instant> = None;
-            let mut pending_cancel: bool = false;
+            let mut cancel_requested: bool = false;
+            let mut cancel_sent: bool = false;
 
             async fn send_raw<S>(sink: &mut S, text: String) -> Result<(), String>
             where
@@ -277,83 +324,145 @@ impl QwenRealtimeSession {
             }
 
             loop {
-                // Determine flush availability for queued turn
-                let cancel_expired = cancel_deadline
-                    .map(|d| tokio::time::Instant::now() >= d)
-                    .unwrap_or(false);
-                let can_flush_turn = pending_turn.is_some()
-                    && (!w_resp_active.load(Ordering::Acquire) || cancel_expired);
+                let is_active = w_resp_active.load(Ordering::Acquire);
+                let is_srv_started = w_srv_started.load(Ordering::Acquire);
 
-                if can_flush_turn {
+                // Reset cancel flags once the active response has terminated
+                if !is_active {
+                    cancel_requested = false;
+                    cancel_sent = false;
+                    cancel_deadline = None;
+                }
+
+                // If cancel was requested before `response.created`, send `response.cancel` as soon as server starts
+                if is_active && is_srv_started && cancel_requested && !cancel_sent {
+                    let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                    cancel_sent = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                }
+
+                // If cancel deadline expired while response is STILL stuck active -> report desync so runner rebuilds
+                if is_active
+                    && cancel_deadline
+                        .map(|d| tokio::time::Instant::now() >= d)
+                        .unwrap_or(false)
+                {
+                    cancel_requested = false;
+                    cancel_sent = false;
+                    cancel_deadline = None;
+                    if !w_closed.load(Ordering::Acquire) {
+                        let _ = w_err_tx.send(SessionEvent::RecoverableError(
+                            "response.cancel 超时，服务端活跃回合未结束（触发会话同步重建）".to_string(),
+                        ));
+                    }
+                }
+
+                // Flush queued StartTurn only when no response is active on server
+                if pending_turn.is_some() && !w_resp_active.load(Ordering::Acquire) {
                     if let Some(turn) = pending_turn.take() {
-                        pending_cancel = false;
+                        cancel_requested = false;
+                        cancel_sent = false;
                         cancel_deadline = None;
-                        // Double-check response still not active right before sending
-                        if w_resp_active.load(Ordering::Acquire) {
-                            // Queue back and cancel once more
-                            pending_turn = Some(turn);
-                        } else {
-                            let (tool_outputs, visual_b64, next_note) = match turn {
-                                OutboundCmd::StartTurn {
-                                    tool_outputs,
-                                    visual_b64,
-                                    next_note,
-                                } => (tool_outputs, visual_b64, next_note),
-                                _ => continue,
-                            };
-                            let mut all_outputs = std::mem::take(&mut pending_pre_outputs);
-                            all_outputs.extend(tool_outputs);
-                            tracing::debug!(target: "qwen_wire", "FLUSH StartTurn: {} tool_outputs, has_visual={}, cancel_expired={}", all_outputs.len(), visual_b64.is_some(), cancel_expired);
-                            let mut send_ok = true;
-                            for tr in all_outputs {
-                                let payload = json!({
-                                    "type": "conversation.item.create",
-                                    "item": {
-                                        "type": "function_call_output",
-                                        "call_id": tr.call_id,
-                                        "output": tr.receipt_json
-                                    }
-                                });
-                                if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
-                                    send_ok = false;
-                                    break;
+                        let (tool_outputs, visual_b64, next_note, turn_ctx) = match turn {
+                            OutboundCmd::StartTurn {
+                                tool_outputs,
+                                visual_b64,
+                                next_note,
+                                turn,
+                            } => (tool_outputs, visual_b64, next_note, turn),
+                            _ => continue,
+                        };
+                        let mut all_outputs = std::mem::take(&mut pending_pre_outputs);
+                        append_dedup_outputs(&mut all_outputs, tool_outputs);
+                        tracing::debug!(
+                            target: "qwen_wire",
+                            "FLUSH StartTurn: {} tool_outputs, has_visual={}, rev={}, turn_id={}",
+                            all_outputs.len(),
+                            visual_b64.is_some(),
+                            turn_ctx.revision,
+                            turn_ctx.turn_id
+                        );
+                        let mut send_ok = true;
+                        for tr in all_outputs {
+                            let payload = json!({
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "function_call_output",
+                                    "call_id": tr.call_id,
+                                    "output": tr.receipt_json
                                 }
-                            }
-                            if send_ok {
-                                if let Some(vb64) = visual_b64 {
-                                    for ev in build_manual_turn_commit_events(&vb64) {
-                                        if send_raw(&mut ws_sink, ev).await.is_err() {
-                                            send_ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if send_ok {
-                                let resp = json!({
-                                    "type": "response.create",
-                                    "response": {
-                                        "modalities": ["text"],
-                                        "instructions": next_note
-                                    }
-                                });
-                                // Optimistically mark active BEFORE releasing to prevent any race
-                                w_resp_active.store(true, Ordering::Release);
-                                if send_raw(&mut ws_sink, resp.to_string()).await.is_err() {
-                                    w_resp_active.store(false, Ordering::Release);
-                                    let _ = w_err_tx.send(SessionEvent::StreamClosed("发送 response.create 失败".to_string()));
-                                    break;
-                                }
-                            } else {
-                                w_resp_active.store(false, Ordering::Release);
-                                if !w_closed.load(Ordering::Acquire) {
-                                    let _ = w_err_tx.send(SessionEvent::StreamClosed("发送工具结果/帧失败".to_string()));
-                                }
+                            });
+                            if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
+                                send_ok = false;
                                 break;
                             }
-                            continue;
+                        }
+                        if send_ok {
+                            if let Some(vb64) = visual_b64 {
+                                for ev in build_manual_turn_commit_events(&vb64) {
+                                    if send_raw(&mut ws_sink, ev).await.is_err() {
+                                        send_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if send_ok {
+                            let resp = json!({
+                                "type": "response.create",
+                                "response": {
+                                    "modalities": ["text"],
+                                    "instructions": next_note
+                                }
+                            });
+                            // Record turn context and mark active BEFORE wire send to prevent races
+                            if let Ok(mut q) = w_sent_turns.lock() {
+                                q.push_back(turn_ctx);
+                            }
+                            w_resp_active.store(true, Ordering::Release);
+                            if send_raw(&mut ws_sink, resp.to_string()).await.is_err() {
+                                w_resp_active.store(false, Ordering::Release);
+                                if let Ok(mut q) = w_sent_turns.lock() {
+                                    let _ = q.pop_back();
+                                }
+                                let _ = w_err_tx.send(SessionEvent::StreamClosed(
+                                    "发送 response.create 失败".to_string(),
+                                ));
+                                break;
+                            }
+                        } else {
+                            w_resp_active.store(false, Ordering::Release);
+                            if !w_closed.load(Ordering::Acquire) {
+                                let _ = w_err_tx.send(SessionEvent::StreamClosed(
+                                    "发送工具结果/帧失败".to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                // Flush standalone pre-outputs whenever idle with no pending turn
+                if pending_turn.is_none()
+                    && !pending_pre_outputs.is_empty()
+                    && !w_resp_active.load(Ordering::Acquire)
+                {
+                    let to_send = std::mem::take(&mut pending_pre_outputs);
+                    for tr in to_send {
+                        let payload = json!({
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "function_call_output",
+                                "call_id": tr.call_id,
+                                "output": tr.receipt_json
+                            }
+                        });
+                        if send_raw(&mut ws_sink, payload.to_string()).await.is_err() {
+                            break;
                         }
                     }
+                    continue;
                 }
 
                 tokio::select! {
@@ -361,25 +470,25 @@ impl QwenRealtimeSession {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(OutboundCmd::StartTurn { .. }) => {
+                                // P1-03: preserve any tool_outputs from superseded pending_turn before overwriting
+                                preserve_turn_outputs(pending_turn.take(), &mut pending_pre_outputs);
+                                pending_turn = cmd;
                                 if w_resp_active.load(Ordering::Acquire) {
-                                    // Supersede any older queued turn, cancel current response, and queue latest
-                                    pending_turn = cmd;
-                                    if !pending_cancel {
-                                        if w_srv_started.load(Ordering::Acquire) {
-                                            let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
-                                        }
-                                        pending_cancel = true;
+                                    cancel_requested = true;
+                                    if w_srv_started.load(Ordering::Acquire) && !cancel_sent {
+                                        let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                                        cancel_sent = true;
                                         cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                    } else if cancel_deadline.is_none() {
+                                        // Guard against server never emitting `response.created`
+                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
                                     }
-                                } else {
-                                    pending_turn = cmd;
-                                    // Loop immediately flushes
-                                    continue;
                                 }
+                                continue;
                             }
                             Some(OutboundCmd::DeliverOutputsOnly(outputs)) => {
                                 if w_resp_active.load(Ordering::Acquire) || pending_turn.is_some() {
-                                    pending_pre_outputs.extend(outputs);
+                                    append_dedup_outputs(&mut pending_pre_outputs, outputs);
                                     continue;
                                 }
                                 for tr in outputs {
@@ -393,30 +502,32 @@ impl QwenRealtimeSession {
                                 }
                             }
                             Some(OutboundCmd::Cancel) => {
-                                if w_resp_active.load(Ordering::Acquire) && w_srv_started.load(Ordering::Acquire) && !pending_cancel {
-                                    let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
-                                    pending_cancel = true;
-                                    cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                // P1-03: preserve queued tool_outputs even when cancelling a pending turn
+                                preserve_turn_outputs(pending_turn.take(), &mut pending_pre_outputs);
+                                if w_resp_active.load(Ordering::Acquire) {
+                                    cancel_requested = true;
+                                    if w_srv_started.load(Ordering::Acquire) && !cancel_sent {
+                                        let _ = send_raw(&mut ws_sink, json!({"type":"response.cancel"}).to_string()).await;
+                                        cancel_sent = true;
+                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                    } else if cancel_deadline.is_none() {
+                                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+                                    }
                                 }
-                                // Also suppress any already-queued turn on explicit user pause
-                                pending_turn = None;
                             }
                             Some(OutboundCmd::SessionUpdate(val)) => {
                                 let _ = send_raw(&mut ws_sink, val.to_string()).await;
                             }
                             Some(OutboundCmd::Close) | None => {
-                                let _ = ws_sink.close().await;
+                                let _ = tokio::time::timeout(Duration::from_millis(120), ws_sink.close()).await;
                                 break;
                             }
                         }
                     }
                     _ = w_notify.notified() => {
-                        pending_cancel = false;
-                        // Loop re-evaluates flush of pending_turn
                         continue;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(80)) => {
-                        // Periodic tick to re-check expired cancel deadlines
                         continue;
                     }
                 }
@@ -424,26 +535,46 @@ impl QwenRealtimeSession {
             w_closed.store(true, Ordering::Release);
         });
 
-        // Reader task
+        // Reader task: wakes immediately on close_notify and binds TurnContext onto every turn event
         let r_closed = closed.clone();
+        let r_close_notify = close_notify.clone();
         let r_resp_active = response_active.clone();
         let r_srv_started = server_response_started.clone();
-        let r_notify = response_done_notify.clone();
-        tokio::spawn(async move {
+        let r_notify = response_state_notify.clone();
+        let r_sent_turns = sent_turns.clone();
+        let reader_handle = tokio::spawn(async move {
             let mut parser = QwenEventParser::default();
-            while let Some(msg_res) = ws_source.next().await {
+            let mut current_turn = TurnContext::default();
+            loop {
+                let msg_opt = tokio::select! {
+                    biased;
+                    _ = r_close_notify.notified() => {
+                        break;
+                    }
+                    m = ws_source.next() => m,
+                };
+                let Some(msg_res) = msg_opt else {
+                    break;
+                };
                 match msg_res {
                     Ok(Message::Text(txt)) => {
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                             let t = val.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                            // Clear response_active directly on terminal server events regardless of parser details
-                            if t == "response.done" {
-                                r_resp_active.store(false, Ordering::Release);
-                                r_srv_started.store(false, Ordering::Release);
-                            }
                             if t == "response.created" {
                                 r_resp_active.store(true, Ordering::Release);
                                 r_srv_started.store(true, Ordering::Release);
+                                if let Ok(mut q) = r_sent_turns.lock() {
+                                    current_turn = q.pop_front().unwrap_or_default();
+                                }
+                                parser.set_active_turn(current_turn);
+                                // Wake writer immediately so any pending cancel can be sent
+                                r_notify.notify_one();
+                            }
+                            if t == "response.done" {
+                                r_resp_active.store(false, Ordering::Release);
+                                r_srv_started.store(false, Ordering::Release);
+                                // Always notify writer on response.done (even when status="cancelled" produces no events)
+                                r_notify.notify_one();
                             }
                             match t {
                                 "response.created" | "response.done" | "response.function_call_arguments.done" | "error" => {
@@ -458,16 +589,9 @@ impl QwenRealtimeSession {
                             }
                             if let Some(ev_list) = parser.handle_server_event(&val) {
                                 for ev in ev_list {
-                                    match &ev {
-                                        SessionEvent::ContentFiltered { .. } => {
-                                            r_resp_active.store(false, Ordering::Release);
-                                            r_srv_started.store(false, Ordering::Release);
-                                        }
-                                        _ => {}
-                                    }
-                                    // Always notify writer on response completion (even status="cancelled")
-                                    let is_terminal = val.get("type").and_then(|x| x.as_str()) == Some("response.done");
-                                    if is_terminal {
+                                    if matches!(&ev, SessionEvent::ContentFiltered { .. }) {
+                                        r_resp_active.store(false, Ordering::Release);
+                                        r_srv_started.store(false, Ordering::Release);
                                         r_notify.notify_one();
                                     }
                                     if event_tx.send(ev).is_err() {
@@ -479,6 +603,8 @@ impl QwenRealtimeSession {
                     }
                     Ok(Message::Close(frame)) => {
                         r_resp_active.store(false, Ordering::Release);
+                        r_srv_started.store(false, Ordering::Release);
+                        r_notify.notify_one();
                         if !r_closed.load(Ordering::Acquire) {
                             let detail = frame
                                 .map(|f| format!("code={} reason={}", f.code, f.reason))
@@ -493,6 +619,8 @@ impl QwenRealtimeSession {
                     | Ok(Message::Frame(_)) => {}
                     Err(e) => {
                         r_resp_active.store(false, Ordering::Release);
+                        r_srv_started.store(false, Ordering::Release);
+                        r_notify.notify_one();
                         if !r_closed.load(Ordering::Acquire) {
                             let _ = event_tx.send(SessionEvent::StreamClosed(format!("WebSocket 读取异常: {e}")));
                         }
@@ -508,6 +636,9 @@ impl QwenRealtimeSession {
                 cmd_tx,
                 latest_cached_frame,
                 closed,
+                close_notify,
+                writer_handle: Mutex::new(Some(writer_handle)),
+                reader_handle: Mutex::new(Some(reader_handle)),
             },
             event_rx,
         ))
@@ -537,7 +668,16 @@ impl ModelSession for QwenRealtimeSession {
         Ok(())
     }
 
-    async fn send_user_text(&self, text: String, trigger_response: bool) -> Result<(), String> {
+    async fn clear_cached_frame(&self) {
+        *self.latest_cached_frame.lock().unwrap() = None;
+    }
+
+    async fn send_user_text(
+        &self,
+        text: String,
+        trigger_response: bool,
+        turn: TurnContext,
+    ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("WebSocket 会话已关闭".to_string());
         }
@@ -548,6 +688,7 @@ impl ModelSession for QwenRealtimeSession {
                     tool_outputs: Vec::new(),
                     visual_b64: Some(frame_b64),
                     next_note: text,
+                    turn,
                 })
                 .map_err(|_| "发送任务回合失败：通道已关闭".to_string())?;
         }
@@ -560,6 +701,7 @@ impl ModelSession for QwenRealtimeSession {
         visual_frame_b64: String,
         roi_image_b64: Option<String>,
         next_turn_note: String,
+        turn: TurnContext,
     ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("WebSocket 会话已关闭".to_string());
@@ -574,6 +716,7 @@ impl ModelSession for QwenRealtimeSession {
                 } else {
                     next_turn_note
                 },
+                turn,
             })
             .map_err(|_| "回传工具结果失败：通道已关闭".to_string())?;
         Ok(())
@@ -617,6 +760,25 @@ impl ModelSession for QwenRealtimeSession {
     async fn close(&self) -> Result<(), String> {
         self.closed.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(OutboundCmd::Close);
+        self.close_notify.notify_waiters();
+        let wh = self.writer_handle.lock().ok().and_then(|mut g| g.take());
+        let rh = self.reader_handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut h) = wh {
+            if tokio::time::timeout(Duration::from_millis(150), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+            }
+        }
+        if let Some(mut h) = rh {
+            if tokio::time::timeout(Duration::from_millis(150), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+            }
+        }
         Ok(())
     }
 }
@@ -672,6 +834,7 @@ pub struct QwenEventParser {
     text_buf: String,
     collected_calls: Vec<(String, String, String)>,
     seen_call_ids: HashSet<String>,
+    active_turn: TurnContext,
 }
 
 impl Default for QwenEventParser {
@@ -680,11 +843,16 @@ impl Default for QwenEventParser {
             text_buf: String::new(),
             collected_calls: Vec::new(),
             seen_call_ids: HashSet::new(),
+            active_turn: TurnContext::default(),
         }
     }
 }
 
 impl QwenEventParser {
+    pub fn set_active_turn(&mut self, turn: TurnContext) {
+        self.active_turn = turn;
+    }
+
     pub fn handle_server_event(&mut self, val: &Value) -> Option<Vec<SessionEvent>> {
         let mut out = Vec::new();
         let ev_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -770,8 +938,11 @@ impl QwenEventParser {
                     }
 
                     if !self.collected_calls.is_empty() {
+                        let raw_calls = std::mem::take(&mut self.collected_calls);
+                        let all_call_ids: Vec<String> =
+                            raw_calls.iter().map(|(cid, _, _)| cid.clone()).collect();
                         let mut calls = Vec::new();
-                        for (call_id, name, args) in std::mem::take(&mut self.collected_calls) {
+                        for (call_id, name, args) in raw_calls {
                             match parse_action_from_tool_call(&name, &args) {
                                 Ok((action, reason)) => {
                                     let final_reason = if reason.is_empty() {
@@ -786,10 +957,17 @@ impl QwenEventParser {
                                     });
                                 }
                                 Err(error) => {
+                                    // P1-02: preserve every sibling call_id from the same response
+                                    let sibling_call_ids: Vec<String> = all_call_ids
+                                        .into_iter()
+                                        .filter(|cid| cid != &call_id)
+                                        .collect();
                                     out.push(SessionEvent::MalformedAction {
                                         call_id,
                                         name,
                                         error,
+                                        sibling_call_ids,
+                                        turn: self.active_turn,
                                     });
                                     return Some(out);
                                 }
@@ -798,15 +976,18 @@ impl QwenEventParser {
                         out.push(SessionEvent::ToolCallsBatch {
                             calls,
                             model_note: self.text_buf.trim().to_string(),
+                            turn: self.active_turn,
                         });
                     } else {
                         out.push(SessionEvent::TurnFinished {
                             summary: self.text_buf.trim().to_string(),
+                            turn: self.active_turn,
                         });
                     }
                 } else {
                     out.push(SessionEvent::TurnFinished {
                         summary: self.text_buf.trim().to_string(),
+                        turn: self.active_turn,
                     });
                 }
             }
@@ -891,5 +1072,58 @@ mod tests {
             "response": { "status": "completed", "usage": { "input_tokens": 100, "output_tokens": 10 } }
         })).unwrap();
         assert!(matches!(done.last(), Some(SessionEvent::ToolCallsBatch { .. })));
+    }
+
+    #[test]
+    fn mixed_valid_and_malformed_batch_preserves_sibling_call_ids_and_turn_context() {
+        let mut p = QwenEventParser::default();
+        p.set_active_turn(TurnContext { revision: 7, turn_id: 42 });
+        p.handle_server_event(&json!({"type": "response.created"}));
+        p.handle_server_event(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_a", "name": "click", "arguments": "{\"x\": 100, \"y\": 200}"
+        }));
+        p.handle_server_event(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_b", "name": "click", "arguments": "{\"x\": 9999, \"y\": 200}"
+        }));
+        p.handle_server_event(&json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_c", "name": "wait", "arguments": "{\"ms\": 500}"
+        }));
+        let done = p.handle_server_event(&json!({
+            "type": "response.done",
+            "response": { "status": "completed" }
+        })).unwrap();
+        match done.last().unwrap() {
+            SessionEvent::MalformedAction { call_id, sibling_call_ids, turn, .. } => {
+                assert_eq!(call_id, "call_b");
+                assert_eq!(sibling_call_ids, &vec!["call_a".to_string(), "call_c".to_string()]);
+                assert_eq!(*turn, TurnContext { revision: 7, turn_id: 42 });
+            }
+            other => panic!("expected MalformedAction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preserve_turn_outputs_retains_and_deduplicates_tool_results_on_override() {
+        let mut pre = vec![ToolResultPayload {
+            call_id: "c1".to_string(),
+            receipt_json: "{\"ok\":true}".to_string(),
+        }];
+        let superseded = Some(OutboundCmd::StartTurn {
+            tool_outputs: vec![
+                ToolResultPayload { call_id: "c1".to_string(), receipt_json: "{\"ok\":false}".to_string() },
+                ToolResultPayload { call_id: "c2".to_string(), receipt_json: "{\"ok\":true}".to_string() },
+            ],
+            visual_b64: None,
+            next_note: String::new(),
+            turn: TurnContext::default(),
+        });
+        preserve_turn_outputs(superseded, &mut pre);
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0].call_id, "c1");
+        assert_eq!(pre[0].receipt_json, "{\"ok\":true}");
+        assert_eq!(pre[1].call_id, "c2");
     }
 }

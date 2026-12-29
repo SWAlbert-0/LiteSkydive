@@ -61,6 +61,11 @@ pub fn hide_overlay_ext(app: &AppHandle, cfg: &AppConfig) {
     hide_overlay_internal(app, &state, cfg);
 }
 
+pub fn hide_overlay_if_gen_ext(app: &AppHandle, cfg: &AppConfig, expected_gen: u64) {
+    let state = app.state::<AppState>();
+    hide_overlay_if_generation(app, &state, cfg, expected_gen);
+}
+
 #[cfg(windows)]
 fn hwnd_of(win: &tauri::WebviewWindow) -> Option<isize> {
     win.hwnd().ok().map(|h| h.0 as isize)
@@ -167,9 +172,15 @@ fn show_overlay_internal(
     let monitor = align_overlay_to_monitor(app, &cfg.capture_monitor)?;
     let gen = state.overlay_generation.fetch_add(1, Ordering::AcqRel) + 1;
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.set_ignore_cursor_events(true);
+        if let Err(e) = overlay.set_ignore_cursor_events(true) {
+            tracing::error!("设置覆盖层 ignore_cursor_events 失败，拒绝显示以防遮挡点击: {e}");
+            return Err(format!("覆盖层穿透设置失败: {e}"));
+        }
         if let Some(hwnd) = hwnd_of(&overlay) {
-            let _ = window::set_overlay_click_through(hwnd);
+            if let Err(e) = window::set_overlay_click_through(hwnd) {
+                tracing::error!("设置覆盖层 Win32 穿透样式失败，拒绝显示以防拦截输入: {e}");
+                return Err(e);
+            }
             let _ = window::set_exclude_from_capture(hwnd, cfg.exclude_overlay_from_capture);
             window::show_window_topmost_no_activate(hwnd);
         } else {

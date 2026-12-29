@@ -5,7 +5,7 @@ use std::time::Duration;
 use liteskydive_lib::config::load_config;
 use liteskydive_lib::model::qwen_realtime::QwenRealtimeSession;
 use liteskydive_lib::model::session::{ModelSession, ToolResultPayload};
-use liteskydive_lib::model::SessionEvent;
+use liteskydive_lib::model::{SessionEvent, TurnContext};
 
 #[tokio::main]
 async fn main() {
@@ -32,7 +32,7 @@ async fn main() {
     session.push_frame(b64_frame.clone(), true).await.unwrap();
 
     // 1. Initial turn
-    session.send_user_text("任务：在记事本输入测试文字。请调用第一个工具。".to_string(), true).await.unwrap();
+    session.send_user_text("任务：在记事本输入测试文字。请调用第一个工具。".to_string(), true, TurnContext { revision: 1, turn_id: 1 }).await.unwrap();
 
     // 2. Simulate 12 rapid user typing-steer + interrupt bursts (every 180ms!)
     println!("=== Firing 12 rapid interrupt + steering bursts (every 180ms) ===");
@@ -40,7 +40,7 @@ async fn main() {
         session.interrupt().await.unwrap();
         let _ = session.push_frame(BASE64.encode(&jpg), true).await;
         session
-            .send_user_text(format!("用户第 {} 次快速纠偏：请考虑新指令后只调用一个工具。", i + 1), true)
+            .send_user_text(format!("用户第 {} 次快速纠偏：请考虑新指令后只调用一个工具。", i + 1), true, TurnContext { revision: (i + 2) as u64, turn_id: (i + 2) as u64 })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(180)).await;
@@ -93,7 +93,7 @@ async fn main() {
             receipt_json: "{\"ok\":true,\"code\":\"ok\",\"detail\":\"压测模拟回执\",\"screen_changed\":true}".to_string(),
         }).collect();
         println!("=== Sending follow-up tool result after stress ===");
-        session.send_tool_results(outputs, b64_frame.clone(), None, "请继续调用下一个工具。".to_string()).await.unwrap();
+        session.send_tool_results(outputs, b64_frame.clone(), None, "请继续调用下一个工具。".to_string(), TurnContext { revision: 20, turn_id: 20 }).await.unwrap();
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut got_followup = false;
         while tokio::time::Instant::now() < deadline2 {

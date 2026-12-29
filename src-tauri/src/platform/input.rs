@@ -289,7 +289,10 @@ pub fn move_mouse_relative(_dx: i32, _dy: i32) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn click_mouse(button: &str, clicks: u32) -> Result<(), String> {
+pub fn click_mouse<F>(button: &str, clicks: u32, is_cancelled: F) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
     use std::mem::size_of;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
@@ -305,6 +308,9 @@ pub fn click_mouse(button: &str, clicks: u32) -> Result<(), String> {
 
     let count = clicks.clamp(1, 3);
     for idx in 0..count {
+        if is_cancelled() {
+            return Err("动作已取消".to_string());
+        }
         let down = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -329,20 +335,27 @@ pub fn click_mouse(button: &str, clicks: u32) -> Result<(), String> {
             if SendInput(&[down], size_of::<INPUT>() as i32) == 0 {
                 return Err("鼠标按下注入失败".to_string());
             }
+            // Once MouseDown succeeded, ALWAYS pair it with MouseUp even if cancelled during press
             thread::sleep(Duration::from_millis(24));
             if SendInput(&[up], size_of::<INPUT>() as i32) == 0 {
                 return Err("鼠标抬起注入失败".to_string());
             }
         }
         if idx + 1 < count {
-            thread::sleep(Duration::from_millis(65));
+            sleep_interruptible(65, &is_cancelled)?;
         }
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn click_mouse(_button: &str, _clicks: u32) -> Result<(), String> {
+pub fn click_mouse<F>(_button: &str, _clicks: u32, is_cancelled: F) -> Result<(), String>
+where
+    F: Fn() -> bool,
+{
+    if is_cancelled() {
+        return Err("动作已取消".to_string());
+    }
     Ok(())
 }
 
@@ -900,6 +913,12 @@ mod tests {
         let start2 = std::time::Instant::now();
         sleep_interruptible(40, || false).unwrap();
         assert!(start2.elapsed().as_millis() >= 38);
+    }
+
+    #[test]
+    fn click_mouse_aborts_immediately_before_mousedown_when_cancelled() {
+        let err = click_mouse("left", 3, || true).unwrap_err();
+        assert_eq!(err, "动作已取消");
     }
 
     #[test]
