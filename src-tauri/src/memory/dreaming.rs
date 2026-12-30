@@ -142,13 +142,39 @@ enum PendingTraceAvailability {
     TransientIoError,
 }
 
+/// Unified forgotten-trace predicate shared by candidate collection AND post-Dreaming
+/// availability checks so cross-app traces forgotten on ANY involved app can never stay
+/// permanently pending in another app's dirty marker (P1-01).
+fn is_trace_forgotten_for_involved_apps(
+    st: &MemoryState,
+    finished_at: i64,
+    app_key: Option<&str>,
+    involved_apps: &[String],
+) -> bool {
+    if st.is_trace_forgotten(None, finished_at) {
+        return true;
+    }
+    if let Some(k) = app_key {
+        if st.is_trace_forgotten(Some(k), finished_at) {
+            return true;
+        }
+    }
+    involved_apps
+        .iter()
+        .any(|a| st.is_trace_forgotten(Some(a), finished_at))
+}
+
+fn is_safe_trace_id_segment(tid: &str) -> bool {
+    !tid.is_empty() && !tid.contains('/') && !tid.contains('\\') && !tid.contains("..")
+}
+
 fn inspect_pending_trace_availability(
     traces_dir: &Path,
     st: &MemoryState,
     app_key: &str,
     tid: &str,
 ) -> PendingTraceAvailability {
-    if tid.is_empty() || tid.contains('/') || tid.contains('\\') || tid.contains("..") {
+    if !is_safe_trace_id_segment(tid) {
         return PendingTraceAvailability::PermanentlyUnavailable;
     }
     let meta_path = traces_dir.join(tid).join("meta.json");
@@ -168,11 +194,34 @@ fn inspect_pending_trace_availability(
     if !meta.learning_eligible || meta.privacy_touched || meta.final_status == "running" {
         return PendingTraceAvailability::PermanentlyUnavailable;
     }
-    if st.is_trace_forgotten(None, finished_at) || st.is_trace_forgotten(Some(app_key), finished_at)
-    {
+    if is_trace_forgotten_for_involved_apps(st, finished_at, Some(app_key), &meta.involved_apps) {
         return PendingTraceAvailability::PermanentlyUnavailable;
     }
     PendingTraceAvailability::Available
+}
+
+/// Returns true when any focused dirty app has a pending unconsumed trace currently blocked by
+/// a temporary IO error (so automatic Dreaming can defer without burning daily quota or money).
+fn focused_apps_have_transient_trace_io_error(
+    traces_dir: &Path,
+    st: &MemoryState,
+    focused_apps: &[String],
+) -> bool {
+    for app_key in focused_apps {
+        if let Some(marker) = st.dirty_apps.get(app_key) {
+            for tid in &marker.trace_ids {
+                if st.consumed_trace_ids.iter().any(|c| c == tid) {
+                    continue;
+                }
+                if inspect_pending_trace_availability(traces_dir, st, app_key, tid)
+                    == PendingTraceAvailability::TransientIoError
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Reconciles a focused `DirtyAppMarker` after a completed Dreaming pass (including `noOp`)
@@ -548,26 +597,6 @@ async fn run_dreaming_pass_inner(
             });
         }
 
-        // P1-07: atomically reserve automatic daily Dreaming quota BEFORE making the HTTP call
-        // so parse errors / preemption can never loop past `DREAM_MAX_DAILY_RUNS`!
-        if !is_manual {
-            let today = Local::now().format("%Y-%m-%d").to_string();
-            if st.last_dream_date != today {
-                st.last_dream_date = today;
-                st.dream_runs_today = 0;
-            }
-            if st.dream_runs_today >= DREAM_MAX_DAILY_RUNS {
-                return Ok(OrganizeResult {
-                    ok: false,
-                    changes: 0,
-                    message: "今日自动整理次数已达上限".to_string(),
-                });
-            }
-            st.dream_runs_today = st.dream_runs_today.saturating_add(1);
-            // P1-07: propagate quota reservation save error instead of ignoring it
-            save_memory_state_in(&dir, &st)?;
-        }
-
         let focused: Vec<String> = match target_app {
             Some(ref k) => vec![k.clone()],
             None => {
@@ -588,6 +617,40 @@ async fn run_dreaming_pass_inner(
 
         let traces_dir = dir.join("traces");
         let traces = collect_eligible_traces_for_dreaming(&traces_dir, &st, &focused);
+
+        // P1-01: if automatic Dreaming found 0 readable traces ONLY because a pending dirty trace
+        // hit a temporary IO error, defer cleanly BEFORE burning daily quota or calling Planner!
+        // (Manual organize always remains available for user-triggered cleanup of existing memories.)
+        if !is_manual
+            && traces.is_empty()
+            && focused_apps_have_transient_trace_io_error(&traces_dir, &st, &focused)
+        {
+            return Ok(OrganizeResult {
+                ok: false,
+                changes: 0,
+                message: "待整理轨迹暂时无法读取，已延后自动整理".to_string(),
+            });
+        }
+
+        // P1-07: atomically reserve automatic daily Dreaming quota BEFORE making the HTTP call
+        // so parse errors / preemption can never loop past `DREAM_MAX_DAILY_RUNS`!
+        if !is_manual {
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            if st.last_dream_date != today {
+                st.last_dream_date = today;
+                st.dream_runs_today = 0;
+            }
+            if st.dream_runs_today >= DREAM_MAX_DAILY_RUNS {
+                return Ok(OrganizeResult {
+                    ok: false,
+                    changes: 0,
+                    message: "今日自动整理次数已达上限".to_string(),
+                });
+            }
+            st.dream_runs_today = st.dream_runs_today.saturating_add(1);
+            // P1-07: propagate quota reservation save error instead of ignoring it
+            save_memory_state_in(&dir, &st)?;
+        }
 
         // P0-02: sanitize all outbound memory context before sending to remote Planner
         let mut mem_txt = String::new();
@@ -863,13 +926,74 @@ async fn run_dreaming_pass_inner(
     })
 }
 
+fn try_load_eligible_trace(
+    path: &Path,
+    st: &MemoryState,
+    focused_apps: &[String],
+    seen_ids: &mut HashSet<String>,
+) -> Option<crate::memory::learning_trace::LearningTrace> {
+    let tr = load_sanitized_trace_from_dir(path)?;
+    if seen_ids.contains(&tr.task_id) {
+        return None;
+    }
+    // P1-02: skip already-consumed traces (including traces whose derived experience was deleted)
+    if st.consumed_trace_ids.iter().any(|c| c == &tr.task_id) {
+        return None;
+    }
+    if is_trace_forgotten_for_involved_apps(st, tr.finished_at, None, &tr.involved_apps) {
+        return None;
+    }
+    let app_hit = focused_apps.is_empty()
+        || tr.involved_apps.iter().any(|a| {
+            focused_apps
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(a))
+        });
+    if !app_hit {
+        return None;
+    }
+    seen_ids.insert(tr.task_id.clone());
+    Some(tr)
+}
+
+/// Collects up to 6 eligible sanitized traces for Dreaming (P1-01):
+/// 1. Directly loads unconsumed `dirty_apps[app_key].trace_ids` for `focused_apps` FIRST (newest
+///    first), so a valid dirty trace buried behind >24 newer traces of other apps is ALWAYS found
+///    and consumed on the first pass!
+/// 2. Supplements remaining slots from the 24 most recently modified trace directories.
 fn collect_eligible_traces_for_dreaming(
-    traces_dir: &PathBuf,
+    traces_dir: &Path,
     st: &MemoryState,
     focused_apps: &[String],
 ) -> Vec<crate::memory::learning_trace::LearningTrace> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    // Phase 1: direct targeted lookup of focused dirty apps' recorded trace IDs
+    for app_key in focused_apps {
+        if let Some(marker) = st.dirty_apps.get(app_key) {
+            for tid in marker.trace_ids.iter().rev() {
+                if !is_safe_trace_id_segment(tid)
+                    || seen_ids.contains(tid)
+                    || st.consumed_trace_ids.iter().any(|c| c == tid)
+                {
+                    continue;
+                }
+                let direct_path = traces_dir.join(tid);
+                if let Some(tr) = try_load_eligible_trace(&direct_path, st, focused_apps, &mut seen_ids)
+                {
+                    out.push(tr);
+                    if out.len() >= 6 {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: supplement from the 24 most recent trace directories on disk
     let Ok(entries) = std::fs::read_dir(traces_dir) else {
-        return Vec::new();
+        return out;
     };
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(|e| e.ok())
@@ -884,33 +1008,12 @@ fn collect_eligible_traces_for_dreaming(
         .collect();
     dirs.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut out = Vec::new();
     for (_, path) in dirs.into_iter().take(24) {
-        let Some(tr) = load_sanitized_trace_from_dir(&path) else {
-            continue;
-        };
-        // P1-02: skip already-consumed traces (including traces whose derived experience was deleted)
-        if st.consumed_trace_ids.iter().any(|c| c == &tr.task_id) {
-            continue;
-        }
-        if st.is_trace_forgotten(None, tr.finished_at) {
-            continue;
-        }
-        let app_hit = focused_apps.is_empty()
-            || tr.involved_apps.iter().any(|a| {
-                focused_apps
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(a))
-            });
-        if !app_hit {
-            continue;
-        }
-        if tr.involved_apps.iter().any(|a| st.is_trace_forgotten(Some(a), tr.finished_at)) {
-            continue;
-        }
-        out.push(tr);
-        if out.len() >= 6 {
-            break;
+        if let Some(tr) = try_load_eligible_trace(&path, st, focused_apps, &mut seen_ids) {
+            out.push(tr);
+            if out.len() >= 6 {
+                break;
+            }
         }
     }
     out
@@ -1180,6 +1283,186 @@ mod tests {
             .iter()
             .any(|c| c == "t-valid-outside-scan"));
         assert!(st.dirty_apps.contains_key("AppIoErr"));
+
+        let _ = std::fs::remove_dir_all(&traces_dir);
+    }
+
+    #[test]
+    fn direct_dirty_trace_lookup_finds_25th_trace_and_clears_marker_in_one_pass() {
+        // P1-01 regression: 25 traces on disk where AppTarget's only valid trace is buried at
+        // position #25 behind 24 newer AppOther traces -> Pass 1 MUST directly find, compact,
+        // consume, and clear AppTarget's dirty marker so Pass 2 triggers ZERO redundant Dreaming!
+        let traces_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_dream_25th_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&traces_dir).unwrap();
+
+        let write_trace = |tid: &str, apps: &[&str], finished_at: i64| {
+            let td = traces_dir.join(tid);
+            std::fs::create_dir_all(&td).unwrap();
+            let meta = serde_json::json!({
+                "taskId": tid,
+                "goal": format!("任务 {tid}"),
+                "controllerProvider": "bailian",
+                "controllerModel": "qwen",
+                "controllerProtocol": "ws",
+                "plannerModel": null,
+                "screenWidth": 1920,
+                "screenHeight": 1080,
+                "startedAt": finished_at - 1000,
+                "finishedAt": finished_at,
+                "finalStatus": "completed",
+                "totalSteps": 3,
+                "totalDurationMs": 1000,
+                "totalTokens": 100,
+                "estimatedCostCny": 0.01,
+                "learningEligible": true,
+                "privacyTouched": false,
+                "involvedApps": apps,
+                "memoryUsage": []
+            });
+            std::fs::write(td.join("meta.json"), meta.to_string()).unwrap();
+        };
+
+        // Create target trace FIRST (oldest mtime), then 24 newer traces for AppOther
+        write_trace("t-target-25th", &["AppTarget"], 2000);
+        // Ensure newer traces have strictly >= mtime
+        std::thread::sleep(Duration::from_millis(20));
+        for i in 1..=24 {
+            write_trace(&format!("t-other-{i:02}"), &["AppOther"], 2000 + i as i64 * 10);
+        }
+
+        let now = 10_000_000;
+        let mut st = MemoryState {
+            last_task_ended_at: now - 5 * 60 * 1000,
+            ..Default::default()
+        };
+        st.dirty_apps.insert(
+            "AppTarget".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec!["t-target-25th".to_string()],
+                distinct_signals: vec!["steer".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 2000,
+            },
+        );
+
+        // Pass 1: scheduler selects AppTarget
+        let target_1 = select_auto_dream_target(
+            true,
+            true,
+            false,
+            false,
+            DREAM_IDLE_MIN_MS + 1,
+            now,
+            0.0,
+            20.0,
+            &st,
+        );
+        assert_eq!(target_1.as_deref(), Some("AppTarget"));
+
+        // Direct dirty lookup MUST find the 25th trace despite 24 newer other-app traces
+        let focused = vec!["AppTarget".to_string()];
+        let eligible = collect_eligible_traces_for_dreaming(&traces_dir, &st, &focused);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].task_id, "t-target-25th");
+
+        let compacted = compact_traces_for_dreaming(&eligible);
+        assert_eq!(compacted.included_trace_ids, vec!["t-target-25th"]);
+
+        // Simulate Dreaming noOp completion -> consume included trace + reconcile dirty marker
+        for tid in &compacted.included_trace_ids {
+            st.mark_trace_consumed(tid);
+        }
+        reconcile_dirty_app_after_dreaming(
+            &traces_dir,
+            &mut st,
+            "AppTarget",
+            2000,
+            &compacted.unincluded_apps,
+        );
+        assert!(st.consumed_trace_ids.iter().any(|c| c == "t-target-25th"));
+        assert!(!st.dirty_apps.contains_key("AppTarget"));
+
+        // Pass 2: scheduler MUST NOT pick AppTarget again (0 redundant paid calls!)
+        let target_2 = select_auto_dream_target(
+            true,
+            true,
+            false,
+            false,
+            DREAM_IDLE_MIN_MS + 1,
+            now + 600_000,
+            0.0,
+            20.0,
+            &st,
+        );
+        assert!(target_2.is_none());
+
+        let _ = std::fs::remove_dir_all(&traces_dir);
+    }
+
+    #[test]
+    fn forgotten_cross_app_trace_is_pruned_without_fabricating_consumption() {
+        // P1-01 regression: trace involves [AppA, AppB], user later forgets AppB ->
+        // collect skips it AND reconcile prunes it from AppA's dirty marker WITHOUT fabricating
+        // into consumed_trace_ids!
+        let traces_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_dream_cross_forget_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&traces_dir).unwrap();
+
+        let td = traces_dir.join("t-cross-ab");
+        std::fs::create_dir_all(&td).unwrap();
+        let meta = serde_json::json!({
+            "taskId": "t-cross-ab",
+            "goal": "把 A 内容发到 B",
+            "controllerProvider": "bailian",
+            "controllerModel": "qwen",
+            "controllerProtocol": "ws",
+            "plannerModel": null,
+            "screenWidth": 1920,
+            "screenHeight": 1080,
+            "startedAt": 1000,
+            "finishedAt": 2000,
+            "finalStatus": "completed",
+            "totalSteps": 4,
+            "totalDurationMs": 1000,
+            "totalTokens": 100,
+            "estimatedCostCny": 0.01,
+            "learningEligible": true,
+            "privacyTouched": false,
+            "involvedApps": ["AppA", "AppB"],
+            "memoryUsage": []
+        });
+        std::fs::write(td.join("meta.json"), meta.to_string()).unwrap();
+
+        let mut st = MemoryState::default();
+        st.app_forgotten_before_ts.insert("AppB".to_string(), 3000);
+        st.dirty_apps.insert(
+            "AppA".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec!["t-cross-ab".to_string()],
+                distinct_signals: vec!["steer".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 2000,
+            },
+        );
+
+        let focused = vec!["AppA".to_string()];
+        // Candidate collector respects AppB's forget watermark
+        assert!(collect_eligible_traces_for_dreaming(&traces_dir, &st, &focused).is_empty());
+        // Not a transient IO error (permanently forgotten)
+        assert!(!focused_apps_have_transient_trace_io_error(
+            &traces_dir,
+            &st,
+            &focused
+        ));
+
+        // Reconciler uses the exact same unified forget predicate -> clears AppA cleanly
+        let empty_unincluded = HashSet::new();
+        reconcile_dirty_app_after_dreaming(&traces_dir, &mut st, "AppA", 2000, &empty_unincluded);
+        assert!(!st.dirty_apps.contains_key("AppA"));
+        assert!(!st.consumed_trace_ids.iter().any(|c| c == "t-cross-ab"));
 
         let _ = std::fs::remove_dir_all(&traces_dir);
     }
