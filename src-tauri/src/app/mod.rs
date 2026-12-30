@@ -160,7 +160,7 @@ fn position_pill_top_center(app: &AppHandle) {
         let pill_w = pill
             .outer_size()
             .map(|s| s.width as i32)
-            .unwrap_or(560);
+            .unwrap_or(460);
         let x = primary.x + ((primary.width - pill_w) / 2).max(0);
         let y = primary.y + 24;
         let _ = pill.set_position(PhysicalPosition::new(x, y));
@@ -218,6 +218,7 @@ fn show_overlay_internal(
         }
     }
     let _ = app.emit_to("overlay", "overlay-directive", directive);
+    let _ = app.emit_to("pill", "overlay-directive", directive);
 
     // Ensure Pill stays strictly above Overlay in z-order whenever Pill is open.
     if state.agent.snapshot().command_bar_open {
@@ -234,6 +235,7 @@ fn hide_overlay_locked(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
     state.overlay_generation.fetch_add(1, Ordering::AcqRel);
     let directive = OverlayDirective::inactive_from_config(cfg);
     let _ = app.emit_to("overlay", "overlay-directive", &directive);
+    let _ = app.emit_to("pill", "overlay-directive", &directive);
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.hide();
     }
@@ -515,6 +517,7 @@ pub async fn test_send_input(
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     let (monitor, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
@@ -606,6 +609,7 @@ pub async fn demo_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     let (_m, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
@@ -651,6 +655,7 @@ pub fn trigger_demo_prompt(app: AppHandle, state: State<'_, AppState>) -> Runtim
             cursor_color: "#e11d48".to_string(),
             show_edge_glow: cfg.show_edge_glow,
             show_subtitles: cfg.show_subtitles,
+            subtitle_position: cfg.subtitle_position.clone(),
             opacity: cfg.overlay_opacity,
         };
         let _ = show_overlay_internal(&app, &state, &cfg, &directive);

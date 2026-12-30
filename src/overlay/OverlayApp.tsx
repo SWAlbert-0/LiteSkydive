@@ -37,6 +37,7 @@ export default function OverlayApp() {
     cursorColor: "#2563eb",
     showEdgeGlow: true,
     showSubtitles: true,
+    subtitlePosition: "below_pill",
     opacity: 0.92,
   });
   const [trailRender, setTrailRender] = useState<ActiveTrailRender | null>(null);
@@ -320,21 +321,27 @@ export default function OverlayApp() {
         </div>
       )}
 
-      {directive.showSubtitles && directive.subtitle && (
+      {directive.showSubtitles &&
+        directive.subtitle &&
+        directive.subtitlePosition === "screen_bottom" && (
         <div
           style={{
             position: "fixed",
             bottom: 68,
             left: "50%",
             transform: "translateX(-50%)",
-            padding: "8px 16px",
+            padding: "7px 15px",
             borderRadius: 999,
-            background: "rgba(255, 255, 255, 0.94)",
-            border: "1px solid rgba(0, 0, 0, 0.12)",
-            color: "#111113",
-            fontSize: 13,
+            background:
+              "linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(244, 247, 252, 0.68) 100%)",
+            backdropFilter: "blur(20px) saturate(180%)",
+            WebkitBackdropFilter: "blur(20px) saturate(180%)",
+            border: "1px solid rgba(255, 255, 255, 0.68)",
+            color: "#0f172a",
+            fontSize: 12.5,
             fontWeight: 500,
-            boxShadow: "0 8px 24px rgba(0, 0, 0, 0.14)",
+            boxShadow:
+              "0 8px 24px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.85)",
             display: "flex",
             alignItems: "center",
             gap: 8,

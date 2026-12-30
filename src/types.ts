@@ -32,6 +32,7 @@ export interface AppConfig {
   cursorColor: string;
   showEdgeGlow: boolean;
   showSubtitles: boolean;
+  subtitlePosition?: "below_pill" | "screen_bottom" | string;
   overlayOpacity: number;
   cursorPreviewMode: "sync_parallel" | "visual_lead" | string;
 
@@ -127,6 +128,7 @@ export interface OverlayDirective {
   cursorColor: string;
   showEdgeGlow: boolean;
   showSubtitles: boolean;
+  subtitlePosition?: "below_pill" | "screen_bottom" | string;
   opacity: number;
 }
 

@@ -88,7 +88,13 @@ pub struct OverlayDirective {
     pub cursor_color: String,
     pub show_edge_glow: bool,
     pub show_subtitles: bool,
+    #[serde(default = "default_subtitle_pos")]
+    pub subtitle_position: String,
     pub opacity: f32,
+}
+
+fn default_subtitle_pos() -> String {
+    "below_pill".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +117,7 @@ impl OverlayDirective {
             cursor_color: cfg.cursor_color.clone(),
             show_edge_glow: cfg.show_edge_glow,
             show_subtitles: cfg.show_subtitles,
+            subtitle_position: cfg.subtitle_position.clone(),
             opacity: cfg.overlay_opacity,
         }
     }

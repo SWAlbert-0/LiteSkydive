@@ -1540,8 +1540,8 @@ export default function SettingsApp() {
 
                     <div className="row">
                       <div className="row-info">
-                        <div className="row-title">底部操作字幕</div>
-                        <div className="row-sub">在屏幕底部展示当前步骤与执行意图</div>
+                        <div className="row-title">执行步骤字幕</div>
+                        <div className="row-sub">实时展示当前每一步正在执行的操作与意图</div>
                       </div>
                       <label className="switch">
                         <input
@@ -1552,6 +1552,25 @@ export default function SettingsApp() {
                         <span className="slider" />
                       </label>
                     </div>
+
+                    {config.showSubtitles && (
+                      <div className="row">
+                        <div className="row-info">
+                          <div className="row-title">步骤字幕显示位置</div>
+                          <div className="row-sub">
+                            选择将每一步状态显示在悬浮输入框下方，或固定在屏幕底部
+                          </div>
+                        </div>
+                        <select
+                          className="select compact"
+                          value={config.subtitlePosition || "below_pill"}
+                          onChange={(e) => setField("subtitlePosition", e.target.value)}
+                        >
+                          <option value="below_pill">输入框下方（默认）</option>
+                          <option value="screen_bottom">屏幕底部</option>
+                        </select>
+                      </div>
+                    )}
 
                     <div className="row">
                       <div className="row-info">

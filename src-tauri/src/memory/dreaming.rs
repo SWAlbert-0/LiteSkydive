@@ -86,7 +86,7 @@ pub fn dirty_marker_worth_dreaming(marker: &DirtyAppMarker) -> bool {
 
 /// Spawns the lightweight background Dreaming polling task (every 5 min; 0 CPU / 0 API when no dirty data).
 pub fn spawn_dreaming_scheduler(app: AppHandle) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(DREAM_POLL_INTERVAL_SECS));
         interval.tick().await; // skip immediate startup tick
         loop {

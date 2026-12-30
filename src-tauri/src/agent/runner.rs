@@ -690,6 +690,7 @@ pub async fn run_task(
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     if agent.is_active_task(task_id) {
@@ -3962,6 +3963,7 @@ fn show_high_risk_overlay(
         cursor_color: "#e11d48".to_string(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     show_overlay_ext(app, cfg, &directive).ok().map(|(_, gen)| gen)
@@ -4144,9 +4146,11 @@ fn update_subtitle(app: &AppHandle, cfg: &AppConfig, text: &str) {
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     let _ = app.emit_to("overlay", "overlay-directive", &directive);
+    let _ = app.emit_to("pill", "overlay-directive", &directive);
 }
 
 #[cfg(test)]

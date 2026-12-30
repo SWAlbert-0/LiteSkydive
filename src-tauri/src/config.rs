@@ -49,6 +49,10 @@ pub struct AppConfig {
     pub cursor_color: String,
     pub show_edge_glow: bool,
     pub show_subtitles: bool,
+    /// `"below_pill"` (default: sleek step capsule directly below the floating pill) or
+    /// `"screen_bottom"` (classic pill caption at the bottom of the screen).
+    #[serde(default = "default_subtitle_position")]
+    pub subtitle_position: String,
     pub overlay_opacity: f32,
     /// `"sync_parallel"` (Plan 1: zero-latency single-clock dual-drive) or
     /// `"visual_lead"` (Plan 2: visual trajectory lead-in before physical click).
@@ -72,6 +76,10 @@ pub struct AppConfig {
 
 fn default_cursor_preview_mode() -> String {
     "visual_lead".to_string()
+}
+
+fn default_subtitle_position() -> String {
+    "below_pill".to_string()
 }
 
 impl Default for AppConfig {
@@ -99,6 +107,7 @@ impl Default for AppConfig {
             cursor_color: "#2563eb".to_string(),
             show_edge_glow: true,
             show_subtitles: true,
+            subtitle_position: default_subtitle_position(),
             overlay_opacity: 0.92,
             cursor_preview_mode: default_cursor_preview_mode(),
 

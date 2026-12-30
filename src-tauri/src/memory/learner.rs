@@ -467,7 +467,7 @@ pub fn spawn_post_task_learner(
     trace: LearningTrace,
     has_explicit_memory_intent: bool,
 ) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         if let Err(e) = run_post_task_learner(&app, task_id, &cfg, &trace, has_explicit_memory_intent).await {
             tracing::warn!(task_id = task_id, error = %e, "后台即时学习未提交（不影响原任务结果）");
         }
