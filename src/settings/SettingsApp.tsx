@@ -50,7 +50,7 @@ const PROVIDER_MODEL_PRESETS: Record<string, { controller: string[]; planner: st
   },
   minimax: {
     controller: ["MiniMax-M4"],
-    planner: ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"],
+    planner: ["MiniMax-M4", "MiniMax-M3.1-Flash"],
   },
   volcengine: {
     controller: ["doubao-1-5-ui-tars-250428", "doubao-seed-1-6-vision-250815"],

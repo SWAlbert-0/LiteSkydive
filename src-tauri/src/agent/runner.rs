@@ -1336,6 +1336,31 @@ pub async fn run_task(
                                 Err(SafeCaptureError::PrivacyBlacklist(m)) => {
                                     trigger_privacy_pause!(m);
                                 }
+                                Err(SafeCaptureError::Failed(cap_err)) => {
+                                    awaiting_model = false;
+                                    tracing::warn!(task_id = task_id, error = %cap_err, "采屏受阻（疑似系统 UAC / 安全桌面），暂停并提示用户手动确认");
+                                    update_subtitle(&app, &cfg, "检测到系统安全弹窗（如 UAC），请手动确认后继续…");
+                                    let card_id = uuid::Uuid::new_v4().to_string();
+                                    set_active_prompt!(card_id.clone(), PendingInteraction::ManualPause);
+                                    let card = UserPromptCard {
+                                        id: card_id,
+                                        kind: "manual".to_string(),
+                                        title: "检测到系统安全弹窗（如 UAC）".to_string(),
+                                        detail: format!(
+                                            "Windows 在 UAC 管理员提权弹窗或锁屏桌面期间禁止截屏（{cap_err}）。请先手动确认系统弹窗，完成后点击继续执行。"
+                                        ),
+                                        risk_level: "medium".to_string(),
+                                        options: vec![
+                                            UserPromptOption { id: "stop".to_string(), label: "停止任务".to_string(), style: "secondary".to_string() },
+                                            UserPromptOption { id: "continue".to_string(), label: "已确认，继续执行".to_string(), style: "primary".to_string() },
+                                        ],
+                                    };
+                                    let rt = agent
+                                        .pause_with_prompt(task_id, "manual", card)
+                                        .unwrap_or_else(|| agent.pause_manual(task_id, "检测到系统安全弹窗（如 UAC），请手动确认后继续"));
+                                    show_pill_ext(&app, false);
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                }
                                 Err(_) => {
                                     awaiting_model = false;
                                 }
@@ -3605,6 +3630,33 @@ pub async fn run_task(
                                         trigger_privacy_pause!(m);
                                         continue;
                                     }
+                                    Err(SafeCaptureError::Failed(cap_err)) => {
+                                        let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                        awaiting_model = false;
+                                        tracing::warn!(task_id = task_id, error = %cap_err, "动作后采屏受阻（疑似系统 UAC / 安全桌面），暂停并提示用户手动确认");
+                                        update_subtitle(&app, &cfg, "检测到系统安全弹窗（如 UAC），请手动确认后继续…");
+                                        let card_id = uuid::Uuid::new_v4().to_string();
+                                        set_active_prompt!(card_id.clone(), PendingInteraction::ManualPause);
+                                        let card = UserPromptCard {
+                                            id: card_id,
+                                            kind: "manual".to_string(),
+                                            title: "检测到系统安全弹窗（如 UAC）".to_string(),
+                                            detail: format!(
+                                                "Windows 在 UAC 管理员提权弹窗或锁屏桌面期间禁止截屏（{cap_err}）。请先手动确认系统弹窗，完成后点击继续执行。"
+                                            ),
+                                            risk_level: "medium".to_string(),
+                                            options: vec![
+                                                UserPromptOption { id: "stop".to_string(), label: "停止任务".to_string(), style: "secondary".to_string() },
+                                                UserPromptOption { id: "continue".to_string(), label: "已确认，继续执行".to_string(), style: "primary".to_string() },
+                                            ],
+                                        };
+                                        let rt = agent
+                                            .pause_with_prompt(task_id, "manual", card)
+                                            .unwrap_or_else(|| agent.pause_manual(task_id, "检测到系统安全弹窗（如 UAC），请手动确认后继续"));
+                                        show_pill_ext(&app, false);
+                                        broadcast_runtime_state_ext(&app, &rt);
+                                        continue;
+                                    }
                                     Err(_) => {
                                         let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                         awaiting_model = false;
@@ -3644,6 +3696,31 @@ pub async fn run_task(
                                 }
                                 Err(SafeCaptureError::PrivacyBlacklist(m)) => {
                                     trigger_privacy_pause!(m);
+                                }
+                                Err(SafeCaptureError::Failed(cap_err)) => {
+                                    awaiting_model = false;
+                                    tracing::warn!(task_id = task_id, error = %cap_err, "采屏受阻（疑似系统 UAC / 安全桌面），暂停并提示用户手动确认");
+                                    update_subtitle(&app, &cfg, "检测到系统安全弹窗（如 UAC），请手动确认后继续…");
+                                    let card_id = uuid::Uuid::new_v4().to_string();
+                                    set_active_prompt!(card_id.clone(), PendingInteraction::ManualPause);
+                                    let card = UserPromptCard {
+                                        id: card_id,
+                                        kind: "manual".to_string(),
+                                        title: "检测到系统安全弹窗（如 UAC）".to_string(),
+                                        detail: format!(
+                                            "Windows 在 UAC 管理员提权弹窗或锁屏桌面期间禁止截屏（{cap_err}）。请先手动确认系统弹窗，完成后点击继续执行。"
+                                        ),
+                                        risk_level: "medium".to_string(),
+                                        options: vec![
+                                            UserPromptOption { id: "stop".to_string(), label: "停止任务".to_string(), style: "secondary".to_string() },
+                                            UserPromptOption { id: "continue".to_string(), label: "已确认，继续执行".to_string(), style: "primary".to_string() },
+                                        ],
+                                    };
+                                    let rt = agent
+                                        .pause_with_prompt(task_id, "manual", card)
+                                        .unwrap_or_else(|| agent.pause_manual(task_id, "检测到系统安全弹窗（如 UAC），请手动确认后继续"));
+                                    show_pill_ext(&app, false);
+                                    broadcast_runtime_state_ext(&app, &rt);
                                 }
                                 Err(_) => {
                                     awaiting_model = false;
