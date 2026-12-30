@@ -120,6 +120,16 @@ function formatOriginText(item: {
   return parts.join(" · ");
 }
 
+interface OrganizeProgressEvent {
+  seq: number;
+  stage: string;
+  message: string;
+  ok?: boolean | null;
+}
+
+// Tracks dismissed terminal organize-event sequence across Settings tab switches (P2-02)
+let lastDismissedOrganizeSeq = 0;
+
 export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps) {
   const [section, setSection] = useState<"prefs" | "apps" | "workflows">("prefs");
   const [prefs, setPrefs] = useState<UserPreference[]>([]);
@@ -136,7 +146,7 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   const [busy, setBusy] = useState(true);
   const [organizing, setOrganizing] = useState(false);
   const [organizeProgress, setOrganizeProgress] = useState("");
-  const [organizeError, setOrganizeError] = useState<string | null>(null);
+  const [organizeError, setOrganizeError] = useState<{ seq: number; message: string } | null>(null);
 
   // Header "..." menu & clear confirmation
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
@@ -205,34 +215,60 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   useEffect(() => {
     void refreshAll();
-    // P2-03: sync with any in-flight manual organize when remounting / switching Settings tabs
-    void invoke<{ stage: string; message: string } | null>("get_memory_organize_status")
-      .then((ev) => {
-        if (ev && ev.stage !== "done") {
-          setOrganizing(true);
-          setOrganizeProgress(ev.message || "正在整理记忆…");
-        }
-      })
-      .catch(() => {});
+    let cancelled = false;
+    let unlistenFn: (() => void) | null = null;
 
-    const unlisten = listen<{ stage: string; message: string }>(
-      "memory-organize-progress",
-      (e) => {
-        const payload = e.payload;
-        if (!payload) return;
-        if (payload.stage === "done") {
-          setOrganizing(false);
-          setOrganizeProgress("");
-          void refreshAll(true);
-        } else {
-          setOrganizing(true);
-          setOrganizeError(null);
-          setOrganizeProgress(payload.message || "正在整理记忆…");
+    const applyProgressEvent = (payload: OrganizeProgressEvent | null | undefined, fromSnapshot: boolean) => {
+      if (cancelled || !payload) return;
+      if (payload.stage === "done") {
+        setOrganizing(false);
+        setOrganizeProgress("");
+        if (payload.seq > lastDismissedOrganizeSeq) {
+          if (payload.ok === false && payload.message) {
+            setOrganizeError({ seq: payload.seq, message: payload.message });
+            setStatus("");
+          } else if (payload.ok === true && payload.message && !fromSnapshot) {
+            setStatus(payload.message);
+            setOrganizeError(null);
+          }
         }
+        if (!fromSnapshot) {
+          void refreshAll(true);
+        }
+      } else {
+        setOrganizing(true);
+        setOrganizeError(null);
+        setOrganizeProgress(payload.message || "正在整理记忆…");
       }
-    );
+    };
+
+    // P2-02: register event listener FIRST, then query current snapshot so no terminal `done`
+    // event can slip through the window between snapshot fetch and listener attachment!
+    void (async () => {
+      try {
+        const unlisten = await listen<OrganizeProgressEvent>(
+          "memory-organize-progress",
+          (e) => applyProgressEvent(e.payload, false)
+        );
+        if (cancelled) {
+          unlisten();
+          return;
+        }
+        unlistenFn = unlisten;
+      } catch {
+        // ignore listener error
+      }
+      try {
+        const snap = await invoke<OrganizeProgressEvent | null>("get_memory_organize_status");
+        applyProgressEvent(snap, true);
+      } catch {
+        // ignore snapshot query error
+      }
+    })();
+
     return () => {
-      unlisten.then((fn) => fn());
+      cancelled = true;
+      if (unlistenFn) unlistenFn();
     };
   }, []);
 
@@ -257,12 +293,12 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
         setStatus(res.message);
         setOrganizeError(null);
       } else {
-        setOrganizeError(res.message);
+        setOrganizeError((prev) => ({ seq: prev?.seq ?? 0, message: res.message }));
         setStatus("");
       }
       await refreshAll(true);
     } catch (error) {
-      setOrganizeError(`整理失败：${String(error)}（已有记忆已保留，可重试）`);
+      setOrganizeError({ seq: 0, message: `整理失败：${String(error)}（已有记忆已保留，可重试）` });
       setStatus("");
     } finally {
       setOrganizing(false);
@@ -617,7 +653,7 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
             gap: 10,
           }}
         >
-          <span>{organizeError}</span>
+          <span>{organizeError.message}</span>
           <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
             <button
               type="button"
@@ -631,7 +667,12 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
               type="button"
               className="btn"
               style={{ height: 24, padding: "0 8px", fontSize: 12 }}
-              onClick={() => setOrganizeError(null)}
+              onClick={() => {
+                if (organizeError.seq > lastDismissedOrganizeSeq) {
+                  lastDismissedOrganizeSeq = organizeError.seq;
+                }
+                setOrganizeError(null);
+              }}
             >
               关闭
             </button>

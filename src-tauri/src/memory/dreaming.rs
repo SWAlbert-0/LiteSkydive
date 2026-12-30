@@ -2,7 +2,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -37,7 +37,12 @@ const DREAM_TRACES_CHAR_BUDGET: usize = 6000;
 /// overlapping and colliding on `memory_revision`.
 static DREAM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-/// Live progress snapshot for an in-flight manual organize so Settings UI can resync on remount (P2-03).
+/// Monotonic sequence counter for manual organize status events so a remounted Settings tab
+/// can sync both in-flight progress AND a missed terminal failure result without re-showing
+/// already-dismissed banners (P2-02).
+static ORGANIZE_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Live or last-terminal snapshot for manual organize (P2-02).
 static CURRENT_ORGANIZE_PROGRESS: Mutex<Option<OrganizeProgressEvent>> = Mutex::new(None);
 
 pub fn current_organize_progress() -> Option<OrganizeProgressEvent> {
@@ -46,6 +51,7 @@ pub fn current_organize_progress() -> Option<OrganizeProgressEvent> {
 
 struct DreamInFlightGuard {
     manual_app: Option<AppHandle>,
+    terminal_emitted: bool,
 }
 
 impl DreamInFlightGuard {
@@ -53,21 +59,42 @@ impl DreamInFlightGuard {
         DREAM_IN_FLIGHT
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self { manual_app })
+            .map(|_| Self {
+                manual_app,
+                terminal_emitted: false,
+            })
+    }
+
+    fn finish_manual(&mut self, ok: bool, message: &str) {
+        if let Some(ref app) = self.manual_app {
+            self.terminal_emitted = true;
+            let seq = ORGANIZE_EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            let ev = OrganizeProgressEvent {
+                seq,
+                stage: "done".to_string(),
+                message: message.to_string(),
+                ok: Some(ok),
+            };
+            *CURRENT_ORGANIZE_PROGRESS.lock().unwrap() = Some(ev.clone());
+            let _ = app.emit("memory-organize-progress", ev);
+        }
     }
 }
 
 impl Drop for DreamInFlightGuard {
     fn drop(&mut self) {
-        if let Some(ref app) = self.manual_app {
-            *CURRENT_ORGANIZE_PROGRESS.lock().unwrap() = None;
-            let _ = app.emit(
-                "memory-organize-progress",
-                OrganizeProgressEvent {
+        if !self.terminal_emitted {
+            if let Some(ref app) = self.manual_app {
+                let seq = ORGANIZE_EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+                let ev = OrganizeProgressEvent {
+                    seq,
                     stage: "done".to_string(),
-                    message: String::new(),
-                },
-            );
+                    message: "记忆整理未能完成，已有记忆已保留，请重试".to_string(),
+                    ok: Some(false),
+                };
+                *CURRENT_ORGANIZE_PROGRESS.lock().unwrap() = Some(ev.clone());
+                let _ = app.emit("memory-organize-progress", ev);
+            }
         }
         DREAM_IN_FLIGHT.store(false, Ordering::Release);
     }
@@ -76,8 +103,11 @@ impl Drop for DreamInFlightGuard {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrganizeProgressEvent {
+    pub seq: u64,
     pub stage: String,
     pub message: String,
+    #[serde(default)]
+    pub ok: Option<bool>,
 }
 
 fn emit_organize_progress(
@@ -87,17 +117,41 @@ fn emit_organize_progress(
     message: impl Into<String>,
 ) {
     if is_manual {
+        let seq = ORGANIZE_EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         let ev = OrganizeProgressEvent {
+            seq,
             stage: stage.to_string(),
             message: message.into(),
+            ok: None,
         };
-        if stage == "done" {
-            *CURRENT_ORGANIZE_PROGRESS.lock().unwrap() = None;
-        } else {
-            *CURRENT_ORGANIZE_PROGRESS.lock().unwrap() = Some(ev.clone());
-        }
+        *CURRENT_ORGANIZE_PROGRESS.lock().unwrap() = Some(ev.clone());
         let _ = app.emit("memory-organize-progress", ev);
     }
+}
+
+/// Pure eligibility rule deciding whether a dirty app marker can safely be cleared after
+/// Dreaming (P1-02, P2-01):
+/// 1. Must NOT be in `unincluded_apps` (excluded by the 4-trace / 6000-char prompt budget).
+/// 2. Must NOT have received newer dirty updates since snapshot.
+/// 3. ALL `marker.trace_ids` must already be present in `consumed_trace_ids` (protects apps
+///    whose traces fell outside the 24-dir / 6-trace candidate collection scan!).
+fn should_clear_dirty_app(
+    app_key: &str,
+    marker: &DirtyAppMarker,
+    snap_ts: i64,
+    unincluded_apps: &HashSet<String>,
+    consumed_trace_ids: &[String],
+) -> bool {
+    if unincluded_apps.contains(&app_key.to_ascii_lowercase()) {
+        return false;
+    }
+    if marker.updated_at > snap_ts {
+        return false;
+    }
+    marker
+        .trace_ids
+        .iter()
+        .all(|tid| consumed_trace_ids.iter().any(|c| c == tid))
 }
 
 /// Exact trace evidence set actually included in the Dreaming prompt (P1-02):
@@ -362,7 +416,7 @@ async fn run_dreaming_pass(
     target_app: Option<String>,
     is_manual: bool,
 ) -> Result<OrganizeResult, String> {
-    let Some(_flight_guard) = DreamInFlightGuard::try_acquire(if is_manual {
+    let Some(mut flight_guard) = DreamInFlightGuard::try_acquire(if is_manual {
         Some(app.clone())
     } else {
         None
@@ -373,6 +427,22 @@ async fn run_dreaming_pass(
             message: "已有记忆整理正在进行中，请稍候…".to_string(),
         });
     };
+
+    let res = run_dreaming_pass_inner(app, cfg, agent, target_app, is_manual).await;
+    match &res {
+        Ok(r) => flight_guard.finish_manual(r.ok, &r.message),
+        Err(e) => flight_guard.finish_manual(false, &format!("整理失败：{e}（已有记忆已保留，可重试）")),
+    }
+    res
+}
+
+async fn run_dreaming_pass_inner(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    agent: Arc<AgentController>,
+    target_app: Option<String>,
+    is_manual: bool,
+) -> Result<OrganizeResult, String> {
     let privacy_shield: Arc<AtomicBool> = agent.privacy_shield_flag();
     let gen_before = agent.current_stop_generation();
     let priv_epoch_before = agent.privacy_shield_epoch();
@@ -682,32 +752,35 @@ async fn run_dreaming_pass(
         });
     }
 
-    // P1-02 & P1-07: ONLY mark actually included traces as consumed, and ONLY clear dirty apps
-    // that have no unincluded traces remaining and were unchanged since snapshot!
+    // P1-02, P1-07 & P2-01: mark actually included traces as consumed FIRST, then ONLY clear
+    // dirty apps whose snapshot timestamp is unchanged AND whose recorded trace_ids are ALL
+    // consumed (never dropping apps whose traces fell outside the 24-dir / 6-trace candidate scan!).
     {
         let _g = io_lock().lock().unwrap();
         if let Ok(mut st) = load_memory_state_in(&dir) {
             st.last_dream_at = now_ms();
+            for tid in &compacted.included_trace_ids {
+                st.mark_trace_consumed(tid);
+            }
             for k in &focused_apps {
-                if compacted
-                    .unincluded_apps
-                    .contains(&k.to_ascii_lowercase())
-                {
-                    continue;
-                }
                 if let Some(snap_ts) = dirty_ts_snapshot.get(k) {
-                    let unchanged = st
+                    let can_clear = st
                         .dirty_apps
                         .get(k)
-                        .map(|m| m.updated_at <= *snap_ts)
+                        .map(|m| {
+                            should_clear_dirty_app(
+                                k,
+                                m,
+                                *snap_ts,
+                                &compacted.unincluded_apps,
+                                &st.consumed_trace_ids,
+                            )
+                        })
                         .unwrap_or(false);
-                    if unchanged {
+                    if can_clear {
                         st.dirty_apps.remove(k);
                     }
                 }
-            }
-            for tid in &compacted.included_trace_ids {
-                st.mark_trace_consumed(tid);
             }
             let _ = save_memory_state_in(&dir, &st);
         }
@@ -911,6 +984,37 @@ mod tests {
         let huge_compact = compact_traces_for_dreaming(&huge);
         assert!(huge_compact.text.chars().count() <= DREAM_TRACES_CHAR_BUDGET);
         assert_eq!(huge_compact.included_trace_ids, vec!["t-huge"]);
+
+        // P2-01: dirty app B whose trace fell outside the candidate scan (not in unincluded_apps,
+        // AND not yet in consumed_trace_ids) MUST NOT be prematurely cleared!
+        let marker_a = DirtyAppMarker {
+            trace_ids: vec!["t-0".to_string(), "t-1".to_string()],
+            distinct_signals: vec!["steer".to_string()],
+            has_conflict_or_demoted: true,
+            updated_at: 1000,
+        };
+        let marker_b = DirtyAppMarker {
+            trace_ids: vec!["t-7-outside-scan".to_string()],
+            distinct_signals: vec!["explore".to_string()],
+            has_conflict_or_demoted: true,
+            updated_at: 1000,
+        };
+        let empty_unincluded = HashSet::new();
+        let consumed = vec!["t-0".to_string(), "t-1".to_string()];
+        assert!(should_clear_dirty_app(
+            "AppA",
+            &marker_a,
+            1000,
+            &empty_unincluded,
+            &consumed
+        ));
+        assert!(!should_clear_dirty_app(
+            "AppB",
+            &marker_b,
+            1000,
+            &empty_unincluded,
+            &consumed
+        ));
 
         // Single-flight guard blocks concurrent re-entry and releases on drop
         {

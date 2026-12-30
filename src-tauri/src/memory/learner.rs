@@ -357,6 +357,7 @@ pub async fn handle_natural_language_memory(
         existing_ctx
     );
 
+    let max_daily_cost = cfg.max_daily_cost_cny;
     let outcome = planner::execute_text_role_call_detailed::<NlMemoryReply, _>(
         cfg,
         "nl_memory",
@@ -366,7 +367,7 @@ pub async fn handle_natural_language_memory(
         NL_MEMORY_TIMEOUT_SECS,
         Some(privacy_shield),
         || {
-            // P0-01: enforce privacy epoch & task/revision cancellation before every retry
+            // P0-01 & P1-01: enforce privacy epoch, task/revision cancellation, and daily budget BEFORE every attempt!
             if privacy_shield.load(Ordering::Acquire)
                 || agent.privacy_shield_epoch() != priv_epoch_before
                 || agent.is_task_privacy_touched(task_id)
@@ -375,6 +376,11 @@ pub async fn handle_natural_language_memory(
             }
             if !agent.is_active_task(task_id) || agent.current_revision() != expected_rev {
                 return Some(planner::TextRoleError::Preempted);
+            }
+            if max_daily_cost > 0.0
+                && telemetry::load_usage_stats().today_cost_cny >= max_daily_cost
+            {
+                return Some(planner::TextRoleError::BudgetExceeded);
             }
             None
         },
@@ -545,6 +551,7 @@ async fn run_post_task_learner(
     let agent = state.agent.clone();
     let privacy_shield = agent.privacy_shield_flag();
     let priv_epoch_before = agent.privacy_shield_epoch();
+    let gen_before = agent.current_stop_generation();
     if privacy_shield.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -591,11 +598,18 @@ async fn run_post_task_learner(
         LEARNER_TIMEOUT_SECS,
         Some(&privacy_shield),
         || {
-            // P0-01: enforce privacy epoch, auto_learning toggle, and daily budget BEFORE every retry!
+            // P0-01 & P1-01: enforce privacy epoch, new-task preemption, auto_learning toggle, and daily budget BEFORE every retry!
             if privacy_shield.load(Ordering::Acquire)
                 || agent.privacy_shield_epoch() != priv_epoch_before
             {
                 return Some(planner::TextRoleError::PrivacyShielded);
+            }
+            let rt = agent.snapshot();
+            if rt.active
+                || rt.pending_prompt.is_some()
+                || agent.current_stop_generation() != gen_before
+            {
+                return Some(planner::TextRoleError::Preempted);
             }
             let auto_on = state.config.lock().unwrap().auto_learning;
             if !auto_on && !has_explicit_memory_intent {

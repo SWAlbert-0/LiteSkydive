@@ -111,7 +111,7 @@ impl TextRoleError {
             TextRoleError::PrivacyShielded => "隐私遮蔽已开启，已中止请求".to_string(),
             TextRoleError::Preempted => "任务已启动或设置变更，本次整理已自动让路".to_string(),
             TextRoleError::BudgetExceeded => {
-                "今日费用已达上限，已中止记忆整理（已有记忆已保留）".to_string()
+                "今日费用已达上限，已中止远端记忆调用（已有记忆已保留）".to_string()
             }
             TextRoleError::NotConfigured(msg) => msg.clone(),
             TextRoleError::ConnectTimeout { elapsed_ms, .. } => {
@@ -156,8 +156,48 @@ impl TextRoleError {
     }
 }
 
-/// Strips URL userinfo (`user:pass@`) and query/fragment strings (`?api_key=...`) and scrubs
-/// secrets/paths/emails via `sanitize_free_text` so diagnostic strings never leak credentials (P1-03).
+/// Returns true if an ASCII token looks like an API secret, OAuth/JWT token, or long credential
+/// rather than a legitimate provider error code (e.g. `invalid_api_key`, `model_not_found`, `1004`).
+pub fn looks_like_secret_token(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let secret_prefixes = [
+        "sk-", "pk-", "rk-", "ghp_", "gho_", "ghu_", "ghs_", "akia", "xoxb-", "xoxp-", "aiza",
+        "eyj", "ya29.", "bearer_",
+    ];
+    if secret_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
+    let letter_count = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    // Long numeric sequence (phone / card / numeric key), while allowing short numeric error codes (e.g. 1004)
+    if digit_count >= 8 {
+        return true;
+    }
+    // High-entropy mixed letter+digit token without underscore (e.g. `tok-a1b2c3d4e5f6g7h8`)
+    if s.len() >= 18 && digit_count >= 4 && letter_count >= 4 && !s.contains('_') {
+        return true;
+    }
+    false
+}
+
+/// Strictly allow-lists provider `finish_reason` values before structured logging (P1-02).
+pub fn sanitize_finish_reason(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("stop") => "stop",
+        Some("length") => "length",
+        Some("tool_calls") => "tool_calls",
+        Some("content_filter") => "content_filter",
+        Some("function_call") => "function_call",
+        Some("end_turn") => "end_turn",
+        Some("max_tokens") => "max_tokens",
+        Some("safety") => "safety",
+        Some("recitation") => "recitation",
+        _ => "unknown",
+    }
+}
+
+/// Strips URL userinfo (`user:pass@`), secret-like URL path segments, and query/fragment strings
+/// (`?api_key=...`), and scrubs credentials/paths/emails via `sanitize_free_text` (P1-02, P1-03).
 pub fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 32));
     for token in raw.split_whitespace() {
@@ -175,13 +215,31 @@ pub fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
                     .split(&['?', '#'][..])
                     .next()
                     .unwrap_or(after_scheme);
-                // Strip userinfo (`user:pass@host/...` -> `host/...`)
+                // Strip userinfo (`user:pass@host/...` -> `host/...`) AND secret-like path segments
                 let authority_and_path = match no_query.find('/') {
                     Some(slash) => {
                         let auth = &no_query[..slash];
-                        let path = &no_query[slash..];
+                        let raw_path = &no_query[slash..];
                         let host = auth.rsplit('@').next().unwrap_or(auth);
-                        format!("{host}{path}")
+                        let safe_path: String = raw_path
+                            .split('/')
+                            .map(|seg| {
+                                let seg_l = seg.to_ascii_lowercase();
+                                if seg.is_empty() {
+                                    ""
+                                } else if looks_like_secret_token(seg)
+                                    || seg_l.contains("key=")
+                                    || seg_l.contains("token=")
+                                    || seg_l.contains("secret=")
+                                {
+                                    "<redacted>"
+                                } else {
+                                    seg
+                                }
+                            })
+                            .collect::<Vec<&str>>()
+                            .join("/");
+                        format!("{host}{safe_path}")
                     }
                     None => no_query.rsplit('@').next().unwrap_or(no_query).to_string(),
                 };
@@ -193,12 +251,7 @@ pub fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
         let trimmed_tok = token.trim_matches(|c: char| {
             matches!(c, '(' | ')' | '"' | '\'' | ',' | ';' | '[' | ']' | '{' | '}')
         });
-        let trimmed_lower = trimmed_tok.to_ascii_lowercase();
-        if trimmed_lower.starts_with("sk-")
-            || trimmed_lower.starts_with("ghp_")
-            || trimmed_lower.starts_with("gho_")
-            || trimmed_lower.starts_with("akia")
-        {
+        if looks_like_secret_token(trimmed_tok) {
             cleaned.push_str("<redacted_secret>");
             continue;
         }
@@ -258,6 +311,7 @@ pub fn extract_safe_provider_error_code(raw_body: &str) -> String {
             && s.len() <= 40
             && s.chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            && !looks_like_secret_token(&s)
         {
             return s;
         }
@@ -1024,13 +1078,14 @@ where
             })?;
 
             let usage = extract_usage(&resp_json);
-            let finish_reason = resp_json
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("finish_reason"))
-                .and_then(|r| r.as_str())
-                .unwrap_or("unknown");
+            let finish_reason = sanitize_finish_reason(
+                resp_json
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(|r| r.as_str()),
+            );
             let parsed = extract_assistant_text(&resp_json).and_then(|txt| {
                 let res = parse_planner_json::<T>(&txt);
                 if res.is_none() {
@@ -1384,23 +1439,50 @@ mod tests {
 
     #[test]
     fn diagnostic_and_error_helpers_never_leak_secrets_or_raw_echo() {
-        // R06: URL userinfo, query api_key, Bearer token, quoted sk- key, and raw provider echo
-        let raw_diag = r#"error sending request for url (https://alice:topsecret@api.example.com/v1/chat?api_key=sk-leak999#frag) Bearer tok_live_8888 "sk-secretkey123456""#;
-        let scrubbed = sanitize_diagnostic_text(raw_diag, 200);
+        // R06: URL userinfo, URL path secrets, query api_key, Bearer token, quoted sk- key,
+        // pure ASCII secret error codes, and untrusted finish_reason values
+        let raw_diag = r#"error sending request for url (https://alice:topsecret@api.example.com/v1/sk-pathsecret123456/chat?api_key=sk-leak999#frag) Bearer tok_live_8888 "sk-secretkey123456""#;
+        let scrubbed = sanitize_diagnostic_text(raw_diag, 220);
         assert!(!scrubbed.contains("topsecret"));
         assert!(!scrubbed.contains("alice:"));
+        assert!(!scrubbed.contains("sk-pathsecret123456"));
         assert!(!scrubbed.contains("sk-leak999"));
         assert!(!scrubbed.contains("tok_live_8888"));
         assert!(!scrubbed.contains("sk-secretkey123456"));
-        assert!(scrubbed.contains("https://api.example.com/v1/chat"));
+        assert!(scrubbed.contains("https://api.example.com/v1/<redacted>/chat"));
 
-        // Provider error body echoing user preference / secret MUST NOT pass safe_code filter
+        // Provider error body echoing user preference OR pure ASCII secret token in `code` MUST be rejected
         let echo_body = r#"{"error":{"code":"invalid key sk-abc123","message":"用户偏好：默认保存到 D:\\Private\\客户名单.xlsx"}}"#;
         assert_eq!(extract_safe_provider_error_code(echo_body), "");
-        let err = classify_http_status_error(400, echo_body);
-        let msg = err.user_message("MiniMax-M4");
-        assert!(!msg.contains("客户名单"));
-        assert!(!msg.contains("sk-abc123"));
+
+        let pure_secret_code = r#"{"error":{"code":"sk-test-secret-123456","message":"invalid credential"}}"#;
+        assert_eq!(extract_safe_provider_error_code(pure_secret_code), "");
+        let err_secret = classify_http_status_error(400, pure_secret_code);
+        assert!(!err_secret.user_message("MiniMax-M4").contains("sk-test-secret"));
+
+        assert_eq!(
+            extract_safe_provider_error_code(r#"{"error":{"code":"ghp_AbCdEf1234567890"}}"#),
+            ""
+        );
+        assert_eq!(
+            extract_safe_provider_error_code(r#"{"error":{"code":"eyJhbGciOiJIUzI1NiJ9"}}"#),
+            ""
+        );
+        // Legitimate machine error codes still pass cleanly
+        assert_eq!(
+            extract_safe_provider_error_code(r#"{"error":{"code":"invalid_api_key"}}"#),
+            "invalid_api_key"
+        );
+        assert_eq!(
+            extract_safe_provider_error_code(r#"{"base_resp":{"status_code":1004}}"#),
+            "1004"
+        );
+
+        // finish_reason allow-list rejects arbitrary provider strings
+        assert_eq!(sanitize_finish_reason(Some("stop")), "stop");
+        assert_eq!(sanitize_finish_reason(Some("LENGTH")), "length");
+        assert_eq!(sanitize_finish_reason(Some("sk-secret-echo")), "unknown");
+        assert_eq!(sanitize_finish_reason(None), "unknown");
     }
 
     fn make_mock_planner_config(port: u16) -> AppConfig {
@@ -1444,7 +1526,8 @@ mod tests {
 
     #[tokio::test]
     async fn retry_aborts_when_privacy_epoch_changes_even_if_shield_turned_back_off() {
-        // R01: 503 on attempt 1 + privacy shield briefly toggled on->off (epoch bumped)
+        // R01: 503 on attempt 1 + privacy shield briefly toggled on->off (epoch bumped) MID-BACKOFF
+        // (150ms after 503 is sent, while execute_text_role_call_detailed is sleeping its 600ms retry backoff!)
         let privacy_epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let epoch_cb = privacy_epoch.clone();
         let (port, hits) = spawn_mock_http_server(
@@ -1453,7 +1536,11 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
             ],
             Some(Arc::new(move |_| {
-                epoch_cb.fetch_add(1, Ordering::SeqCst);
+                let ec = epoch_cb.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    ec.fetch_add(1, Ordering::SeqCst);
+                });
             })),
         )
         .await;
@@ -1519,6 +1606,32 @@ mod tests {
 
         assert_eq!(res.unwrap_err(), TextRoleError::Preempted);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_exceeded_aborts_before_sending_any_http_request() {
+        // P1-01: when daily budget is already exhausted, 0 HTTP requests are sent
+        let (port, hits) = spawn_mock_http_server(
+            vec![b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()],
+            None,
+        )
+        .await;
+
+        let cfg = make_mock_planner_config(port);
+        let res = execute_text_role_call_detailed::<VerifyResult, _>(
+            &cfg,
+            "nl_memory",
+            "sys",
+            "usr",
+            256,
+            15,
+            None,
+            || Some(TextRoleError::BudgetExceeded),
+        )
+        .await;
+
+        assert_eq!(res.unwrap_err(), TextRoleError::BudgetExceeded);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

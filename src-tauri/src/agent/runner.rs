@@ -768,42 +768,59 @@ fn classify_finish_policy(
     }
 }
 
-/// Distinguishes whether a goal is an unparsed pure answer-card recolor attempt (vs a normal
-/// desktop task or screen inquiry) so unapplied `font_color` never overwrites real task feedback
-/// or `blocked` handoff messages (P1-04).
+/// Distinguishes whether a goal explicitly targets LiteSkydive's Answer Card for an unparsed
+/// pure recolor attempt (P1-03): requires an explicit Answer-Card subject (`回答框` / `显示框` /
+/// `回答字体` / `回答的字`) so desktop formatting goals like `"把 Word 第一段字体改成绿色"` are
+/// NEVER mistaken for an Answer Card recolor failure!
 fn looks_like_unparsed_recolor_attempt(goal: &str) -> bool {
     let s = goal.trim();
     if s.is_empty() || looks_like_desktop_action_goal(s) || looks_like_inquiry_goal(s) {
         return false;
     }
-    let has_color_subject = ["回答框", "显示框", "字体", "字色", "颜色"]
-        .iter()
-        .any(|k| s.contains(k));
+    let has_explicit_answer_card_subject = [
+        "回答框",
+        "显示框",
+        "回答字体",
+        "回答的字",
+        "回答字色",
+        "回答颜色",
+    ]
+    .iter()
+    .any(|k| s.contains(k));
     let has_change_cue = ["改", "换", "变", "设", "调", "恢复", "切换", "弄", "成", "用", "#"]
         .iter()
         .any(|k| s.contains(k));
-    has_color_subject && has_change_cue
+    has_explicit_answer_card_subject && has_change_cue
 }
 
 /// Guards against false "color changed" completions when a model returns `font_color` in `finish`
-/// but engineering did not apply it (P1-04):
+/// but engineering did not apply it (P1-04 / P1-03):
 /// - `status == "blocked"` ALWAYS preserves `base_summary` verbatim (never hides login/handoff prompt).
-/// - Pure unparsed recolor goals replace false "已改色" with honest guidance.
-/// - Normal desktop tasks / unverified warnings preserve `base_summary` and only append a note.
+/// - ONLY explicit Answer-Card unparsed recolor goals replace false "已改色" with honest guidance.
+/// - Normal desktop tasks (including `"把 Word 第一段字体改成绿色"`) preserve `base_summary` and
+///   only append `"（未应用附加字体颜色变更）"`.
+/// - When `verified == false`, the unverified warning is ALWAYS appended AFTER recolor guarding so
+///   it can NEVER be overwritten!
 fn guard_unapplied_font_color_summary(
     status: &str,
     goal: &str,
     base_summary: &str,
     applied_color: bool,
     proposed_font_color: Option<&str>,
+    verified: bool,
 ) -> String {
-    if applied_color || proposed_font_color.is_none() || status == "blocked" {
-        return base_summary.to_string();
-    }
-    if looks_like_unparsed_recolor_attempt(goal) {
+    let core = if applied_color || proposed_font_color.is_none() || status == "blocked" {
+        base_summary.to_string()
+    } else if looks_like_unparsed_recolor_attempt(goal) {
         "未能确认改色指令，未修改回答框字体颜色；请输入如「把回答框字体改成绿色」".to_string()
     } else {
         format!("{base_summary}（未应用附加字体颜色变更）")
+    };
+
+    if !verified && status == "completed" {
+        format!("{core}（复核服务暂不可用，按主控结果结束，请核对）")
+    } else {
+        core
     }
 }
 
@@ -3139,6 +3156,7 @@ pub async fn run_task(
                                         &summary,
                                         finish_policy.open_answer_card,
                                         font_color.as_deref(),
+                                        true,
                                     );
                                     trace.record_step(
                                         step_num + 1,
@@ -3346,17 +3364,13 @@ pub async fn run_task(
                                     last_verify_reject_reason.as_deref(),
                                 ) {
                                     VerifyDecision::Accept { verified } => {
-                                        let base_summary = if verified {
-                                            summary.clone()
-                                        } else {
-                                            format!("{summary}（复核服务暂不可用，按主控结果结束，请核对）")
-                                        };
                                         let final_summary = guard_unapplied_font_color_summary(
                                             "completed",
                                             &goal,
-                                            &base_summary,
+                                            &summary,
                                             false,
                                             font_color.as_deref(),
+                                            verified,
                                         );
                                         final_outcome = "completed";
                                         trace.record_step(
@@ -5304,6 +5318,7 @@ mod tests {
             "已把回答框字体改成绿色",
             false,
             Some("#10b981"),
+            true,
         )
         .contains("未能确认改色指令"));
         assert_eq!(
@@ -5313,11 +5328,12 @@ mod tests {
                 "已改为绿色",
                 true,
                 Some("#10b981"),
+                true,
             ),
             "已改为绿色"
         );
         assert_eq!(
-            guard_unapplied_font_color_summary("completed", "随便问问", "回答内容", false, None),
+            guard_unapplied_font_color_summary("completed", "随便问问", "回答内容", false, None, true),
             "回答内容"
         );
         // When card is closed, generic "把字体改成白色" must NOT fire (could be Word/PPT!)
@@ -5589,30 +5605,37 @@ mod tests {
             "需要你亲自输入账号密码完成登录",
             false,
             Some("#ffffff"),
+            true,
         );
         assert_eq!(blocked, "需要你亲自输入账号密码完成登录");
 
-        // R08-2: normal desktop task with unverified warning MUST keep original summary + warning
-        let desktop = guard_unapplied_font_color_summary(
+        // R08-2: desktop formatting task (like Word font color) + unverified warning MUST keep
+        // BOTH original summary AND unverified warning (never overwritten by Answer Card guidance!)
+        let word_task = guard_unapplied_font_color_summary(
             "completed",
-            "打开计算器算 128 乘以 36",
-            "已算出 4608（复核服务暂不可用，按主控结果结束，请核对）",
+            "把 Word 第一段字体改成绿色",
+            "已将第一段字体修改为绿色",
             false,
             Some("#10b981"),
+            false,
         );
-        assert!(desktop.contains("已算出 4608"));
-        assert!(desktop.contains("复核服务暂不可用"));
-        assert!(desktop.contains("未应用附加字体颜色变更"));
+        assert!(word_task.contains("已将第一段字体修改为绿色"));
+        assert!(word_task.contains("复核服务暂不可用"));
+        assert!(word_task.contains("未应用附加字体颜色变更"));
+        assert!(!word_task.contains("未能确认改色指令"));
 
-        // R08-3: pure unparsed recolor attempt replaces false "已改色" with honest guidance
+        // R08-3: explicit Answer-Card unparsed recolor attempt replaces false "已改色" with honest
+        // guidance AND STILL preserves unverified warning when verified == false!
         let unparsed_recolor = guard_unapplied_font_color_summary(
             "completed",
             "把那个回答框的字色弄绿一点",
             "已把回答框字体改成绿色",
             false,
             Some("#10b981"),
+            false,
         );
         assert!(unparsed_recolor.contains("未能确认改色指令"));
+        assert!(unparsed_recolor.contains("复核服务暂不可用"));
         assert!(!unparsed_recolor.contains("已把回答框字体改成绿色"));
 
         // R08-4: when color WAS actually applied, base summary stays untouched
@@ -5622,6 +5645,7 @@ mod tests {
             "已将回答框字体改成白色",
             true,
             Some("#ffffff"),
+            true,
         );
         assert_eq!(applied, "已将回答框字体改成白色");
     }
