@@ -29,11 +29,11 @@
   - 三级分层召回（主控 `≤ 600` 字、Planner 深度上下文）、自然语言主动管理（记住/修改/遗忘/查询）、异步 `Learner` 即时学与空闲/手动 `Dreaming` 离线整理；
   - 严格隐私禁学（每任务独立 `Arc<AtomicBool>` + 仅 `finalize` 后才允许 `learning_eligible`）、出站自由文本全量脱敏、Revision + ForgetEpoch 并发防复活；
   - Skydive 紧凑磨砂玻璃悬浮条（`440×42px`，原生窗口动态伸缩 `58/94/196px` 消除点击遮挡）、可配置步骤字幕位置、三标签页极简记忆 UI 与分角色用量明细；两轮 GPT 6.3 复审收口通过（63 tests）。
-- **M5 开发中（当前分支 `feat/m5-duplex-polish`）**：
-  - 接入面壁 `MiniCPM-o` (`fc_duplex`) 全双工实时流适配器（`src-tauri/src/model/minicpm_duplex.rs`，实机连通 `MiniCPM-o-5.5`）；
-  - 接入通用 OpenAI 兼容 HTTP VLM 适配器（`src-tauri/src/model/http_vlm.rs`，支持 `MiniCPM-V` / `doubao` / `glm-4.6v` / `Ollama` 等）；
-  - 新增本地 Trace 基准对比工具（`src-tauri/examples/trace_bench.rs`）与 `MiniCPM-o` 端到端协议探针（`src-tauri/examples/minicpm_probe.rs`）；
-  - 预留 V2 引导模式与实时语音扩展接口（`src-tauri/src/model/extensions.rs`）；完善 Windows NSIS 简体中文单安装包配置。
+- **M5 已完成**：Git 标签 `milestone-m5`，已合入 `main`。
+  - 接入面壁 `MiniCPM-o` (`fc_duplex`) 全双工实时流适配器（`src-tauri/src/model/minicpm_duplex.rs`，按官方 `o5_5` 规范实现 64KB float32 静音、固定画布 `≤120KB`、`max_slice_nums: 4`、`input_id` 关联、`response.unit.committed` 单次结算、方案 B 隔离同 Revision 预生成工具、严格跨 Revision 栅栏、逐帧隐私检查与 `minicpm_wire` 日志）；
+  - 接入通用 OpenAI 兼容 HTTP VLM 适配器（`src-tauri/src/model/http_vlm.rs`，支持 `MiniCPM-V` / `doubao` / `glm-4.6v` / `Ollama` 等，具备 `finish_reason` 截断禁执、事务式 `candidate_history`、无竞态取消与本地回环免代理）；
+  - 三路协议自动路由（`qwen-omni-realtime-ws` / `minicpm-o-fc-duplex` / `openai-http-vlm`）、本地 Trace 基准对比工具（`src-tauri/examples/trace_bench.rs`）、脱敏合成图探针（`src-tauri/examples/minicpm_probe.rs`）；
+  - 预留 V2 引导模式与实时语音扩展接口（`src-tauri/src/model/extensions.rs`）；完善 Windows NSIS 简体中文单安装包配置；通过 GPT 6.3 终审 **Approve** 与实机验收（84 tests，0 warning）。
 
 ---
 
@@ -89,4 +89,4 @@
 - **原协作约定**：模式 A（主写 + GPT 6.3 独立审查官）。本会话原为主写，**现将会话主写职责整体移交给 Antigravity**。
 - **接下来推进节奏（单一写入者原则）**：
   1. 保持单一写入者（Antigravity 编码实现，GPT 6.3 只读审查 `git diff`）；
-  2. 已完成 M4 并合入 `main`（`milestone-m4`）；当前在 `feat/m5-duplex-polish` 分支完成 M5 全部代码实现与实机协议验证，待实机体验与（可选）GPT 6.3 审查后合入 `main` 并打 `milestone-m5` 标签。
+  2. **V1 全部里程碑（M1–M5）已开发、独立审查并封板合入 `main`**（`milestone-m1` ~ `milestone-m5`）；后续 V2 扩展（引导模式 Guide Mode、实时语音 / 麦克风 / VAD / TTS）可基于 `src-tauri/src/model/extensions.rs` 预留边界继续演进。
