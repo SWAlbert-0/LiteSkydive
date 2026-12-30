@@ -70,6 +70,12 @@ pub enum Action {
     Finish {
         status: String,
         summary: String,
+        #[serde(default)]
+        display_mode: Option<String>,
+        #[serde(default)]
+        font_color: Option<String>,
+        #[serde(default)]
+        keep_content: bool,
     },
     ConsultPlanner {
         question: String,

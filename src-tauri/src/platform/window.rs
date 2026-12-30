@@ -155,6 +155,41 @@ pub fn start_native_drag(_hwnd_raw: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// Starts native Win32 edge/corner resizing for frameless transparent windows (e.g. Answer Card).
+#[cfg(windows)]
+pub fn start_native_resize(hwnd_raw: isize, direction: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT, WM_NCLBUTTONDOWN,
+    };
+
+    let hit = match direction.trim().to_ascii_lowercase().as_str() {
+        "n" | "north" | "top" => HTTOP,
+        "s" | "south" | "bottom" => HTBOTTOM,
+        "w" | "west" | "left" => HTLEFT,
+        "e" | "east" | "right" => HTRIGHT,
+        "nw" | "northwest" | "top-left" => HTTOPLEFT,
+        "ne" | "northeast" | "top-right" => HTTOPRIGHT,
+        "sw" | "southwest" | "bottom-left" => HTBOTTOMLEFT,
+        "se" | "southeast" | "bottom-right" => HTBOTTOMRIGHT,
+        other => return Err(format!("不支持的缩放方向: {other}")),
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(hit as usize), LPARAM(0));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn start_native_resize(_hwnd_raw: isize, _direction: &str) -> Result<(), String> {
+    Ok(())
+}
+
 /// Reads a window's physical bounding rectangle.
 #[cfg(windows)]
 pub fn get_window_rect(hwnd_raw: isize) -> Option<WindowRect> {

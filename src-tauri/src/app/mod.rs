@@ -1,6 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -25,6 +26,30 @@ use crate::platform::privilege;
 use crate::platform::window;
 use crate::telemetry::{self, UsageStatsSnapshot};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerCardPayload {
+    pub visible: bool,
+    pub title: String,
+    pub content: String,
+    pub font_color: String,
+    pub bg_mode: String,
+    pub updated_at: u64,
+}
+
+impl AnswerCardPayload {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            visible: false,
+            title: String::new(),
+            content: String::new(),
+            font_color: cfg.answer_font_color.clone(),
+            bg_mode: cfg.answer_bg_mode.clone(),
+            updated_at: 0,
+        }
+    }
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub agent: Arc<AgentController>,
@@ -36,6 +61,8 @@ pub struct AppState {
     pub last_broadcast_revision: AtomicU64,
     pub active_runner_tx: Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
     pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    pub answer_card: Mutex<AnswerCardPayload>,
+    pub answer_positioned: AtomicBool,
 }
 
 fn send_runner_cmd(state: &AppState, cmd: RunnerCommand) {
@@ -73,6 +100,130 @@ pub fn hide_overlay_ext(app: &AppHandle, cfg: &AppConfig) {
 pub fn hide_overlay_if_gen_ext(app: &AppHandle, cfg: &AppConfig, expected_gen: u64) {
     let state = app.state::<AppState>();
     hide_overlay_if_generation(app, &state, cfg, expected_gen);
+}
+
+pub fn is_answer_card_visible_ext(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let visible = state.answer_card.lock().unwrap().visible;
+    visible
+}
+
+/// Shows or updates the ultra-minimal on-screen Answer Card (strictly for inquiry/Q&A
+/// responses or AI-driven font color changes).
+/// - When `font_color_override` is valid, persists it into `AppConfig.answer_font_color` and
+///   emits `"config-updated"` so Settings stays synchronized.
+/// - When `keep_content` is true and existing content is present, preserves the displayed answer
+///   text while applying the new color.
+pub fn show_answer_card_ext(
+    app: &AppHandle,
+    title: &str,
+    content: &str,
+    font_color_override: Option<&str>,
+    keep_content: bool,
+) {
+    let state = app.state::<AppState>();
+    let sanitized_override = font_color_override.and_then(config::sanitize_answer_color);
+
+    let (cfg_snapshot, cfg_changed) = {
+        let mut cfg = state.config.lock().unwrap();
+        let mut changed = false;
+        if let Some(ref color) = sanitized_override {
+            if cfg.answer_font_color != *color {
+                cfg.answer_font_color = color.clone();
+                if let Err(e) = config::save_config(&cfg) {
+                    tracing::warn!("持久化回答框字体颜色失败: {e}");
+                }
+                changed = true;
+            }
+        }
+        (cfg.clone(), changed)
+    };
+    if cfg_changed {
+        let _ = app.emit("config-updated", &cfg_snapshot);
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        let preserve = keep_content && !card.content.trim().is_empty();
+        if !preserve {
+            card.title = title.trim().to_string();
+            card.content = content.trim().to_string();
+        }
+        card.visible = true;
+        card.font_color = cfg_snapshot.answer_font_color.clone();
+        card.bg_mode = cfg_snapshot.answer_bg_mode.clone();
+        card.updated_at = now_ms;
+        card.clone()
+    };
+
+    if let Some(ans) = app.get_webview_window("answer") {
+        // Position neatly below the floating pill on first show; preserve user's custom drag/resize afterwards.
+        if !state.answer_positioned.swap(true, Ordering::AcqRel) {
+            position_answer_below_pill(app, &ans);
+        }
+        if let Some(hwnd) = hwnd_of(&ans) {
+            let _ = window::set_exclude_from_capture(hwnd, cfg_snapshot.exclude_overlay_from_capture);
+            window::show_window_topmost_no_activate(hwnd);
+        } else {
+            let _ = ans.show();
+        }
+    }
+    let _ = app.emit_to("answer", "answer-card", &payload);
+}
+
+fn monitor_containing_point(x: i32, y: i32) -> Option<MonitorInfo> {
+    let monitors = capture::list_monitors();
+    monitors
+        .iter()
+        .find(|m| x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height)
+        .cloned()
+        .or_else(|| capture::resolve_monitor("primary").ok())
+}
+
+fn position_answer_below_pill(app: &AppHandle, ans: &tauri::WebviewWindow) {
+    let ans_size = ans
+        .outer_size()
+        .unwrap_or(PhysicalSize::new(440, 220));
+    let ans_w = ans_size.width as i32;
+    let ans_h = ans_size.height as i32;
+
+    let (mut x, mut y, monitor) = if let Some(pill) = app.get_webview_window("pill") {
+        if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+            let cx = pos.x + (size.width as i32) / 2;
+            let cy = pos.y + (size.height as i32) / 2;
+            let m = monitor_containing_point(cx, cy);
+            (cx - ans_w / 2, pos.y + (size.height as i32) + 10, m)
+        } else {
+            let m = capture::resolve_monitor("primary").ok();
+            let (dx, dy) = m
+                .as_ref()
+                .map(|m| (m.x + (m.width - ans_w) / 2, m.y + 96))
+                .unwrap_or((200, 96));
+            (dx, dy, m)
+        }
+    } else {
+        let m = capture::resolve_monitor("primary").ok();
+        let (dx, dy) = m
+            .as_ref()
+            .map(|m| (m.x + (m.width - ans_w) / 2, m.y + 96))
+            .unwrap_or((200, 96));
+        (dx, dy, m)
+    };
+
+    if let Some(m) = monitor {
+        let min_x = m.x + 12;
+        let max_x = (m.x + m.width - ans_w - 12).max(min_x);
+        let min_y = m.y + 12;
+        let max_y = (m.y + m.height - ans_h - 60).max(min_y);
+        x = x.clamp(min_x, max_x);
+        y = y.clamp(min_y, max_y);
+    }
+    let _ = ans.set_position(PhysicalPosition::new(x, y));
 }
 
 #[cfg(windows)]
@@ -131,7 +282,7 @@ fn broadcast_runtime_state(app: &AppHandle, state: &AppState, rt: &RuntimeState)
 }
 
 fn apply_window_capture_exclusion(app: &AppHandle, exclude: bool) {
-    for label in ["pill", "overlay"] {
+    for label in ["pill", "overlay", "answer"] {
         if let Some(win) = app.get_webview_window(label) {
             if let Some(hwnd) = hwnd_of(&win) {
                 if let Err(e) = window::set_exclude_from_capture(hwnd, exclude) {
@@ -268,8 +419,9 @@ pub fn get_config(state: State<'_, AppState>) -> AppConfig {
 pub fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    new_config: AppConfig,
+    mut new_config: AppConfig,
 ) -> Result<(), String> {
+    config::normalize_ui_fields(&mut new_config);
     config::save_config(&new_config)?;
     state
         .hooks
@@ -283,7 +435,18 @@ pub fn save_config(
     apply_window_capture_exclusion(&app, new_config.exclude_overlay_from_capture);
     let _ = align_overlay_to_monitor(&app, &new_config.capture_monitor);
 
-    *state.config.lock().unwrap() = new_config;
+    // Sync live Answer Card font color / background mode immediately if open
+    let updated_card = {
+        let mut card = state.answer_card.lock().unwrap();
+        card.font_color = new_config.answer_font_color.clone();
+        card.bg_mode = new_config.answer_bg_mode.clone();
+        card.clone()
+    };
+    *state.config.lock().unwrap() = new_config.clone();
+    let _ = app.emit("config-updated", &new_config);
+    if updated_card.visible {
+        let _ = app.emit_to("answer", "answer-card", &updated_card);
+    }
     Ok(())
 }
 
@@ -355,17 +518,128 @@ pub fn start_pill_drag(app: AppHandle) -> Result<(), String> {
     window::start_native_drag(hwnd)
 }
 
-/// Dynamically shrinks/expands the transparent Pill window to fit its exact visible content
-/// (pill only = 58px, pill + step subtitle = 96px, pill + prompt card = 196px) so transparent
-/// regions below the pill NEVER swallow desktop mouse clicks.
+/// Dynamically shrinks/expands the transparent Pill window in both width and height to fit
+/// its exact visible content while preserving horizontal center anchor (clamped inside monitor bounds)
+/// so transparent regions never swallow desktop mouse clicks.
 #[tauri::command]
-pub fn set_pill_height(app: AppHandle, height: u32) -> Result<(), String> {
-    let clamped = height.clamp(54, 240);
+pub fn set_pill_bounds(app: AppHandle, width: u32, height: u32) -> Result<(), String> {
+    let clamped_w = width.clamp(config::PILL_MIN_WIDTH, config::PILL_HARD_MAX_WIDTH + 20);
+    let clamped_h = height.clamp(54, 340);
     if let Some(pill) = app.get_webview_window("pill") {
-        pill.set_size(LogicalSize::new(460.0, clamped as f64))
-            .map_err(|e| format!("调整悬浮条高度失败: {e}"))?;
+        let scale = pill.scale_factor().unwrap_or(1.0);
+        let old_pos = pill.outer_position().ok();
+        let old_size = pill.outer_size().ok();
+        let new_phys_w = (clamped_w as f64 * scale).round() as i32;
+        let new_phys_h = (clamped_h as f64 * scale).round() as i32;
+
+        if let Some(sz) = old_size {
+            if (sz.width as i32 - new_phys_w).abs() <= 1
+                && (sz.height as i32 - new_phys_h).abs() <= 1
+            {
+                return Ok(());
+            }
+        }
+
+        pill.set_size(LogicalSize::new(clamped_w as f64, clamped_h as f64))
+            .map_err(|e| format!("调整悬浮条尺寸失败: {e}"))?;
+
+        if let (Some(pos), Some(sz)) = (old_pos, old_size) {
+            if (sz.width as i32 - new_phys_w).abs() > 1 {
+                let center_x = pos.x + (sz.width as i32) / 2;
+                let center_y = pos.y + (sz.height as i32) / 2;
+                let mut new_x = center_x - new_phys_w / 2;
+                if let Some(mon) = monitor_containing_point(center_x, center_y) {
+                    let min_x = mon.x + 8;
+                    let max_x = (mon.x + mon.width - new_phys_w - 8).max(min_x);
+                    new_x = new_x.clamp(min_x, max_x);
+                }
+                let _ = pill.set_position(PhysicalPosition::new(new_x, pos.y));
+            }
+        }
     }
     Ok(())
+}
+
+/// Legacy single-axis height helper (kept for compatibility; preserves current pill width).
+#[tauri::command]
+pub fn set_pill_height(app: AppHandle, height: u32) -> Result<(), String> {
+    let cur_w = app
+        .get_webview_window("pill")
+        .and_then(|p| {
+            let scale = p.scale_factor().ok()?;
+            let sz = p.outer_size().ok()?;
+            Some((sz.width as f64 / scale).round() as u32)
+        })
+        .unwrap_or(config::PILL_MIN_WIDTH);
+    set_pill_bounds(app, cur_w, height)
+}
+
+#[tauri::command]
+pub fn get_answer_card(state: State<'_, AppState>) -> AnswerCardPayload {
+    state.answer_card.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn hide_answer_card(app: AppHandle, state: State<'_, AppState>) {
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        card.visible = false;
+        card.clone()
+    };
+    if let Some(ans) = app.get_webview_window("answer") {
+        let _ = ans.hide();
+    }
+    let _ = app.emit_to("answer", "answer-card", &payload);
+}
+
+#[tauri::command]
+pub fn set_answer_bg_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<AnswerCardPayload, String> {
+    let normalized = config::normalize_answer_bg_mode(&mode);
+    let updated_cfg = {
+        let mut cfg = state.config.lock().unwrap();
+        let mut next = cfg.clone();
+        next.answer_bg_mode = normalized.clone();
+        config::save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        card.bg_mode = normalized;
+        card.clone()
+    };
+    let _ = app.emit("config-updated", &updated_cfg);
+    let _ = app.emit_to("answer", "answer-card", &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn start_answer_drag(app: AppHandle) -> Result<(), String> {
+    let ans = app
+        .get_webview_window("answer")
+        .ok_or_else(|| "回答框窗口未就绪".to_string())?;
+    let hwnd = hwnd_of(&ans).ok_or_else(|| "无法获取回答框窗口句柄".to_string())?;
+    window::start_native_drag(hwnd)
+}
+
+#[tauri::command]
+pub fn start_answer_resize(app: AppHandle, direction: String) -> Result<(), String> {
+    let ans = app
+        .get_webview_window("answer")
+        .ok_or_else(|| "回答框窗口未就绪".to_string())?;
+    let hwnd = hwnd_of(&ans).ok_or_else(|| "无法获取回答框窗口句柄".to_string())?;
+    window::start_native_resize(hwnd, &direction)
+}
+
+#[tauri::command]
+pub fn notify_theme_changed(app: AppHandle, dark: bool) {
+    let theme = if dark { "dark" } else { "light" };
+    let _ = app.emit_to("answer", "theme-changed", theme);
+    let _ = app.emit_to("pill", "theme-changed", theme);
 }
 
 #[tauri::command]
@@ -893,6 +1167,8 @@ pub fn run() {
         last_broadcast_revision: AtomicU64::new(0),
         active_runner_tx: Mutex::new(None),
         privacy_tray_item: Mutex::new(None),
+        answer_card: Mutex::new(AnswerCardPayload::from_config(&cfg)),
+        answer_positioned: AtomicBool::new(false),
     };
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -924,6 +1200,11 @@ pub fn run() {
             }
             if let Some(pill) = app.get_webview_window("pill") {
                 if let Some(hwnd) = hwnd_of(&pill) {
+                    window::set_pill_tool_style(hwnd);
+                }
+            }
+            if let Some(ans) = app.get_webview_window("answer") {
+                if let Some(hwnd) = hwnd_of(&ans) {
                     window::set_pill_tool_style(hwnd);
                 }
             }
@@ -1122,6 +1403,10 @@ pub fn run() {
                         let cfg = state.config.lock().unwrap().clone();
                         hide_overlay_internal(app, &state, &cfg);
                     }
+                    "answer" => {
+                        let mut card = state.answer_card.lock().unwrap();
+                        card.visible = false;
+                    }
                     _ => {}
                 }
             }
@@ -1136,6 +1421,13 @@ pub fn run() {
             hide_command_bar,
             start_pill_drag,
             set_pill_height,
+            set_pill_bounds,
+            get_answer_card,
+            hide_answer_card,
+            set_answer_bg_mode,
+            start_answer_drag,
+            start_answer_resize,
+            notify_theme_changed,
             submit_task,
             set_user_typing_pause,
             resume_task,

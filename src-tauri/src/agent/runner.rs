@@ -20,7 +20,8 @@ use crate::agent::{
     UserPromptCard, UserPromptOption,
 };
 use crate::app::{
-    broadcast_runtime_state_ext, hide_overlay_if_gen_ext, show_overlay_ext, show_pill_ext, AppState,
+    broadcast_runtime_state_ext, hide_overlay_if_gen_ext, is_answer_card_visible_ext,
+    show_answer_card_ext, show_overlay_ext, show_pill_ext, AppState,
 };
 use crate::config::AppConfig;
 use crate::memory;
@@ -473,6 +474,118 @@ fn pill_hwnd_of(app: &AppHandle) -> Option<isize> {
     })
 }
 
+/// Detects a pure, unambiguous natural-language request to change the on-screen Answer Card's
+/// font color (e.g. "把字体改成白色", "换成蓝色字体", "回答字体改回默认黑色", "字体颜色改为 #2563eb").
+/// Returns `None` for compound tasks (e.g. "用红色字体解释这个报错" or "在 Word 里把字体改成蓝色")
+/// so those go through the visual model normally.
+fn parse_pure_answer_color_command(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 36 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Reject desktop app operations or compound inquiry questions
+    let non_pure_cues = [
+        "打开", "点击", "关闭", "保存", "发送", "输入", "搜索", "看看", "解释", "翻译", "总结",
+        "告诉", "什么", "为什么", "怎么", "哪", "word", "excel", "ppt", "vscode", "记事本",
+        "文档", "表格", "标题", "网页", "浏览器", "?", "？",
+    ];
+    if non_pure_cues.iter().any(|c| lower.contains(c)) {
+        return None;
+    }
+
+    let mentions_font = [
+        "字体", "文字颜色", "字色", "字颜色", "回答框", "显示框", "回答颜色", "font color",
+        "text color",
+    ]
+    .iter()
+    .any(|c| lower.contains(c));
+    let mentions_change = [
+        "改", "换", "变", "设", "调", "恢复", "切", "set", "change", "use",
+    ]
+    .iter()
+    .any(|c| lower.contains(c));
+    if !mentions_font || !mentions_change {
+        return None;
+    }
+
+    // 1. Explicit hex code (e.g. "#2563eb" or "#fff")
+    if let Some(idx) = trimmed.find('#') {
+        let rest = &trimmed[idx..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| *c == '#' || c.is_ascii_hexdigit())
+            .collect();
+        if let Some(hex) = crate::config::sanitize_answer_color(&token) {
+            return Some((hex.clone(), hex));
+        }
+    }
+
+    // 2. Standard Chinese / English color keywords
+    let color_table: &[(&[&str], &str, &str)] = &[
+        (&["墨黑", "默认黑", "默认色", "默认", "纯黑", "黑色", "黑", "black"], "#0f172a", "墨黑色"),
+        (&["纯白", "白色", "白", "white"], "#ffffff", "白色"),
+        (&["天蓝", "深蓝", "科技蓝", "蓝色", "蓝", "blue"], "#2563eb", "蓝色"),
+        (&["珊瑚红", "深红", "红色", "红", "red"], "#dc2626", "红色"),
+        (&["翡翠绿", "翠绿", "绿色", "绿", "green"], "#16a34a", "绿色"),
+        (&["琥珀黄", "琥珀", "金色", "黄色", "黄", "yellow", "amber"], "#d97706", "琥珀黄"),
+        (&["橘色", "橙色", "橙", "orange"], "#ea580c", "橙色"),
+        (&["紫罗兰", "紫色", "紫", "purple", "violet"], "#7c3aed", "紫色"),
+        (&["玫瑰红", "粉色", "粉", "pink", "rose"], "#db2777", "粉色"),
+        (&["蓝绿", "青色", "青", "cyan", "teal"], "#0891b2", "青色"),
+        (&["灰色", "灰", "gray", "grey"], "#475569", "灰色"),
+    ];
+    for (keywords, hex, label) in color_table {
+        if keywords.iter().any(|k| lower.contains(k)) {
+            return Some(((*hex).to_string(), (*label).to_string()));
+        }
+    }
+    None
+}
+
+/// Heuristic fallback for pure zero-step inquiries when a model calls `finish` without
+/// explicitly passing `display_mode`. Never triggers once any physical desktop step ran.
+fn looks_like_inquiry_goal(goal: &str) -> bool {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return true;
+    }
+    let inquiry_cues = [
+        "什么", "为什么", "怎么回事", "解释", "翻译", "总结", "概括", "含义", "意思", "是谁",
+        "多少", "哪里错了", "报错", "错误原因", "介绍一下", "讲一下", "说明一下", "分析一下",
+        "what is", "what does", "why ", "explain", "translate", "summarize",
+    ];
+    inquiry_cues.iter().any(|c| lower.contains(c))
+}
+
+/// Distinguishes read-only NL memory questions ("你记得我用什么浏览器吗") from memory mutations
+/// ("记住...", "忘掉...") so queries display cleanly in the Answer Card while mutations stay toasts.
+fn is_nl_memory_query(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.contains("记住")
+        || trimmed.contains("忘掉")
+        || trimmed.contains("忘记")
+        || trimmed.contains("删除")
+        || trimmed.contains("改成")
+        || trimmed.contains("改为")
+        || trimmed.contains("修改")
+        || trimmed.contains("不要默认")
+    {
+        return false;
+    }
+    trimmed.ends_with('?')
+        || trimmed.ends_with('？')
+        || trimmed.contains("记得")
+        || trimmed.contains("哪些偏好")
+        || trimmed.contains("什么偏好")
+        || trimmed.contains("什么习惯")
+}
+
 /// Runs the complete Dual-Channel execution loop with M3 on-demand Planner, conditional verification,
 /// dual-signal high-risk confirmation, cost/step budget guardrails, and full P0/P1 safety fences.
 pub async fn run_task(
@@ -487,6 +600,41 @@ pub async fn run_task(
     // P0-01: capture THIS task's dedicated irreversible Arc<AtomicBool> latch once at start
     // so starting a later task can NEVER reset or race with this task's final privacy check!
     let task_privacy_latch = agent.task_privacy_latch(task_id);
+
+    // Zero-latency local fast path when the Answer Card is already open (or user explicitly
+    // references the answer box) and asks purely to change its font color.
+    let explicit_answer_box = goal.contains("回答框")
+        || goal.contains("显示框")
+        || goal.contains("回答字体")
+        || goal.contains("回答颜色");
+    if is_answer_card_visible_ext(&app) || explicit_answer_box {
+        if let Some((hex, label)) = parse_pure_answer_color_command(&goal) {
+            let msg = format!("已将回答框字体颜色改为{label}");
+            if is_answer_card_visible_ext(&app) {
+                show_answer_card_ext(&app, &goal, &msg, Some(&hex), true);
+            } else {
+                // Card was closed: persist new default color cleanly without popping an empty card
+                let updated_cfg = {
+                    let mut c = state.config.lock().unwrap();
+                    c.answer_font_color = hex.clone();
+                    let _ = crate::config::save_config(&c);
+                    c.clone()
+                };
+                let _ = app.emit("config-updated", &updated_cfg);
+            }
+            if agent.is_active_task(task_id) {
+                let rt = agent.finish_task(task_id, "completed", &msg);
+                broadcast_runtime_state_ext(&app, &rt);
+            }
+            let mut slot = state.active_runner_tx.lock().unwrap();
+            if let Some((tid, _)) = slot.as_ref() {
+                if *tid == task_id {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+    }
 
     // M4.3 + P1-01: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
     // Runs synchronously with zero WebSocket / screen overhead, handles mid-flight Steer/Interrupt/Stop,
@@ -565,6 +713,9 @@ pub async fn run_task(
                     if agent.is_active_task(task_id) && agent.current_revision() == expected_rev {
                         match outcome {
                             Some(Ok(msg)) => {
+                                if is_nl_memory_query(&current_goal) {
+                                    show_answer_card_ext(&app, &current_goal, &msg, None, false);
+                                }
                                 let rt = agent.finish_task(task_id, "completed", &msg);
                                 broadcast_runtime_state_ext(&app, &rt);
                             }
@@ -617,6 +768,10 @@ pub async fn run_task(
     let mut steer_history = String::new();
     let mut recent_step_summaries: Vec<String> = Vec::new();
     let mut step_num: u32 = 0;
+    // Counts actual physical desktop interactions (Click/Move/Drag/Scroll/TypeText/PressKey),
+    // excluding observation-only primitives (`Wait` / `RequestZoom` / `ConsultPlanner`).
+    // Used to strictly gate the on-screen Answer Card to inquiry/Q&A requests only.
+    let mut executed_physical_steps: u32 = 0;
     let mut total_model_turns: u32 = 0;
     let mut planner_consult_count: u32 = 0;
     let mut max_steps: u32 = cfg.max_steps_per_task.max(5);
@@ -1652,6 +1807,7 @@ pub async fn run_task(
 
                                         hot_stream.mark_action_burst();
                                         update_terminal_buffer(&hr.action, &mut terminal_input_buf, &mut last_terminal_hwnd);
+                                        executed_physical_steps += 1;
                                         last_action_screen_changed = outcome.receipt.screen_changed;
                                         last_action_settled = outcome.settled;
                                         last_action_ok = outcome.receipt.ok;
@@ -2369,12 +2525,34 @@ pub async fn run_task(
                             }
 
                             // ---- Action::Finish (with Conditional Completion Verification, P0-05) ----
-                            if let Action::Finish { status, summary } = &call.action {
+                            if let Action::Finish {
+                                status,
+                                summary,
+                                display_mode,
+                                font_color,
+                                keep_content,
+                            } = &call.action
+                            {
                                 let status = status.clone();
                                 let summary = summary.clone();
+                                let display_mode = display_mode.clone();
+                                let font_color = font_color.clone();
+                                let keep_content = *keep_content;
+
+                                // Strict UX gate: on-screen Answer Card opens ONLY for pure inquiry / Q&A
+                                // requests (zero physical desktop actions) or AI-driven answer font color updates.
+                                // Multi-step desktop action tasks ALWAYS use the lightweight pill toast only.
+                                let open_answer_card = status == "completed"
+                                    && (keep_content
+                                        || (executed_physical_steps == 0
+                                            && (display_mode.as_deref() == Some("card")
+                                                || font_color.is_some()
+                                                || (display_mode.is_none()
+                                                    && looks_like_inquiry_goal(&goal)))));
 
                                 // P0-05 (DESIGN.md §4.2): after 2 failed verifications, 3rd finish claim MUST ask user!
                                 if status == "completed"
+                                    && !open_answer_card
                                     && cfg.planner_enabled
                                     && verify_reject_count >= MAX_VERIFY_REJECTS
                                 {
@@ -2393,16 +2571,22 @@ pub async fn run_task(
                                     break;
                                 }
 
-                                let need_verify = should_verify_completion(
-                                    &status,
-                                    step_num,
-                                    privacy_touched,
-                                    last_action_screen_changed,
-                                    last_action_settled,
-                                    last_action_ok,
-                                    cfg.planner_enabled,
-                                    verify_reject_count,
-                                );
+                                let need_verify = if open_answer_card {
+                                    // Pure Q&A / color-update answers never mutate the desktop,
+                                    // so skip the 7s desktop-diff Verifier for instant display.
+                                    false
+                                } else {
+                                    should_verify_completion(
+                                        &status,
+                                        step_num,
+                                        privacy_touched,
+                                        last_action_screen_changed,
+                                        last_action_settled,
+                                        last_action_ok,
+                                        cfg.planner_enabled,
+                                        verify_reject_count,
+                                    )
+                                };
 
                                 if !need_verify {
                                     final_outcome = if status == "blocked" { "blocked" } else { "completed" };
@@ -2428,7 +2612,21 @@ pub async fn run_task(
                                     if !tool_results.is_empty() {
                                         let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                     }
-                                    let rt = agent.finish_task(task_id, final_outcome, &summary);
+                                    if open_answer_card {
+                                        show_answer_card_ext(
+                                            &app,
+                                            &goal,
+                                            &summary,
+                                            font_color.as_deref(),
+                                            keep_content,
+                                        );
+                                    }
+                                    let pill_status = if open_answer_card && !keep_content {
+                                        "已在屏幕显示回答".to_string()
+                                    } else {
+                                        summary.clone()
+                                    };
+                                    let rt = agent.finish_task(task_id, final_outcome, &pill_status);
                                     final_summary_text = summary.clone();
                                     broadcast_runtime_state_ext(&app, &rt);
                                     break 'main_loop;
@@ -3189,6 +3387,7 @@ pub async fn run_task(
                             }
 
                             if !matches!(call.action, Action::Wait { .. } | Action::RequestZoom { .. }) {
+                                executed_physical_steps += 1;
                                 last_action_screen_changed = outcome.receipt.screen_changed;
                                 last_action_settled = outcome.settled;
                                 last_action_ok = outcome.receipt.ok;
@@ -4454,5 +4653,41 @@ mod tests {
         });
         settle_replaced_prompt(replaced, &mut unanswered);
         assert_eq!(unanswered, vec!["call_ask_1".to_string()]);
+    }
+
+    #[test]
+    fn pure_answer_color_command_matches_only_safe_color_changes() {
+        assert_eq!(
+            parse_pure_answer_color_command("把字体改成白色").map(|(h, _)| h),
+            Some("#ffffff".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("换成蓝色字体").map(|(h, _)| h),
+            Some("#2563eb".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("回答框字体改回默认").map(|(h, _)| h),
+            Some("#0f172a".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("把字色改成 #10B981").map(|(h, _)| h),
+            Some("#10b981".to_string())
+        );
+        // Compound inquiry or desktop app formatting MUST NOT hit the local fast-path
+        assert!(parse_pure_answer_color_command("用红色字体解释一下这个报错是什么").is_none());
+        assert!(parse_pure_answer_color_command("在 Word 里把标题字体改成蓝色").is_none());
+        assert!(parse_pure_answer_color_command("打开计算器算 128 乘以 36").is_none());
+    }
+
+    #[test]
+    fn inquiry_and_memory_query_classifiers_distinguish_questions_from_actions() {
+        assert!(looks_like_inquiry_goal("这个报错是什么意思？"));
+        assert!(looks_like_inquiry_goal("帮我解释一下屏幕上的这段代码"));
+        assert!(!looks_like_inquiry_goal("打开计算器算 128 乘以 36"));
+
+        assert!(is_nl_memory_query("你记得我平时用什么浏览器吗？"));
+        assert!(is_nl_memory_query("我有哪些偏好"));
+        assert!(!is_nl_memory_query("记住，以后默认使用 Chrome"));
+        assert!(!is_nl_memory_query("忘掉我之前说的默认保存位置"));
     }
 }
