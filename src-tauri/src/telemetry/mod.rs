@@ -5,9 +5,18 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use crate::model::{Action, ToolReceipt};
 use crate::storage;
+
+/// Process-wide mutex protecting read-modify-write transactions on `usage-summary.json`
+/// and `usage.jsonl` so concurrent Controller / Planner / Learner accounting never loses cost (P1-08).
+static USAGE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn usage_io_lock() -> &'static Mutex<()> {
+    USAGE_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,7 +202,7 @@ fn usage_jsonl_path() -> Result<PathBuf, String> {
     Ok(storage::data_dir()?.join("usage.jsonl"))
 }
 
-pub fn load_usage_stats() -> UsageStatsSnapshot {
+fn load_usage_stats_unlocked() -> UsageStatsSnapshot {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let Ok(path) = usage_summary_path() else {
         return UsageStatsSnapshot::default();
@@ -215,6 +224,11 @@ pub fn load_usage_stats() -> UsageStatsSnapshot {
     snap
 }
 
+pub fn load_usage_stats() -> UsageStatsSnapshot {
+    let _g = usage_io_lock().lock().unwrap();
+    load_usage_stats_unlocked()
+}
+
 pub fn save_usage_stats(stats: &UsageStatsSnapshot) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(stats)
         .map_err(|e| format!("序列化用量统计失败: {e}"))?;
@@ -222,6 +236,7 @@ pub fn save_usage_stats(stats: &UsageStatsSnapshot) -> Result<(), String> {
 }
 
 pub fn reset_usage_stats() -> Result<UsageStatsSnapshot, String> {
+    let _g = usage_io_lock().lock().unwrap();
     let fresh = UsageStatsSnapshot::default();
     save_usage_stats(&fresh)?;
     if let Ok(p) = usage_jsonl_path() {
@@ -249,7 +264,8 @@ pub fn record_model_usage_with_category(
     input_tokens: u64,
     output_tokens: u64,
 ) -> (UsageStatsSnapshot, Option<f64>) {
-    let mut snap = load_usage_stats();
+    let _g = usage_io_lock().lock().unwrap();
+    let mut snap = load_usage_stats_unlocked();
     let total = input_tokens.saturating_add(output_tokens);
     let cost_opt = estimate_cost_cny(model, input_tokens, output_tokens);
     let cost = cost_opt.unwrap_or(0.0);
@@ -337,7 +353,8 @@ pub fn record_task_summary(
     estimated_cost_cny: f64,
     unknown_calls: u64,
 ) -> UsageStatsSnapshot {
-    let mut snap = load_usage_stats();
+    let _g = usage_io_lock().lock().unwrap();
+    let mut snap = load_usage_stats_unlocked();
     let rec = TaskUsageRecord {
         accounting: if unknown_calls > 0 {
             Some(TaskAccounting { unknown_calls })

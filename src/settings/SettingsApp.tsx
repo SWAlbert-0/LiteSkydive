@@ -946,13 +946,19 @@ export default function SettingsApp() {
               <Playbooks
                 autoLearning={Boolean(config.autoLearning)}
                 onToggleAutoLearning={async (enabled) => {
-                  const next = { ...config, autoLearning: enabled };
-                  setConfig(next);
+                  // P1-09: field-level IPC update only — preserves unsaved drafts & dirty state in other tabs,
+                  // and rolls back toggle cleanly on failure.
+                  const prevVal = Boolean(config.autoLearning);
+                  setConfig((prev) => (prev ? { ...prev, autoLearning: enabled } : prev));
                   try {
-                    await invoke("save_config", { newConfig: next });
-                    setDirty(false);
-                    flash(enabled ? "已开启自动记忆与空闲整理" : "已关闭自动记忆（已有记忆仍可正常使用）");
+                    await invoke("set_auto_learning", { enabled });
+                    flash(
+                      enabled
+                        ? "已开启自动记忆与空闲整理"
+                        : "已关闭自动记忆（已有记忆仍可正常使用）"
+                    );
                   } catch (e) {
+                    setConfig((prev) => (prev ? { ...prev, autoLearning: prevVal } : prev));
                     flash(`保存失败：${String(e)}`);
                   }
                 }}

@@ -80,7 +80,8 @@ impl TraceRecorder {
             total_duration_ms: 0,
             total_tokens: 0,
             estimated_cost_cny: 0.0,
-            learning_eligible: true,
+            // P0-01: running / crashed traces default to FALSE; ONLY finalize() can mark true!
+            learning_eligible: false,
             privacy_touched: false,
             involved_apps: Vec::new(),
             memory_usage: Vec::new(),
@@ -180,9 +181,8 @@ impl TraceRecorder {
         self.meta.total_duration_ms = now.saturating_sub(self.meta.started_at) as u64;
         self.meta.total_tokens = total_tokens;
         self.meta.estimated_cost_cny = estimated_cost_cny;
-        if self.meta.privacy_touched {
-            self.meta.learning_eligible = false;
-        }
+        // P0-01: ONLY cleanly finalized non-privacy traces become learning_eligible
+        self.meta.learning_eligible = !self.meta.privacy_touched && final_status != "running";
         if self.enabled {
             let _ = Self::write_meta(&self.dir, &self.meta);
         }

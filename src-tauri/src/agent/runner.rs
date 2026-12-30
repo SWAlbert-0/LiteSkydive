@@ -30,9 +30,12 @@ use crate::memory::learner::{
     should_run_immediate_learner, spawn_post_task_learner,
 };
 use crate::memory::learning_trace::{
-    normalize_app_label, sanitize_action, sanitize_free_text, LearningTrace, SanitizedStep,
+    normalize_app_label, sanitize_action, sanitize_free_text, sanitize_step_reason, LearningTrace,
+    SanitizedStep,
 };
-use crate::memory::recall::{recall_for_controller, recall_for_planner, PlannerRecallMode};
+use crate::memory::recall::{
+    recall_for_controller, recall_for_planner, PlannerRecallMode, PlannerRecallResult,
+};
 use crate::model::planner::{self, PlannerContext};
 use crate::model::session::{open_controller_session, ModelSession, ToolResultPayload};
 use crate::model::tools::build_controller_system_prompt_with_memory;
@@ -186,7 +189,8 @@ enum SafeCaptureError {
     Failed(String),
 }
 
-/// Unified privacy check before/after any screen capture or transmission (P0-03).
+/// Unified privacy check before/after any screen capture or transmission (P0-03, P0-01).
+/// Latches irreversible `task_privacy_touched` directly at the detection source!
 fn check_privacy_gate(
     cfg: &AppConfig,
     agent: &AgentController,
@@ -198,11 +202,13 @@ fn check_privacy_gate(
         return Err(SafeCaptureError::Inactive);
     }
     if rt.privacy_shield {
+        agent.mark_task_privacy_touched(task_id);
         return Err(SafeCaptureError::PrivacyShield);
     }
     if !allow_privacy_once {
         if let Some(fg) = privilege::foreground_window_info() {
             if let Some(matched) = match_privacy_blacklist(&fg, &cfg.privacy_blacklist) {
+                agent.mark_task_privacy_touched(task_id);
                 return Err(SafeCaptureError::PrivacyBlacklist(matched));
             }
         }
@@ -320,6 +326,7 @@ fn spawn_hot_stream(
                 if !t_allow_priv.load(Ordering::Acquire) {
                     if let Some(matched) = match_privacy_blacklist(fg_info, &cfg.privacy_blacklist)
                     {
+                        agent.mark_task_privacy_touched(task_id);
                         if let Ok(mut g) = t_latest.lock() {
                             g.rgb = None;
                             g.jpeg = None;
@@ -467,20 +474,54 @@ pub async fn run_task(
     let state = app.state::<AppState>();
     let agent = state.agent.clone();
 
-    // M4.3: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
+    // M4.3 + P1-01: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
     // Runs synchronously with zero WebSocket / screen overhead, even when auto_learning is OFF,
-    // and reports verified disk persistence success/failure (DESIGN.md §6.4).
+    // is interruptible on Stop / Steer / Privacy, and reports verified disk persistence results!
     if is_pure_nl_memory_command(&goal) {
         let priv_flag = agent.privacy_shield_flag();
-        let res = handle_natural_language_memory(&app, &cfg, &goal, &priv_flag).await;
-        match res {
-            Ok(msg) => {
-                let rt = agent.finish_task(task_id, "completed", &msg);
-                broadcast_runtime_state_ext(&app, &rt);
+        let expected_rev = agent.current_revision();
+        let nl_fut = run_interruptible_future(
+            &agent,
+            task_id,
+            expected_rev,
+            handle_natural_language_memory(
+                &app,
+                &agent,
+                task_id,
+                expected_rev,
+                &cfg,
+                &goal,
+                &priv_flag,
+            ),
+        );
+        tokio::pin!(nl_fut);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(RunnerCommand::Stop)
+                        | Some(RunnerCommand::Interrupt)
+                        | Some(RunnerCommand::Steer(_))
+                        | None => break None,
+                        _ => {}
+                    }
+                }
+                res = &mut nl_fut => break res,
             }
-            Err(err) => {
-                let rt = agent.fail_task(task_id, &err);
-                broadcast_runtime_state_ext(&app, &rt);
+        };
+
+        if agent.is_active_task(task_id) && agent.current_revision() == expected_rev {
+            match outcome {
+                Some(Ok(msg)) => {
+                    let rt = agent.finish_task(task_id, "completed", &msg);
+                    broadcast_runtime_state_ext(&app, &rt);
+                }
+                Some(Err(err)) => {
+                    let rt = agent.fail_task(task_id, &err);
+                    broadcast_runtime_state_ext(&app, &rt);
+                }
+                None => {}
             }
         }
         let mut slot = state.active_runner_tx.lock().unwrap();
@@ -508,6 +549,9 @@ pub async fn run_task(
     );
 
     let mut scratchpad = String::new();
+    // P1-05: Factual-only scratchpad (observed actions, receipts & user steers — ZERO Planner/memory advice)
+    // passed exclusively to Completion Verifier so Verifier stays strictly independent!
+    let mut factual_scratchpad = String::new();
     let mut steer_history = String::new();
     let mut recent_step_summaries: Vec<String> = Vec::new();
     let mut step_num: u32 = 0;
@@ -731,6 +775,7 @@ pub async fn run_task(
         ($matched:expr) => {{
             let matched_str: String = $matched;
             privacy_touched = true;
+            agent.mark_task_privacy_touched(task_id);
             trace.mark_privacy_touched();
             external_failure_cause = ExternalFailureCause::PrivacyPause;
             hot_stream.clear_cache();
@@ -1017,6 +1062,7 @@ pub async fn run_task(
                         sanitized_steers.push(sanitize_free_text(&steer_text, 140));
                         steer_history.push_str(&format!("- 用户中途补充/纠偏：{steer_text}\n"));
                         append_scratchpad(&mut scratchpad, &format!("- 用户纠偏要求：{steer_text}"));
+                        append_scratchpad(&mut factual_scratchpad, &format!("- 用户纠偏要求：{steer_text}"));
 
                         let prev_prompt = active_prompt.take();
                         if disconnected_while_paused {
@@ -1861,6 +1907,7 @@ pub async fn run_task(
                                     awaiting_model = false;
                                 }
                                 Err(RebuildError::Fatal(e)) => {
+                                    external_failure_cause = ExternalFailureCause::NetworkError;
                                     let rt = agent.fail_task(task_id, &format!("自动重连失败: {e}"));
                                     broadcast_runtime_state_ext(&app, &rt);
                                     final_outcome = "failed";
@@ -1868,6 +1915,7 @@ pub async fn run_task(
                                 }
                             }
                         } else {
+                            external_failure_cause = ExternalFailureCause::NetworkError;
                             let rt = agent.fail_task(task_id, &format!("连接已关闭且重连失败: {reason}"));
                             broadcast_runtime_state_ext(&app, &rt);
                             final_outcome = "failed";
@@ -2359,11 +2407,11 @@ pub async fn run_task(
                                 }
 
                                 let fresh_b64 = fresh_jpg.as_deref().map(|j| BASE64.encode(j));
-                                // Completion Verifier MUST stay independent — NEVER inject historical memory (DESIGN.md §6.1)
+                                // Completion Verifier MUST stay independent — NEVER inject historical memory OR Planner advice (P1-05)
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
-                                    &scratchpad,
+                                    &factual_scratchpad,
                                     &recent_step_summaries,
                                     "请核验任务是否已完成",
                                     fresh_b64,
@@ -2483,6 +2531,10 @@ pub async fn run_task(
                                         );
                                         append_scratchpad(
                                             &mut scratchpad,
+                                            &format!("- 完成核验打回（第 {verify_reject_count}/{MAX_VERIFY_REJECTS} 次）：{detail}"),
+                                        );
+                                        append_scratchpad(
+                                            &mut factual_scratchpad,
                                             &format!("- 完成核验打回（第 {verify_reject_count}/{MAX_VERIFY_REJECTS} 次）：{detail}"),
                                         );
                                         update_subtitle(&app, &cfg, &format!("完成复核未通过（第 {verify_reject_count} 次），继续补齐…"));
@@ -2635,11 +2687,23 @@ pub async fn run_task(
                                 }
 
                                 let fresh_b64 = fresh_jpg.as_deref().map(|j| BASE64.encode(j));
-                                let planner_mem = load_and_recall_tier2(
+                                let planner_mem_res = load_and_recall_tier2(
                                     &goal,
                                     &session_bypassed_ids,
                                     PlannerRecallMode::Planning,
                                 );
+                                // P1-06: register surfaced Candidate/Demoted refs so verified execution can promote them
+                                let now_ref = memory::now_ms();
+                                for r in planner_mem_res.surfaced_refs {
+                                    memory_usage_map.entry(r.memory_id.clone()).or_insert_with(|| MemoryUsageRecord {
+                                        memory_id: r.memory_id,
+                                        scope: r.scope,
+                                        app_key: r.app_key,
+                                        injected_at: now_ref,
+                                        matched_steps: Vec::new(),
+                                        outcome: "injected".to_string(),
+                                    });
+                                }
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
@@ -2647,7 +2711,7 @@ pub async fn run_task(
                                     &recent_step_summaries,
                                     question,
                                     fresh_b64,
-                                    planner_mem,
+                                    planner_mem_res.prompt_text,
                                 );
 
                                 let consult_res = run_interruptible_future(
@@ -2963,13 +3027,14 @@ pub async fn run_task(
                                 involved_apps_set.insert(step_app.clone());
                             }
                             let (act_kind, act_summary) = sanitize_action(&call.action);
+                            let safe_reason = sanitize_step_reason(&call.action, &call.reason);
                             if sanitized_steps.len() < 50 {
                                 sanitized_steps.push(SanitizedStep {
                                     step: step_num,
                                     app: step_app.clone(),
                                     action_kind: act_kind,
                                     action_summary: act_summary,
-                                    reason: sanitize_free_text(&call.reason, 90),
+                                    reason: safe_reason,
                                     guard_verdict: outcome.guard_verdict.clone(),
                                     receipt_code: outcome.receipt.code.clone(),
                                     screen_changed: outcome.receipt.screen_changed,
@@ -2980,10 +3045,15 @@ pub async fn run_task(
                                     if session_bypassed_ids.contains(mid) {
                                         continue;
                                     }
-                                    let app_matches = rec.app_key.is_empty()
-                                        || (!step_app.is_empty()
+                                    // P1-06: require strict app match for app experiences (only preferences have empty app_key)
+                                    let app_matches = if rec.scope == "preference" {
+                                        true
+                                    } else {
+                                        !rec.app_key.is_empty()
+                                            && !step_app.is_empty()
                                             && (rec.app_key.eq_ignore_ascii_case(&step_app)
-                                                || step_app.to_lowercase().contains(&rec.app_key.to_lowercase())));
+                                                || step_app.to_lowercase().contains(&rec.app_key.to_lowercase()))
+                                    };
                                     if app_matches {
                                         rec.matched_steps.push(step_num);
                                         rec.outcome = "adopted".to_string();
@@ -3027,6 +3097,7 @@ pub async fn run_task(
                                 if outcome.receipt.screen_changed { "画面已变" } else { "画面未变" }
                             );
                             append_scratchpad(&mut scratchpad, &summary_line);
+                            append_scratchpad(&mut factual_scratchpad, &summary_line);
                             push_recent_step(&mut recent_step_summaries, summary_line);
 
                             trace.record_step(
@@ -3102,12 +3173,20 @@ pub async fn run_task(
                         if let Some(stag_reason) = stagnation_reason {
                             stagnation_events = stagnation_events.saturating_add(1);
 
-                            // M4.4 Two-level Session Bypass when recalled app experience stalls
+                            // M4.4 + P1-06: Two-level Session Bypass scoped strictly to the CURRENT foreground app
+                            // so unrelated apps' memories recalled earlier in the task are NEVER falsely bypassed/penalized!
+                            let cur_fg_app = uia::foreground_context()
+                                .map(|f| normalize_app_label(&f.exe_name, &f.title))
+                                .unwrap_or_default();
                             let active_exp_ids: Vec<String> = memory_usage_map
                                 .values()
                                 .filter(|r| {
                                     r.scope != "preference"
                                         && !session_bypassed_ids.contains(&r.memory_id)
+                                        && !cur_fg_app.is_empty()
+                                        && !r.app_key.is_empty()
+                                        && (r.app_key.eq_ignore_ascii_case(&cur_fg_app)
+                                            || cur_fg_app.to_lowercase().contains(&r.app_key.to_lowercase()))
                                 })
                                 .map(|r| r.memory_id.clone())
                                 .collect();
@@ -3160,15 +3239,39 @@ pub async fn run_task(
                                         continue;
                                     }
                                     Err(RebuildError::PrivacyBlacklist(m)) => {
+                                        disconnected_while_paused = true;
                                         trigger_privacy_pause!(m);
                                         continue;
                                     }
                                     Err(RebuildError::PrivacyShieldOrPaused) => {
+                                        disconnected_while_paused = true;
                                         awaiting_model = false;
                                         continue;
                                     }
                                     Err(RebuildError::Fatal(e)) => {
-                                        tracing::warn!("Session Bypass L2 重建失败，降级继续: {e}");
+                                        // P1-04: old session is already closed! NEVER fall through and write to it!
+                                        tracing::warn!("Session Bypass L2 重建失败，暂停等待用户重试: {e}");
+                                        external_failure_cause = ExternalFailureCause::NetworkError;
+                                        disconnected_while_paused = true;
+                                        awaiting_model = false;
+                                        let card_id = uuid::Uuid::new_v4().to_string();
+                                        set_active_prompt!(card_id.clone(), PendingInteraction::Timeout);
+                                        let card = UserPromptCard {
+                                            id: card_id,
+                                            kind: "ask_user".to_string(),
+                                            title: "清理旧上下文重连失败".to_string(),
+                                            detail: format!("{e} — 点击重试继续重新连接，或停止任务"),
+                                            risk_level: "medium".to_string(),
+                                            options: vec![
+                                                UserPromptOption { id: "stop".to_string(), label: "停止任务".to_string(), style: "secondary".to_string() },
+                                                UserPromptOption { id: "continue".to_string(), label: "重试继续".to_string(), style: "primary".to_string() },
+                                            ],
+                                        };
+                                        if let Some(rt) = agent.pause_with_prompt(task_id, "manual", card) {
+                                            show_pill_ext(&app, false);
+                                            broadcast_runtime_state_ext(&app, &rt);
+                                        }
+                                        continue;
                                     }
                                 }
                             }
@@ -3262,11 +3365,22 @@ pub async fn run_task(
                                     continue;
                                 }
 
-                                let rescue_mem = load_and_recall_tier2(
+                                let rescue_mem_res = load_and_recall_tier2(
                                     &goal,
                                     &session_bypassed_ids,
                                     PlannerRecallMode::StagnationRescue,
                                 );
+                                let now_ref = memory::now_ms();
+                                for r in rescue_mem_res.surfaced_refs {
+                                    memory_usage_map.entry(r.memory_id.clone()).or_insert_with(|| MemoryUsageRecord {
+                                        memory_id: r.memory_id,
+                                        scope: r.scope,
+                                        app_key: r.app_key,
+                                        injected_at: now_ref,
+                                        matched_steps: Vec::new(),
+                                        outcome: "injected".to_string(),
+                                    });
+                                }
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
@@ -3274,7 +3388,7 @@ pub async fn run_task(
                                     &recent_step_summaries,
                                     &format!("停滞自动救场：{stag_reason}"),
                                     rescue_jpg.as_deref().map(|j| BASE64.encode(j)),
-                                    rescue_mem,
+                                    rescue_mem_res.prompt_text,
                                 );
 
                                 let rescue_res = run_interruptible_future(
@@ -3533,7 +3647,9 @@ pub async fn run_task(
     let mut involved_apps_vec: Vec<String> = involved_apps_set.into_iter().collect();
     involved_apps_vec.sort();
     let memory_usage_vec: Vec<MemoryUsageRecord> = memory_usage_map.into_values().collect();
-    if privacy_touched {
+    // P0-01: merge runner local flag with atomic source-latched `agent.is_task_privacy_touched()`
+    if privacy_touched || agent.is_task_privacy_touched() {
+        privacy_touched = true;
         trace.mark_privacy_touched();
     }
     trace.set_memory_context(involved_apps_vec.clone(), memory_usage_vec.clone());
@@ -3560,6 +3676,13 @@ pub async fn run_task(
     .unwrap_or(false);
 
     // M4.5: Record lightweight deterministic dirty signals for future idle Dreaming
+    let smooth_adopted_repeat = task_succeeded
+        && !adopted_memory_ids.is_empty()
+        && steer_count == 0
+        && stagnation_events == 0
+        && session_bypassed_ids.is_empty()
+        && !has_explicit_memory_intent;
+
     let mut dirty_signals = Vec::new();
     if steer_count > 0 {
         dirty_signals.push("steer".to_string());
@@ -3570,7 +3693,7 @@ pub async fn run_task(
     if !session_bypassed_ids.is_empty() {
         dirty_signals.push("bypass".to_string());
     }
-    if task_succeeded && step_num >= 3 {
+    if task_succeeded && step_num >= 3 && !smooth_adopted_repeat {
         dirty_signals.push("explore".to_string());
     }
     if any_demoted {
@@ -3585,8 +3708,8 @@ pub async fn run_task(
         learning_eligible,
     );
 
-    // M4.3: Non-blocking Track-A immediate Learner (allow-listed in-memory LearningTrace;
-    // never writes extra raw traces when trace_recording_enabled == false).
+    // M4.3 + P1-07: Non-blocking Track-A immediate Learner (0 LLM calls on smooth routine repeat;
+    // allow-listed in-memory LearningTrace never writes raw traces when trace_recording_enabled == false).
     let bypass_succeeded = task_succeeded && !session_bypassed_ids.is_empty();
     let daily_budget_exceeded =
         cfg.max_daily_cost_cny > 0.0 && latest_today_cost_cny >= cfg.max_daily_cost_cny;
@@ -3596,6 +3719,7 @@ pub async fn run_task(
         learning_eligible,
         privacy_touched,
         has_explicit_memory_intent,
+        smooth_adopted_repeat,
         steer_count,
         step_num,
         stagnation_events,
@@ -3708,7 +3832,7 @@ fn load_and_recall_tier2(
     goal: &str,
     bypassed_ids: &HashSet<String>,
     mode: PlannerRecallMode,
-) -> String {
+) -> PlannerRecallResult {
     let books = memory::load_playbooks().unwrap_or_default();
     let wfs = memory::load_workflows().unwrap_or_default();
     let prefs = memory::load_preferences().unwrap_or_default();

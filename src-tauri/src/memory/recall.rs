@@ -74,15 +74,19 @@ fn score_playbook_match(
         }
     }
 
-    // 3. Foreground window title relevance (especially for browser / generic host apps;
-    //    require >= 3 chars or exact alias match so generic words don't cause false positives)
+    // 3. Foreground window title relevance:
+    //    P2-02: for generic hosts (browsers/explorer/terminal), title-only match stays BELOW
+    //    the Tier-1 threshold (40) so a browser tab titled "Excel 教程" does not falsely
+    //    inject Excel desktop app experience unless the user's goal also mentions Excel!
+    let generic_host = exe_trimmed.is_empty() || is_generic_host_exe(exe_trimmed);
+    let (title_key_pts, title_alias_pts) = if generic_host { (25, 20) } else { (40, 35) };
     if !fg_title.trim().is_empty() {
         if entry.app_key.chars().count() >= 3 && contains_ci(fg_title, &entry.app_key) {
-            score += 40;
+            score += title_key_pts;
         }
         for alias in &entry.aliases {
             if alias.chars().count() >= 3 && contains_ci(fg_title, alias) {
-                score += 35;
+                score += title_alias_pts;
                 break;
             }
         }
@@ -158,11 +162,12 @@ pub fn recall_for_controller(
 ) -> RecalledMemoryBundle {
     let mut bundle = RecalledMemoryBundle::default();
 
-    // 1. Active verified/stable user preferences (max 3 concise lines)
+    // 1. Active verified/stable user preferences (max 3 concise lines; Quarantined ALWAYS blocked)
     let active_prefs: Vec<&UserPreference> = preferences
         .iter()
         .filter(|p| {
             !bypassed_ids.contains(&p.id)
+                && p.status != ExperienceStatus::Quarantined
                 && (p.user_locked || p.status.is_injectable_for_controller())
                 && !p.content.trim().is_empty()
         })
@@ -227,11 +232,13 @@ pub fn recall_for_controller(
 
     // Add Top 1~2 app playbooks (only Verified/Stable experiences)
     for (_, pb) in &scored_books {
+        // P1-06: Quarantined ALWAYS takes priority over user_locked
         let mut usable: Vec<&ExperienceItem> = pb
             .experiences
             .iter()
             .filter(|e| {
                 !bypassed_ids.contains(&e.id)
+                    && e.status != ExperienceStatus::Quarantined
                     && (e.user_locked || e.status.is_injectable_for_controller())
                     && !e.content.trim().is_empty()
             })
@@ -322,6 +329,14 @@ pub fn recall_for_controller(
     bundle
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PlannerRecallResult {
+    pub prompt_text: String,
+    /// Candidate / Demoted experience IDs surfaced to Planner so subsequent verified execution
+    /// can naturally promote/recover them (P1-06).
+    pub surfaced_refs: Vec<InjectedMemoryRef>,
+}
+
 /// Tier 2: Role-scoped deeper recall for Planner (`Planning` vs `StagnationRescue`).
 /// Strictly bounded (`<= 3,200` chars) and NEVER used by Verifier (DESIGN.md §6.3).
 pub fn recall_for_planner(
@@ -334,7 +349,7 @@ pub fn recall_for_planner(
     bypassed_ids: &HashSet<String>,
     mode: PlannerRecallMode,
     now_ms: i64,
-) -> String {
+) -> PlannerRecallResult {
     let mut scored_books: Vec<(u32, &PlaybookEntry)> = books
         .values()
         .map(|b| (score_playbook_match(b, goal, fg_exe, fg_title), b))
@@ -359,10 +374,11 @@ pub fn recall_for_planner(
         .collect();
 
     if scored_books.is_empty() && scored_wfs.is_empty() && active_prefs.is_empty() {
-        return String::new();
+        return PlannerRecallResult::default();
     }
 
     let mut out = String::new();
+    let mut surfaced_refs = Vec::new();
     if !active_prefs.is_empty() {
         out.push_str("【用户长期偏好】\n");
         for p in active_prefs {
@@ -384,6 +400,14 @@ pub fn recall_for_planner(
                 && matches!(exp.status, ExperienceStatus::Demoted)
             {
                 continue;
+            }
+            if matches!(exp.status, ExperienceStatus::Candidate | ExperienceStatus::Demoted) {
+                surfaced_refs.push(InjectedMemoryRef {
+                    memory_id: exp.id.clone(),
+                    scope: "experience".to_string(),
+                    app_key: pb.app_key.clone(),
+                    summary: truncate_chars(&exp.content, 40),
+                });
             }
             let bypassed_tag = if bypassed_ids.contains(&exp.id) {
                 " [本局已碰壁屏蔽，请勿重复此路]"
@@ -408,7 +432,10 @@ pub fn recall_for_planner(
         }
     }
 
-    truncate_chars(out.trim(), PLANNER_RECALL_MAX_CHARS)
+    PlannerRecallResult {
+        prompt_text: truncate_chars(out.trim(), PLANNER_RECALL_MAX_CHARS),
+        surfaced_refs,
+    }
 }
 
 #[cfg(test)]
@@ -497,7 +524,7 @@ mod tests {
         assert!(!res.prompt_block.contains("已隔离的失效路径"));
 
         // Planner stagnation recall DOES surface candidate with explicit unverified label
-        let planner_txt = recall_for_planner(
+        let planner_res = recall_for_planner(
             &books,
             &[],
             &prefs,
@@ -508,9 +535,45 @@ mod tests {
             PlannerRecallMode::StagnationRescue,
             2000,
         );
-        assert!(planner_txt.contains("未验证的猜测路径"));
-        assert!(planner_txt.contains("未验证候选"));
-        assert!(!planner_txt.contains("已隔离的失效路径"));
+        assert!(planner_res.prompt_text.contains("未验证的猜测路径"));
+        assert!(planner_res.prompt_text.contains("未验证候选"));
+        assert!(!planner_res.prompt_text.contains("已隔离的失效路径"));
+        assert_eq!(planner_res.surfaced_refs.len(), 1);
+    }
+
+    #[test]
+    fn generic_host_title_alone_does_not_falsely_recall_unrelated_app() {
+        let mut books = PlaybookMap::new();
+        let good = make_exp("Ctrl+E 导出", ExperienceStatus::Verified, false);
+        books.insert(
+            "Excel".to_string(),
+            PlaybookEntry {
+                id: "pb-xl".to_string(),
+                app_key: "Excel".to_string(),
+                aliases: vec!["Microsoft Excel".to_string()],
+                exe_names: vec!["EXCEL.EXE".to_string()],
+                briefing: String::new(),
+                verified_routes: Vec::new(),
+                user_tips: Vec::new(),
+                experiences: vec![good],
+                user_locked: false,
+                updated_at: 1000,
+                route_stats: None,
+                briefing_meta: None,
+            },
+        );
+        // P2-02: Chrome tab titled "Excel 教程" while task is unrelated must NOT inject Excel!
+        let res = recall_for_controller(
+            &books,
+            &[],
+            &[],
+            "在网页里查询今天天气",
+            "chrome.exe",
+            "Excel 教程 - Google Chrome",
+            &HashSet::new(),
+            2000,
+        );
+        assert!(res.prompt_block.is_empty());
     }
 
     #[test]

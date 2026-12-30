@@ -131,6 +131,10 @@ pub struct AgentController {
     /// Tracks the most recently finished task ID so async post-task Learner hints ONLY update
     /// the pill if no newer task has started or stopped since (DESIGN.md §6.7).
     last_finished_task_id: AtomicU64,
+    /// Irreversible per-task privacy latch (P0-01): reset ONLY when starting a new task,
+    /// latched immediately in `set_privacy_shield(true)` and every blacklist hit so quick
+    /// ON->OFF toggles or transient hot-stream hits can NEVER leak into Learner/Dreaming.
+    task_privacy_touched: AtomicBool,
     state: Mutex<RuntimeState>,
 }
 
@@ -161,12 +165,29 @@ impl AgentController {
             interruption_seq: AtomicU64::new(1),
             privacy_shield_atomic: Arc::new(AtomicBool::new(false)),
             last_finished_task_id: AtomicU64::new(0),
+            task_privacy_touched: AtomicBool::new(false),
             state: Mutex::new(initial),
         }
     }
 
     pub fn current_revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn current_stop_generation(&self) -> u64 {
+        self.stop_generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_task_privacy_touched(&self) -> bool {
+        self.task_privacy_touched.load(Ordering::Acquire)
+    }
+
+    /// Irreversibly latches privacy-touched for `task_id` at the detection source (P0-01).
+    pub fn mark_task_privacy_touched(&self, task_id: u64) {
+        let s = self.state.lock().unwrap();
+        if s.active && s.task_id == Some(task_id) {
+            self.task_privacy_touched.store(true, Ordering::Release);
+        }
     }
 
     pub fn interruption_seq(&self) -> u64 {
@@ -207,6 +228,8 @@ impl AgentController {
         s.revision = rev;
         if enabled {
             if s.active {
+                // P0-01: latch irreversible task privacy flag directly at source before any toggle-off
+                self.task_privacy_touched.store(true, Ordering::Release);
                 s.pause_reason = Some("privacy".to_string());
                 s.status_message = "已开启一键隐私遮蔽，暂停画面采集与执行".to_string();
             } else {
@@ -440,7 +463,9 @@ impl AgentController {
             }
         }
 
-        let controller_ready = cfg.controller_provider == "ollama"
+        let is_nl_memory = crate::memory::learner::is_pure_nl_memory_command(trimmed);
+        let controller_ready = is_nl_memory
+            || cfg.controller_provider == "ollama"
             || cfg
                 .providers
                 .iter()
@@ -459,6 +484,7 @@ impl AgentController {
         let tid = self.next_task_id.fetch_add(1, Ordering::AcqRel);
         self.user_typing.store(false, Ordering::Release);
         self.last_finished_task_id.store(0, Ordering::Release);
+        self.task_privacy_touched.store(false, Ordering::Release);
         let mut s = self.state.lock().unwrap();
         s.active = true;
         s.task_id = Some(tid);
@@ -470,10 +496,14 @@ impl AgentController {
         s.current_task = Some(trimmed.to_string());
         s.last_outcome = None;
         s.last_steps.clear();
-        s.status_message = format!(
-            "正在连接 {} ({}) …",
-            cfg.controller_model, cfg.controller_provider
-        );
+        s.status_message = if is_nl_memory {
+            "正在处理记忆请求…".to_string()
+        } else {
+            format!(
+                "正在连接 {} ({}) …",
+                cfg.controller_model, cfg.controller_provider
+            )
+        };
         Ok((s.clone(), true))
     }
 
@@ -528,28 +558,41 @@ impl AgentController {
     }
 
     pub fn finish_task(&self, task_id: u64, outcome: &str, summary: &str) -> RuntimeState {
-        release_all_held_keys();
-        let mut s = self.state.lock().unwrap();
-        if s.task_id == Some(task_id) {
-            let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-            self.user_typing.store(false, Ordering::Release);
-            self.last_finished_task_id.store(task_id, Ordering::Release);
-            s.revision = rev;
-            s.active = false;
-            s.task_id = None;
-            s.pause_reason = None;
-            s.pending_prompt = None;
-            s.planner_wait_message = None;
-            s.current_task = None;
-            s.last_outcome = Some(outcome.to_string());
-            s.status_message = summary.to_string();
+        let mut should_release_keys = false;
+        let snapshot = {
+            let mut s = self.state.lock().unwrap();
+            if s.task_id == Some(task_id) {
+                should_release_keys = true;
+                let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                self.user_typing.store(false, Ordering::Release);
+                self.last_finished_task_id.store(task_id, Ordering::Release);
+                s.revision = rev;
+                s.active = false;
+                s.task_id = None;
+                s.pause_reason = None;
+                s.pending_prompt = None;
+                s.planner_wait_message = None;
+                s.current_task = None;
+                s.last_outcome = Some(outcome.to_string());
+                s.status_message = summary.to_string();
+            }
+            s.clone()
+        };
+        // P1-01: ONLY release keys if THIS task was still the active owner
+        if should_release_keys {
+            release_all_held_keys();
         }
-        s.clone()
+        snapshot
     }
 
-    /// Appends a gentle post-task memory feedback hint to the pill status line ONLY if
-    /// no new task has started and the pill still displays `task_id` (DESIGN.md §6.7).
-    pub fn append_memory_hint_if_same_task(&self, task_id: u64, hint: &str) -> Option<RuntimeState> {
+    /// Appends a gentle post-task memory feedback hint ONLY if no new task has started and the
+    /// pill still displays `task_id`. Returns `(revision, updated_status_message)` for emitting a
+    /// lightweight `"memory-hint"` event WITHOUT calling `broadcast_runtime_state` / `sync_hook_arming` (P0-04).
+    pub fn append_memory_hint_if_same_task(
+        &self,
+        task_id: u64,
+        hint: &str,
+    ) -> Option<(u64, String)> {
         let mut s = self.state.lock().unwrap();
         if s.active || self.last_finished_task_id.load(Ordering::Acquire) != task_id {
             return None;
@@ -557,26 +600,33 @@ impl AgentController {
         if !s.status_message.contains(hint) {
             s.status_message = format!("{} · {}", s.status_message, hint);
         }
-        Some(s.clone())
+        Some((s.revision, s.status_message.clone()))
     }
 
     pub fn fail_task(&self, task_id: u64, error: &str) -> RuntimeState {
-        release_all_held_keys();
-        let mut s = self.state.lock().unwrap();
-        if s.task_id == Some(task_id) {
-            let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-            self.user_typing.store(false, Ordering::Release);
-            s.revision = rev;
-            s.active = false;
-            s.task_id = None;
-            s.pause_reason = None;
-            s.pending_prompt = None;
-            s.planner_wait_message = None;
-            s.current_task = None;
-            s.last_outcome = Some("failed".to_string());
-            s.status_message = error.to_string();
+        let mut should_release_keys = false;
+        let snapshot = {
+            let mut s = self.state.lock().unwrap();
+            if s.task_id == Some(task_id) {
+                should_release_keys = true;
+                let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+                self.user_typing.store(false, Ordering::Release);
+                s.revision = rev;
+                s.active = false;
+                s.task_id = None;
+                s.pause_reason = None;
+                s.pending_prompt = None;
+                s.planner_wait_message = None;
+                s.current_task = None;
+                s.last_outcome = Some("failed".to_string());
+                s.status_message = error.to_string();
+            }
+            s.clone()
+        };
+        if should_release_keys {
+            release_all_held_keys();
         }
-        s.clone()
+        snapshot
     }
 }
 
@@ -711,11 +761,12 @@ mod tests {
         let tid1 = t1.task_id.unwrap();
 
         let _ = ctrl.finish_task(tid1, "completed", "任务一已完成");
-        let hinted = ctrl
+        let (rev1, status1) = ctrl
             .append_memory_hint_if_same_task(tid1, "已记住你的默认保存位置")
             .expect("same finished task should accept hint");
-        assert!(hinted.status_message.contains("任务一已完成"));
-        assert!(hinted.status_message.contains("已记住你的默认保存位置"));
+        assert!(rev1 > 0);
+        assert!(status1.contains("任务一已完成"));
+        assert!(status1.contains("已记住你的默认保存位置"));
 
         // Start a second task -> late hint from task 1 MUST be ignored!
         let (t2, _) = ctrl.submit_or_steer("任务二".to_string(), &cfg).unwrap();
@@ -723,5 +774,14 @@ mod tests {
         assert_ne!(tid1, tid2);
         assert!(ctrl.append_memory_hint_if_same_task(tid1, "过期提示").is_none());
         assert!(!ctrl.snapshot().status_message.contains("过期提示"));
+
+        // P0-01: quick ON->OFF privacy shield toggle latches irreversible task_privacy_touched
+        assert!(!ctrl.is_task_privacy_touched());
+        ctrl.set_privacy_shield(true);
+        ctrl.set_privacy_shield(false);
+        assert!(
+            ctrl.is_task_privacy_touched(),
+            "quick ON->OFF toggle must keep task_privacy_touched latched"
+        );
     }
 }

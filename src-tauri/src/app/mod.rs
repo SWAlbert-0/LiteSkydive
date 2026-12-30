@@ -29,6 +29,9 @@ pub struct AppState {
     pub hooks: Arc<HookControl>,
     pub overlay_generation: AtomicU64,
     pub overlay_lock: Mutex<()>,
+    /// Monotonic revision watermark preventing any delayed out-of-order broadcast from
+    /// overwriting newer `RuntimeState` or disarming hooks (P0-04).
+    pub last_broadcast_revision: AtomicU64,
     pub active_runner_tx: Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
     pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
@@ -94,6 +97,28 @@ fn sync_hook_arming(state: &AppState, rt: &RuntimeState) {
 }
 
 fn broadcast_runtime_state(app: &AppHandle, state: &AppState, rt: &RuntimeState) {
+    // P0-04: reject stale out-of-order snapshots so a delayed thread can never overwrite
+    // a newer revision's hook arming or UI state.
+    let mut prev = state.last_broadcast_revision.load(Ordering::Acquire);
+    loop {
+        if rt.revision < prev {
+            tracing::debug!(
+                snapshot_rev = rt.revision,
+                last_rev = prev,
+                "丢弃过期 RuntimeState 广播，保护最新 Hook 与 UI 状态"
+            );
+            return;
+        }
+        match state.last_broadcast_revision.compare_exchange(
+            prev,
+            rt.revision,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
     sync_hook_arming(state, rt);
     if let Ok(guard) = state.privacy_tray_item.lock() {
         if let Some(item) = guard.as_ref() {
@@ -255,6 +280,18 @@ pub fn save_config(
     let _ = align_overlay_to_monitor(&app, &new_config.capture_monitor);
 
     *state.config.lock().unwrap() = new_config;
+    Ok(())
+}
+
+/// Lightweight field-level toggle for `auto_learning` (P1-09): updates ONLY `auto_learning`
+/// on the saved config without committing unrelated unsaved drafts from other settings tabs.
+#[tauri::command]
+pub fn set_auto_learning(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    let mut next = cfg.clone();
+    next.auto_learning = enabled;
+    config::save_config(&next)?;
+    *cfg = next;
     Ok(())
 }
 
@@ -833,6 +870,7 @@ pub fn run() {
         hooks: hooks.clone(),
         overlay_generation: AtomicU64::new(0),
         overlay_lock: Mutex::new(()),
+        last_broadcast_revision: AtomicU64::new(0),
         active_runner_tx: Mutex::new(None),
         privacy_tray_item: Mutex::new(None),
     };
@@ -1071,6 +1109,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            set_auto_learning,
             test_provider_connection,
             get_runtime_state,
             show_command_bar,

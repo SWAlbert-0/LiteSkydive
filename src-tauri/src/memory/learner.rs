@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::app::{broadcast_runtime_state_ext, AppState};
+use crate::agent::AgentController;
+use crate::app::AppState;
 use crate::config::AppConfig;
-use crate::memory::learning_trace::LearningTrace;
+use crate::memory::learning_trace::{sanitize_free_text, LearningTrace};
 use crate::memory::{
     filter_non_host_exes, io_lock, is_generic_host_exe, is_unsafe_memory_content,
     load_memory_state_in, load_playbooks_in, load_preferences_in, load_workflows_in, new_uuid,
@@ -122,9 +123,10 @@ pub struct CommitReport {
 }
 
 /// Lightweight deterministic detection for pure natural-language memory management requests
-/// (e.g. "记住，以后默认用 Chrome", "忘掉我之前说的默认保存位置", "你记得我平时用什么浏览器吗？").
+/// (e.g. "记住，以后默认用 Chrome", "忘掉我之前说的默认保存位置", "修改我的默认浏览器为 Edge",
+/// "你记得我平时用什么浏览器吗？").
 /// Designed to have ZERO false positives on normal desktop automation commands so normal tasks
-/// incur 0ms extra latency (DESIGN.md §6.4).
+/// incur 0ms extra latency (DESIGN.md §6.4, P2-01).
 pub fn is_pure_nl_memory_command(input: &str) -> bool {
     let s = input.trim();
     if s.is_empty() || s.chars().count() > 140 {
@@ -132,9 +134,60 @@ pub fn is_pure_nl_memory_command(input: &str) -> bool {
     }
     let lower = s.to_lowercase();
 
-    // If the user clearly asks to perform an immediate desktop action alongside a preference
-    // (e.g., "帮我把文件保存到 D 盘，记住以后默认也放 D 盘"), let the desktop task run and handle
-    // the preference via post-task explicit memory learning!
+    // P2-01: explicit non-memory everyday phrases ("忘记密码了，帮我重置")
+    let non_memory_exclusions = [
+        "忘记密码",
+        "忘掉密码",
+        "密码忘了",
+        "忘记登录密码",
+        "忘记账号",
+        "forgot password",
+    ];
+    if non_memory_exclusions.iter().any(|ex| lower.contains(ex)) {
+        return false;
+    }
+
+    // 1. Explicit remember / preference / update prefixes (take precedence even if the saved rule
+    //    mentions a future action like "请记住以后帮我打开文件都用 VS Code")
+    let explicit_prefixes = [
+        "记住",
+        "请记住",
+        "帮我记住",
+        "记一下",
+        "以后默认",
+        "以后都",
+        "以后不要默认",
+        "以后不用",
+        "修改我的默认",
+        "更改我的默认",
+        "修改偏好",
+        "更新我的偏好",
+        "把我的默认",
+        "remember ",
+        "remember:",
+        "remember,",
+    ];
+    if explicit_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+
+    // 2. Explicit forget command
+    let forget_prefixes = [
+        "忘掉",
+        "忘记",
+        "请忘掉",
+        "请忘记",
+        "帮我忘掉",
+        "帮我忘记",
+        "删除记忆",
+        "清除记忆",
+        "forget ",
+    ];
+    if forget_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+
+    // If the user asks to perform an immediate desktop action, let the desktop task run
     let desktop_action_markers = [
         "帮我打开",
         "打开",
@@ -157,40 +210,6 @@ pub fn is_pure_nl_memory_command(input: &str) -> bool {
         return false;
     }
 
-    // 1. Explicit remember / preference statement
-    let remember_prefixes = [
-        "记住",
-        "请记住",
-        "帮我记住",
-        "记一下",
-        "以后默认",
-        "以后都",
-        "以后不要默认",
-        "以后不用",
-        "remember ",
-        "remember:",
-        "remember,",
-    ];
-    if remember_prefixes.iter().any(|p| lower.starts_with(p)) {
-        return true;
-    }
-
-    // 2. Explicit forget command
-    let forget_prefixes = [
-        "忘掉",
-        "忘记",
-        "请忘掉",
-        "请忘记",
-        "帮我忘掉",
-        "帮我忘记",
-        "删除记忆",
-        "清除记忆",
-        "forget ",
-    ];
-    if forget_prefixes.iter().any(|p| lower.starts_with(p)) {
-        return true;
-    }
-
     // 3. Explicit memory query
     let query_phrases = [
         "你记得我",
@@ -209,19 +228,16 @@ pub fn is_pure_nl_memory_command(input: &str) -> bool {
     false
 }
 
-/// Detects whether a desktop instruction or mid-task steer contains an explicit long-term
-/// memory request ("记住...", "以后默认...", "忘掉...") so post-task Learner runs even when
-/// `auto_learning == false` or `step_num <= 2`.
+/// Detects whether a desktop instruction or mid-task steer explicitly asks to save a preference.
+/// Note: background Learner NEVER receives `allow_modify_user_locked` from this flag (P0-03).
 pub fn contains_explicit_memory_intent(text: &str) -> bool {
     let lower = text.to_lowercase();
     let cues = [
-        "记住",
-        "记一下",
         "以后默认",
         "以后都默认",
         "以后不要默认",
         "以后优先",
-        "忘掉",
+        "忘掉我之前",
         "忘记我之前",
         "不要再记住",
         "remember that",
@@ -231,12 +247,16 @@ pub fn contains_explicit_memory_intent(text: &str) -> bool {
 }
 
 /// Pure eligibility gate deciding whether immediate post-task Learner should call the model.
+/// P1-07: smooth repeat of already-adopted memory (zero steer, zero stagnation, zero bypass)
+/// takes the 0-LLM fast-path even for multi-step tasks!
+#[allow(clippy::too_many_arguments)]
 pub fn should_run_immediate_learner(
     auto_learning: bool,
     planner_enabled: bool,
     learning_eligible: bool,
     privacy_touched: bool,
     has_explicit_memory_intent: bool,
+    smooth_adopted_repeat: bool,
     steer_count: u32,
     step_num: u32,
     stagnation_events: u32,
@@ -256,23 +276,37 @@ pub fn should_run_immediate_learner(
     if !auto_learning {
         return false;
     }
-    // High-value signals: user steer, self-healing bypass, stagnation, or non-trivial exploration (>=3 steps)
+    // High-value signals: user steer, self-healing bypass, stagnation
     if steer_count > 0 || bypass_succeeded || stagnation_events > 0 || bypassed_any {
         return true;
+    }
+    // P1-07: smooth routine repeat using existing adopted memory -> 0 LLM calls!
+    if smooth_adopted_repeat {
+        return false;
     }
     final_outcome == "completed" && step_num >= 3
 }
 
 /// Executes a pure natural-language memory management request synchronously (remember / update /
-/// forget / query) with verified disk persistence before reporting success (DESIGN.md §6.4).
+/// forget / query) with verified disk persistence & task/revision cancellation checks (DESIGN.md §6.4, P1-01).
 pub async fn handle_natural_language_memory(
     app: &AppHandle,
+    agent: &Arc<AgentController>,
+    task_id: u64,
+    expected_rev: u64,
     cfg: &AppConfig,
     input: &str,
     privacy_shield: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    if privacy_shield.load(Ordering::Acquire) {
-        return Err("隐私遮蔽处于开启状态，已暂停记忆管理操作".to_string());
+    let still_valid = || {
+        agent.is_active_task(task_id)
+            && agent.current_revision() == expected_rev
+            && !privacy_shield.load(Ordering::Acquire)
+            && !agent.is_task_privacy_touched()
+    };
+
+    if !still_valid() {
+        return Err("请求已取消或隐私遮蔽处于开启状态".to_string());
     }
     if is_unsafe_memory_content(input) {
         return Err("安全边界限制：不能通过记忆绕过安全确认或隐私保护规则".to_string());
@@ -290,7 +324,10 @@ pub async fn handle_natural_language_memory(
 
     // Offline fallback when Planner is disabled or unconfigured
     if !cfg.planner_enabled {
-        return fallback_local_nl_memory(&dir, input, &prefs);
+        if !still_valid() {
+            return Err("请求已取消，未写入记忆".to_string());
+        }
+        return fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget);
     }
 
     let existing_ctx = format_existing_memory_snapshot(&prefs, &books, &wfs);
@@ -305,7 +342,7 @@ pub async fn handle_natural_language_memory(
 
     let user_text = format!(
         "【用户指令】\n{}\n\n【当前已有记忆】\n{}",
-        input.trim(),
+        sanitize_free_text(input.trim(), 200),
         existing_ctx
     );
 
@@ -319,8 +356,13 @@ pub async fn handle_natural_language_memory(
     )
     .await;
 
+    // P1-01: re-check cancellation & privacy right after network await BEFORE fallback or commit!
+    if !still_valid() {
+        return Err("请求已取消或隐私保护已触发，未写入记忆".to_string());
+    }
+
     let Some(out) = outcome else {
-        return fallback_local_nl_memory(&dir, input, &prefs);
+        return fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget);
     };
 
     if let Some(u) = out.usage {
@@ -337,6 +379,10 @@ pub async fn handle_natural_language_memory(
     let Some(parsed) = out.data else {
         return Err("未能理解记忆指令格式，请换一种更明确的说法或在设置页「记忆」中直接管理".to_string());
     };
+
+    if !still_valid() {
+        return Err("请求已取消，未写入记忆".to_string());
+    }
 
     if !parsed.patch.no_op {
         let report = commit_patch_in(
@@ -355,6 +401,10 @@ pub async fn handle_natural_language_memory(
         if report.skipped_due_to_conflict {
             return Err("记忆库刚刚被同步修改，请重试一次以确保保存成功".to_string());
         }
+        // P1-01: NEVER falsely claim saved if all proposed items were filtered or unchanged!
+        if report.applied_changes == 0 {
+            return Err("未能保存该记忆变更（可能内容重复、被安全边界拦截或未找到目标条目），请检查设置页「记忆」".to_string());
+        }
     }
 
     let reply = parsed.reply.trim();
@@ -369,6 +419,8 @@ fn fallback_local_nl_memory(
     dir: &Path,
     input: &str,
     prefs: &[UserPreference],
+    expected_rev: u64,
+    expected_forget: u64,
 ) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.contains("记得") && (trimmed.contains("什么") || trimmed.contains("偏好") || trimmed.contains("吗")) {
@@ -389,6 +441,10 @@ fn fallback_local_nl_memory(
             return Err("请说明需要记住的具体内容".to_string());
         }
         let _g = io_lock().lock().unwrap();
+        let st = load_memory_state_in(dir)?;
+        if st.memory_revision != expected_rev || st.forget_epoch != expected_forget {
+            return Err("记忆库刚刚被同步修改，请重试一次".to_string());
+        }
         crate::memory::save_preference_in(
             dir,
             None,
@@ -502,17 +558,19 @@ async fn run_post_task_learner(
         return Ok(());
     }
 
+    // P0-03: background Learner NEVER gets blanket permission to modify/delete user_locked entries
+    // or bypass anti-resurrection! Only dedicated NL memory commands hold `allow_modify_user_locked=true`.
     let report = commit_patch_in(
         &dir,
         &proposal,
         CommitOptions {
             source: ExperienceSource::Distilled,
-            allow_modify_user_locked: has_explicit_memory_intent,
+            allow_modify_user_locked: false,
             expected_forget_epoch: Some(snapshot_forget),
             expected_memory_revision: Some(snapshot_rev),
             trace_id: Some(trace.task_id.clone()),
             trace_finished_at: trace.finished_at,
-            bypass_anti_resurrection: has_explicit_memory_intent,
+            bypass_anti_resurrection: false,
         },
     )?;
 
@@ -522,10 +580,21 @@ async fn run_post_task_learner(
             changes = report.applied_changes,
             "后台即时学习已安全提交记忆变更"
         );
-        // Task-ID isolated gentle pill hint: NEVER overwrites a newly started task (DESIGN.md §6.7)
+        // P0-04: emit lightweight dedicated `"memory-hint"` event ONLY — NEVER broadcast a stale
+        // full `RuntimeState` or touch `sync_hook_arming`!
         if let Some(hint) = report.feedback_hint.filter(|h| !h.trim().is_empty()) {
-            if let Some(rt) = agent.append_memory_hint_if_same_task(task_id, hint.trim()) {
-                broadcast_runtime_state_ext(app, &rt);
+            if let Some((rev, updated_msg)) =
+                agent.append_memory_hint_if_same_task(task_id, hint.trim())
+            {
+                let _ = app.emit_to(
+                    "pill",
+                    "memory-hint",
+                    serde_json::json!({
+                        "taskId": task_id,
+                        "revision": rev,
+                        "statusMessage": updated_msg,
+                    }),
+                );
             }
         }
     }
@@ -558,10 +627,19 @@ pub(crate) fn commit_patch_in(
     let _g = io_lock().lock().unwrap();
     let mut st = load_memory_state_in(dir)?;
 
-    // Concurrency & anti-resurrection check: if user deleted/cleared memory while background
-    // Learner/Dreaming was in-flight, abort the stale commit cleanly!
+    // Concurrency & anti-resurrection check (P0-03): if user edited, deleted, or cleared memory
+    // while background Learner/Dreaming/NL call was in-flight, abort the stale commit cleanly!
     if let Some(exp_epoch) = opts.expected_forget_epoch {
         if st.forget_epoch != exp_epoch {
+            return Ok(CommitReport {
+                applied_changes: 0,
+                skipped_due_to_conflict: true,
+                feedback_hint: None,
+            });
+        }
+    }
+    if let Some(exp_rev) = opts.expected_memory_revision {
+        if st.memory_revision != exp_rev {
             return Ok(CommitReport {
                 applied_changes: 0,
                 skipped_due_to_conflict: true,
@@ -787,6 +865,10 @@ pub(crate) fn commit_patch_in(
                 item.status = target_status;
                 item.consecutive_fails = 0;
                 item.updated_at = now;
+                if opts.source == ExperienceSource::UserExplicit {
+                    item.source = ExperienceSource::UserExplicit;
+                    item.user_locked = true;
+                }
                 if target_status == ExperienceStatus::Verified {
                     item.last_verified_at = now;
                 }
@@ -906,6 +988,10 @@ pub(crate) fn commit_patch_in(
             if !pb_refs.is_empty() {
                 existing.playbook_refs = pb_refs;
             }
+            if opts.source == ExperienceSource::UserExplicit {
+                existing.source = ExperienceSource::UserExplicit;
+                existing.user_locked = true;
+            }
             existing.updated_at = now;
             existing.last_verified_at = now;
             wfs_changed = true;
@@ -979,7 +1065,9 @@ fn format_existing_memory_snapshot(
         for p in prefs.iter().take(20) {
             out.push_str(&format!(
                 "- [id={}] {} (userLocked={})\n",
-                p.id, p.content, p.user_locked
+                p.id,
+                sanitize_free_text(&p.content, 120),
+                p.user_locked
             ));
         }
     }
@@ -988,11 +1076,14 @@ fn format_existing_memory_snapshot(
         out.push_str("（暂无）\n");
     } else {
         for (k, pb) in books.iter().take(12) {
-            out.push_str(&format!("应用「{k}」：\n"));
+            out.push_str(&format!("应用「{}」：\n", sanitize_free_text(k, 40)));
             for e in pb.experiences.iter().take(8) {
                 out.push_str(&format!(
                     "  - [id={}] {} (status={:?}, userLocked={})\n",
-                    e.id, e.content, e.status, e.user_locked
+                    e.id,
+                    sanitize_free_text(&e.content, 120),
+                    e.status,
+                    e.user_locked
                 ));
             }
         }
@@ -1002,7 +1093,9 @@ fn format_existing_memory_snapshot(
         for w in wfs.iter().take(10) {
             out.push_str(&format!(
                 "- [id={}] {} (userLocked={})\n",
-                w.id, w.title, w.user_locked
+                w.id,
+                sanitize_free_text(&w.title, 80),
+                w.user_locked
             ));
         }
     }
@@ -1021,7 +1114,9 @@ fn format_existing_memory_for_apps(
     for p in prefs.iter().take(12) {
         out.push_str(&format!(
             "- [id={}] {} (userLocked={})\n",
-            p.id, p.content, p.user_locked
+            p.id,
+            sanitize_free_text(&p.content, 120),
+            p.user_locked
         ));
     }
     out.push_str("\n相关应用已有经验：\n");
@@ -1036,22 +1131,31 @@ fn format_existing_memory_for_apps(
         if !relevant {
             continue;
         }
-        out.push_str(&format!("应用「{k}」：\n"));
+        out.push_str(&format!("应用「{}」：\n", sanitize_free_text(k, 40)));
         for e in pb.experiences.iter().take(12) {
             out.push_str(&format!(
                 "  - [id={}] {} | 前提:{} | 状态:{:?} | userLocked:{}\n",
-                e.id, e.content, e.precondition, e.status, e.user_locked
+                e.id,
+                sanitize_free_text(&e.content, 120),
+                sanitize_free_text(&e.precondition, 80),
+                e.status,
+                e.user_locked
             ));
         }
     }
     if !wfs.is_empty() {
         out.push_str("\n相关常用流程：\n");
         for w in wfs.iter().take(8) {
+            let steps_clean: Vec<String> = w
+                .steps
+                .iter()
+                .map(|s| sanitize_free_text(s, 80))
+                .collect();
             out.push_str(&format!(
                 "- [id={}] {} -> {}\n",
                 w.id,
-                w.title,
-                w.steps.join(" → ")
+                sanitize_free_text(&w.title, 80),
+                steps_clean.join(" → ")
             ));
         }
     }
@@ -1076,11 +1180,74 @@ mod tests {
         assert!(is_pure_nl_memory_command("以后不要默认用 Edge 了，改成 Chrome"));
         assert!(is_pure_nl_memory_command("忘掉我之前说的默认保存位置"));
         assert!(is_pure_nl_memory_command("你记得我平时用什么浏览器吗？"));
+        // P2-01 cases
+        assert!(is_pure_nl_memory_command("修改我的默认浏览器为 Edge"));
+        assert!(is_pure_nl_memory_command("请记住以后帮我打开文件都用 VS Code"));
+        assert!(!is_pure_nl_memory_command("忘记密码了，帮我重置"));
 
         // Normal desktop commands must NOT be hijacked
         assert!(!is_pure_nl_memory_command("打开微信把刚才下载的文件发给小王"));
         assert!(!is_pure_nl_memory_command("帮我打开计算器算 123*456"));
         assert!(!is_pure_nl_memory_command("导出 Excel 表格为 PDF"));
+    }
+
+    #[test]
+    fn commit_patch_rejects_stale_memory_revision_after_user_edit() {
+        // P0-03 regression: user edits preference -> memory_revision bumps (forget_epoch unchanged) ->
+        // in-flight stale patch MUST be rejected!
+        let dir = temp_dir("rev_conflict");
+        fs::create_dir_all(&dir).unwrap();
+        let prefs = crate::memory::save_preference_in(
+            &dir,
+            None,
+            "默认使用 Edge".to_string(),
+            ExperienceSource::UserExplicit,
+            true,
+            "用户设置",
+        )
+        .unwrap();
+        let id = prefs[0].id.clone();
+        let st_snap = load_memory_state_in(&dir).unwrap();
+
+        // User edits the preference concurrently -> memory_revision increments, forget_epoch stays same
+        crate::memory::save_preference_in(
+            &dir,
+            Some(id.clone()),
+            "默认使用 Firefox".to_string(),
+            ExperienceSource::UserExplicit,
+            true,
+            "用户修改",
+        )
+        .unwrap();
+
+        let stale_patch = MemoryPatchProposal {
+            no_op: false,
+            preferences_add: vec![PrefProposal {
+                content: "默认使用 Chrome".to_string(),
+                is_explicit_user_statement: true,
+                replace_id: Some(id.clone()),
+                evidence_summary: "过期指令".to_string(),
+            }],
+            ..Default::default()
+        };
+        let rep = commit_patch_in(
+            &dir,
+            &stale_patch,
+            CommitOptions {
+                source: ExperienceSource::UserExplicit,
+                allow_modify_user_locked: true,
+                expected_forget_epoch: Some(st_snap.forget_epoch),
+                expected_memory_revision: Some(st_snap.memory_revision),
+                trace_id: None,
+                trace_finished_at: now_ms(),
+                bypass_anti_resurrection: true,
+            },
+        )
+        .unwrap();
+        assert!(rep.skipped_due_to_conflict);
+        assert_eq!(load_preferences_in(&dir).unwrap()[0].content, "默认使用 Firefox");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1218,22 +1385,26 @@ mod tests {
     }
 
     #[test]
-    fn immediate_learner_gate_blocks_privacy_and_skips_trivial_runs() {
+    fn immediate_learner_gate_blocks_privacy_and_skips_trivial_or_smooth_repeat_runs() {
         // Privacy touched -> ALWAYS false even with explicit intent
         assert!(!should_run_immediate_learner(
-            true, true, false, true, true, 2, 10, 1, true, true, "completed", false
+            true, true, false, true, true, false, 2, 10, 1, true, true, "completed", false
         ));
         // Routine 1-step task without steer -> 0 LLM calls
         assert!(!should_run_immediate_learner(
-            true, true, true, false, false, 0, 1, 0, false, false, "completed", false
+            true, true, true, false, false, false, 0, 1, 0, false, false, "completed", false
+        ));
+        // P1-07: smooth multi-step repeat using adopted memory -> 0 LLM calls!
+        assert!(!should_run_immediate_learner(
+            true, true, true, false, false, true, 0, 6, 0, false, false, "completed", false
         ));
         // Auto-learning OFF, but user explicitly asked to remember -> runs!
         assert!(should_run_immediate_learner(
-            false, true, true, false, true, 0, 1, 0, false, false, "completed", false
+            false, true, true, false, true, false, 0, 1, 0, false, false, "completed", false
         ));
         // Steer occurred -> high priority signal
         assert!(should_run_immediate_learner(
-            true, true, true, false, false, 1, 2, 0, false, false, "completed", false
+            true, true, true, false, false, true, 1, 2, 0, false, false, "completed", false
         ));
     }
 }

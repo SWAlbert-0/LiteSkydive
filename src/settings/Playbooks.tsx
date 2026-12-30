@@ -127,6 +127,11 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   const [overview, setOverview] = useState<MemoryOverview | null>(null);
 
   const [status, setStatus] = useState("");
+  const [loadErrors, setLoadErrors] = useState<{
+    prefs?: string;
+    apps?: string;
+    workflows?: string;
+  }>({});
   const [busy, setBusy] = useState(true);
   const [organizing, setOrganizing] = useState(false);
 
@@ -158,16 +163,33 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   async function refreshAll(silentStatus = false) {
     setBusy(true);
     try {
-      const [nextPrefs, nextBooks, nextWfs, nextOverview] = await Promise.all([
-        invoke<UserPreference[]>("list_preferences").catch(() => [] as UserPreference[]),
-        invoke<Books>("list_playbooks").catch(() => ({}) as Books),
-        invoke<WorkflowEntry[]>("list_workflows").catch(() => [] as WorkflowEntry[]),
-        invoke<MemoryOverview>("get_memory_overview").catch(() => null),
+      // P2-03: use Promise.allSettled so corrupted JSON files surface explicit errors instead of showing empty!
+      const [prefsRes, booksRes, wfsRes, ovRes] = await Promise.allSettled([
+        invoke<UserPreference[]>("list_preferences"),
+        invoke<Books>("list_playbooks"),
+        invoke<WorkflowEntry[]>("list_workflows"),
+        invoke<MemoryOverview>("get_memory_overview"),
       ]);
-      setPrefs(nextPrefs);
-      setBooks(nextBooks);
-      setWorkflows(nextWfs);
-      setOverview(nextOverview);
+      const nextErrs: { prefs?: string; apps?: string; workflows?: string } = {};
+      if (prefsRes.status === "fulfilled") {
+        setPrefs(prefsRes.value);
+      } else {
+        nextErrs.prefs = String(prefsRes.reason);
+      }
+      if (booksRes.status === "fulfilled") {
+        setBooks(booksRes.value);
+      } else {
+        nextErrs.apps = String(booksRes.reason);
+      }
+      if (wfsRes.status === "fulfilled") {
+        setWorkflows(wfsRes.value);
+      } else {
+        nextErrs.workflows = String(wfsRes.reason);
+      }
+      if (ovRes.status === "fulfilled") {
+        setOverview(ovRes.value);
+      }
+      setLoadErrors(nextErrs);
       if (!silentStatus) setStatus("");
     } catch (error) {
       setStatus(String(error));
@@ -540,11 +562,32 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
         </div>
       )}
 
+      {(loadErrors.prefs || loadErrors.apps || loadErrors.workflows) && (
+        <div className="memory-confirm-banner" role="alert">
+          <div className="memory-confirm-text">
+            <strong>部分记忆文件读取失败（已拒绝用空库覆盖以保护数据）</strong>
+            <div style={{ marginTop: 4, fontSize: 12 }}>
+              {[loadErrors.prefs, loadErrors.apps, loadErrors.workflows].filter(Boolean).join("；")}
+            </div>
+          </div>
+          <button type="button" className="btn" onClick={() => void refreshAll()}>
+            重试加载
+          </button>
+        </div>
+      )}
+
       {/* TAB 1: MY PREFERENCES */}
       {section === "prefs" && (
         <div className="group">
           <div className="group-box">
-            {prefs.length === 0 && !addingPref ? (
+            {loadErrors.prefs ? (
+              <div className="memory-empty" style={{ border: "none", borderRadius: 0 }}>
+                <div className="memory-empty-title">偏好文件读取异常</div>
+                <p className="memory-empty-desc">
+                  已锁定该分区的修改以避免覆盖损坏文件，请先修复或备份本地 preferences.json。
+                </p>
+              </div>
+            ) : prefs.length === 0 && !addingPref ? (
               <div className="memory-empty" style={{ border: "none", borderRadius: 0 }}>
                 <div className="memory-empty-icon">
                   <Heart size={19} />
@@ -655,7 +698,8 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
               })
             )}
 
-            {addingPref ? (
+            {!loadErrors.prefs &&
+              (addingPref ? (
               <form className="memory-simple-row" onSubmit={handleAddPref}>
                 <div className="memory-inline-edit">
                   <input
@@ -691,7 +735,7 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
                   <span>添加偏好</span>
                 </button>
               </div>
-            )}
+            ))}
           </div>
         </div>
       )}

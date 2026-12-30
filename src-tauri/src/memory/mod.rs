@@ -131,7 +131,8 @@ pub struct MemoryMeta {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybookEntry {
     /// Stable ID allowing L2 `WorkflowEntry.playbook_refs` to link cleanly to L1 playbooks.
-    #[serde(default = "new_uuid")]
+    /// Uses empty default on deserialize so `ensure_migrated()` assigns a deterministic ID for legacy entries (P1-03).
+    #[serde(default)]
     pub id: String,
     pub app_key: String,
     #[serde(default)]
@@ -158,11 +159,11 @@ pub struct PlaybookEntry {
 }
 
 impl PlaybookEntry {
-    /// Backfills structured `experiences` from legacy `verified_routes` / `user_tips` if needed,
-    /// keeping V1.0 `playbooks.json` seamlessly usable without data loss.
+    /// Backfills structured `experiences` from legacy `verified_routes` / `user_tips` using
+    /// **deterministic IDs** (P1-03) so repeated loads before first save ALWAYS match on edit/delete.
     pub fn ensure_migrated(&mut self) {
         if self.id.trim().is_empty() {
-            self.id = new_uuid();
+            self.id = deterministic_mig_id("pb", &self.app_key, "");
         }
         let existing_norms: HashSet<String> = self
             .experiences
@@ -185,7 +186,7 @@ impl PlaybookEntry {
                     _ => ExperienceStatus::Verified,
                 };
                 to_add.push(ExperienceItem {
-                    id: new_uuid(),
+                    id: deterministic_mig_id("route", &self.app_key, &sig),
                     content: trimmed.to_string(),
                     precondition: String::new(),
                     expected_signal: String::new(),
@@ -217,7 +218,7 @@ impl PlaybookEntry {
                 && !to_add.iter().any(|x| normalize_signature(&x.content) == sig)
             {
                 to_add.push(ExperienceItem {
-                    id: new_uuid(),
+                    id: deterministic_mig_id("tip", &self.app_key, &sig),
                     content: trimmed.to_string(),
                     precondition: String::new(),
                     expected_signal: String::new(),
@@ -482,6 +483,23 @@ fn default_true() -> bool {
 
 pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Deterministic 64-bit FNV-1a migration ID so legacy V1.0 entries keep identical IDs across reads (P1-03).
+pub fn deterministic_mig_id(kind: &str, app_key: &str, sig: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in kind
+        .as_bytes()
+        .iter()
+        .chain(b"|")
+        .chain(app_key.to_lowercase().as_bytes())
+        .chain(b"|")
+        .chain(sig.as_bytes())
+    {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("mig-{kind}-{hash:016x}")
 }
 
 pub fn now_ms() -> i64 {
@@ -949,11 +967,17 @@ pub(crate) fn delete_experience_item_in(
     let mut st = load_memory_state_in(dir)?;
     let now = now_ms();
 
+    let mut found = false;
     let mut remove_app = false;
     if let Some(entry) = books.get_mut(app_key) {
         if let Some(pos) = entry.experiences.iter().position(|e| e.id == exp_id) {
+            found = true;
             let removed = entry.experiences.remove(pos);
             st.record_forgotten_signature("experience", app_key, &removed.content);
+            // P1-02: mark originating evidence traces consumed so Dreaming cannot rephrase & resurrect it
+            for tid in &removed.evidence_task_ids {
+                st.mark_trace_consumed(tid);
+            }
             st.forget_epoch = st.forget_epoch.saturating_add(1);
             entry.updated_at = now;
             entry.sync_legacy_routes();
@@ -962,13 +986,17 @@ pub(crate) fn delete_experience_item_in(
             }
         }
     }
+    if !found {
+        return Err("未找到对应的经验条目".to_string());
+    }
     if remove_app {
         books.remove(app_key);
     }
 
     st.memory_revision = st.memory_revision.saturating_add(1);
-    save_playbooks_in(dir, &books)?;
+    // P1-02: persist forget watermark FIRST before saving updated playbooks
     save_memory_state_in(dir, &st)?;
+    save_playbooks_in(dir, &books)?;
     Ok(books)
 }
 
@@ -1103,8 +1131,8 @@ pub(crate) fn delete_workflow_in(dir: &Path, id: &str) -> Result<Vec<WorkflowEnt
         st.forget_epoch = st.forget_epoch.saturating_add(1);
     }
     st.memory_revision = st.memory_revision.saturating_add(1);
-    save_workflows_in(dir, &list)?;
     save_memory_state_in(dir, &st)?;
+    save_workflows_in(dir, &list)?;
     Ok(list)
 }
 
@@ -1211,8 +1239,8 @@ pub(crate) fn delete_preference_in(dir: &Path, id: &str) -> Result<Vec<UserPrefe
         st.forget_epoch = st.forget_epoch.saturating_add(1);
     }
     st.memory_revision = st.memory_revision.saturating_add(1);
-    save_preferences_in(dir, &prefs)?;
     save_memory_state_in(dir, &st)?;
+    save_preferences_in(dir, &prefs)?;
     Ok(prefs)
 }
 
@@ -1226,7 +1254,8 @@ pub fn clear_all_memory() -> Result<(), String> {
 }
 
 pub(crate) fn clear_all_memory_in(dir: &Path) -> Result<(), String> {
-    let mut st = load_memory_state_in(dir).unwrap_or_default();
+    // P1-02: NEVER reset a corrupted memory_state.json silently — propagate error!
+    let mut st = load_memory_state_in(dir)?;
     let now = now_ms();
     st.memory_revision = st.memory_revision.saturating_add(1);
     st.forget_epoch = st.forget_epoch.saturating_add(1);
@@ -1235,10 +1264,11 @@ pub(crate) fn clear_all_memory_in(dir: &Path) -> Result<(), String> {
     st.forgotten_items.clear();
     st.dirty_apps.clear();
 
+    // P1-02: persist forget watermark FIRST before clearing data files
+    save_memory_state_in(dir, &st)?;
     save_playbooks_in(dir, &BTreeMap::new())?;
     save_workflows_in(dir, &[])?;
     save_preferences_in(dir, &[])?;
-    save_memory_state_in(dir, &st)?;
     Ok(())
 }
 
@@ -1387,12 +1417,23 @@ mod tests {
         }"#;
         fs::write(playbooks_path_in(&dir), legacy_json).unwrap();
         let books = load_playbooks_in(&dir).unwrap();
+        let books_again = load_playbooks_in(&dir).unwrap();
         let wx = books.get("微信").unwrap();
+        let wx2 = books_again.get("微信").unwrap();
         assert!(!wx.id.is_empty());
+        // P1-03: deterministic IDs must be identical across reloads before first write!
+        assert_eq!(wx.id, wx2.id);
+        assert_eq!(wx.experiences[0].id, wx2.experiences[0].id);
+        assert_eq!(wx.experiences[1].id, wx2.experiences[1].id);
         assert_eq!(wx.experiences.len(), 2);
         let user_tip = wx.experiences.iter().find(|e| e.content.contains("昵称")).unwrap();
         assert!(user_tip.user_locked);
         assert_eq!(user_tip.source, ExperienceSource::UserExplicit);
+        // Deleting migrated item on first try must succeed cleanly!
+        let exp0_id = wx.experiences[0].id.clone();
+        let after = delete_experience_item_in(&dir, "微信", &exp0_id).unwrap();
+        assert_eq!(after["微信"].experiences.len(), 1);
+        assert!(delete_experience_item_in(&dir, "微信", "nonexistent-id").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

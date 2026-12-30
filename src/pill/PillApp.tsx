@@ -37,9 +37,22 @@ export default function PillApp() {
     const u2 = listen<boolean>("focus-command-input", () => {
       setTimeout(() => inputRef.current?.focus(), 40);
     });
+    // P0-04: lightweight dedicated memory-hint event (never touches hook arming or newer tasks)
+    const u3 = listen<{ taskId: number; revision: number; statusMessage: string }>(
+      "memory-hint",
+      (e) => {
+        setRuntime((prev) => {
+          if (!prev || prev.active || prev.revision !== e.payload.revision) {
+            return prev;
+          }
+          return { ...prev, statusMessage: e.payload.statusMessage };
+        });
+      }
+    );
     return () => {
       u1.then((f) => f());
       u2.then((f) => f());
+      u3.then((f) => f());
     };
   }, []);
 
