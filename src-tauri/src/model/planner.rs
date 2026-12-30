@@ -17,16 +17,152 @@ pub const PLANNER_HARD_TIMEOUT_SECS: u64 = 7;
 /// Bounded output token budget so Planner stays concise and returns structured JSON quickly.
 pub const PLANNER_MAX_TOKENS: u32 = 512;
 
-/// Kept-alive HTTP client pool for zero-startup-cost on-demand Planner calls.
+/// Kept-alive HTTP client pool for zero-startup-cost on-demand Planner calls (7s hard SLA).
 fn planner_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(PLANNER_HARD_TIMEOUT_SECS))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+/// Shared keep-alive HTTP client pool for offline/interactive text memory roles (`Dreaming`,
+/// `Learner`, `NL Memory`), avoiding per-call cold TLS handshakes while allowing per-request
+/// `.timeout(...)` budgets suited to reasoning models (e.g. `MiniMax-M4`).
+fn text_role_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Categorized failure reason for memory-role HTTP calls so logs and Settings UI can distinguish
+/// timeouts, network/TLS issues, auth failures, invalid model configs, rate limits, and bad JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextRoleError {
+    PrivacyShielded,
+    NotConfigured(String),
+    Timeout { timeout_secs: u64, elapsed_ms: u64 },
+    Network { detail: String, elapsed_ms: u64 },
+    Auth { status: u16, detail: String },
+    ModelConfig { status: u16, detail: String },
+    RateLimited { status: u16, detail: String },
+    ServerError { status: u16, detail: String },
+    InvalidJson { detail: String },
+}
+
+impl TextRoleError {
+    /// Returns whether a single transient backoff retry is safe and useful.
+    /// NEVER retries auth/config errors, privacy blocks, or full-budget timeouts.
+    pub fn is_transient_retryable(&self) -> bool {
+        matches!(self, TextRoleError::Network { .. } | TextRoleError::ServerError { .. })
+    }
+
+    /// Formats a clear, actionable Chinese message for Settings UI / pill feedback while assuring
+    /// the user that existing memories were preserved untouched.
+    pub fn user_message(&self, model: &str) -> String {
+        let model_label = if model.trim().is_empty() {
+            "规划模型"
+        } else {
+            model.trim()
+        };
+        match self {
+            TextRoleError::PrivacyShielded => "隐私遮蔽已开启，已中止记忆整理".to_string(),
+            TextRoleError::NotConfigured(msg) => msg.clone(),
+            TextRoleError::Timeout { timeout_secs, .. } => format!(
+                "规划模型（{model_label}）响应超时（超过 {timeout_secs} 秒），已有记忆已保留，请重试或在「模型与接口」换用响应更快的规划模型"
+            ),
+            TextRoleError::Network { .. } => {
+                "无法连接到规划模型接口（网络、TLS 或代理异常），已有记忆已保留，请检查网络连接或接口地址后重试".to_string()
+            }
+            TextRoleError::Auth { status, .. } => format!(
+                "规划模型鉴权失败（HTTP {status}），请检查「模型与接口」中对应服务商的 API Key 是否有效"
+            ),
+            TextRoleError::ModelConfig { status, detail } => {
+                if detail.is_empty() {
+                    format!("规划模型配置或参数错误（HTTP {status}），请检查模型名称与接口地址")
+                } else {
+                    format!("规划模型配置错误（HTTP {status}）：{detail}，请检查「模型与接口」配置")
+                }
+            }
+            TextRoleError::RateLimited { status, .. } => format!(
+                "规划模型触发限流或配额不足（HTTP {status}），已有记忆已保留，请稍后重试"
+            ),
+            TextRoleError::ServerError { status, .. } => format!(
+                "规划模型服务商暂时异常（HTTP {status}），已有记忆已保留，请稍后重试"
+            ),
+            TextRoleError::InvalidJson { .. } => format!(
+                "规划模型（{model_label}）返回格式无法解析（可能因思考过程过长被截断），已有记忆已保留，请重试"
+            ),
+        }
+    }
+}
+
+/// Formats full `reqwest::Error` diagnostic tags & underlying cause chain so logs never hide
+/// timeouts or DNS/TLS root causes behind the opaque `error sending request for url (...)` string.
+pub fn describe_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut causes = Vec::new();
+    let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && causes.last().map(|p: &String| p != &s).unwrap_or(true) {
+            causes.push(s);
+        }
+        cur = src.source();
+    }
+    let cause_str = if causes.is_empty() {
+        err.to_string()
+    } else {
+        causes.join(" -> ")
+    };
+    format!(
+        "timeout={} connect={} request={} body={} decode={} cause=\"{}\"",
+        err.is_timeout(),
+        err.is_connect(),
+        err.is_request(),
+        err.is_body(),
+        err.is_decode(),
+        cause_str
+    )
+}
+
+/// Extracts a concise human-readable error message from a provider JSON error response if present.
+fn extract_provider_error_detail(raw_body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw_body) {
+        if let Some(msg) = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()))
+            .or_else(|| v.get("base_resp").and_then(|b| b.get("status_msg")).and_then(|m| m.as_str()))
+        {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(120).collect();
+            }
+        }
+    }
+    raw_body.trim().chars().take(120).collect()
+}
+
+/// Classifies non-2xx HTTP responses into structured `TextRoleError` variants.
+pub fn classify_http_status_error(status: u16, raw_body: &str) -> TextRoleError {
+    let detail = extract_provider_error_detail(raw_body);
+    match status {
+        401 | 403 => TextRoleError::Auth { status, detail },
+        402 | 429 => TextRoleError::RateLimited { status, detail },
+        500..=599 => TextRoleError::ServerError { status, detail },
+        _ => TextRoleError::ModelConfig { status, detail },
+    }
 }
 
 /// Minimal stateless snapshot passed to the Planner for consultation, unsticking, or verification.
@@ -310,21 +446,44 @@ pub fn parse_planner_json<T: DeserializeOwned>(raw: &str) -> Option<T> {
     serde_json::from_str::<T>(slice).ok()
 }
 
-fn find_planner_provider<'a>(cfg: &'a AppConfig) -> Option<&'a ProviderProfile> {
-    if !cfg.planner_enabled || cfg.planner_model.trim().is_empty() {
-        return None;
+fn validate_planner_provider<'a>(cfg: &'a AppConfig) -> Result<&'a ProviderProfile, TextRoleError> {
+    if !cfg.planner_enabled {
+        return Err(TextRoleError::NotConfigured(
+            "请先在「模型与接口」中启用规划模型".to_string(),
+        ));
     }
-    let provider = cfg
+    if cfg.planner_model.trim().is_empty() {
+        return Err(TextRoleError::NotConfigured(
+            "规划模型名称为空，请在「模型与接口」中填写规划模型".to_string(),
+        ));
+    }
+    let Some(provider) = cfg
         .providers
         .iter()
-        .find(|p| p.id == cfg.planner_provider)?;
+        .find(|p| p.id == cfg.planner_provider)
+    else {
+        return Err(TextRoleError::NotConfigured(format!(
+            "未找到规划模型服务商「{}」，请在「模型与接口」中重新选择",
+            cfg.planner_provider
+        )));
+    };
     if provider.api_base.trim().is_empty() {
-        return None;
+        return Err(TextRoleError::NotConfigured(format!(
+            "规划模型服务商「{}」的接口地址（Base URL）为空",
+            provider.name
+        )));
     }
     if provider.id != "ollama" && provider.api_key.trim().is_empty() {
-        return None;
+        return Err(TextRoleError::NotConfigured(format!(
+            "规划模型服务商「{}」尚未填写 API Key，请在「模型与接口」中配置",
+            provider.name
+        )));
     }
-    Some(provider)
+    Ok(provider)
+}
+
+fn find_planner_provider<'a>(cfg: &'a AppConfig) -> Option<&'a ProviderProfile> {
+    validate_planner_provider(cfg).ok()
 }
 
 fn cap_screenshot_b64(b64: &str) -> Option<String> {
@@ -451,7 +610,8 @@ async fn execute_planner_call<T: DeserializeOwned>(
                     tracing::warn!(
                         provider = %provider_id,
                         model = %model,
-                        error = %e,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        detail = %describe_reqwest_error(&e),
                         "Planner HTTP 请求失败"
                     );
                     return None;
@@ -529,9 +689,231 @@ async fn execute_planner_call<T: DeserializeOwned>(
     }
 }
 
-/// Reuses the configured Planner HTTP infrastructure for text-only memory roles
-/// (`Learner`, `Dreaming`, and natural-language memory management) with custom timeout,
-/// token cap, and lock-free privacy shield checks (DESIGN.md §6.1 / §6.4).
+/// Detailed memory-role HTTP caller (`Dreaming`, `Learner`, `NL Memory`) reusing a shared
+/// keep-alive client with per-request timeout, 1x transient network/5xx retry, explicit privacy
+/// checks before every attempt, and rich categorized `TextRoleError` diagnostics.
+pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
+    cfg: &AppConfig,
+    system_prompt: &str,
+    user_text: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
+    privacy_shield: Option<&Arc<AtomicBool>>,
+) -> Result<PlannerCallOutcome<T>, TextRoleError> {
+    if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(TextRoleError::PrivacyShielded);
+    }
+    let provider = validate_planner_provider(cfg)?;
+    let model = cfg.planner_model.trim().to_string();
+    let base = provider.api_base.trim().trim_end_matches('/').to_string();
+    let url = format!("{base}/chat/completions");
+    let api_key = provider.api_key.trim().to_string();
+    let provider_id = provider.id.clone();
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs);
+    let client = text_role_http_client();
+    let body = build_planner_request_body(
+        &provider_id,
+        &model,
+        system_prompt,
+        user_text,
+        None,
+        max_tokens,
+    );
+
+    let fut = async {
+        for attempt in 0..2 {
+            if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+                tracing::info!(provider = %provider_id, "记忆角色发送前检测到隐私遮蔽开启，中止请求");
+                return Err(TextRoleError::PrivacyShielded);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.as_millis() < 500 {
+                return Err(TextRoleError::Timeout {
+                    timeout_secs,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+
+            let mut req = client.post(&url).timeout(remaining).json(&body);
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let diag = describe_reqwest_error(&e);
+                    tracing::warn!(
+                        provider = %provider_id,
+                        model = %model,
+                        attempt = attempt + 1,
+                        elapsed_ms = elapsed_ms,
+                        timeout_s = timeout_secs,
+                        detail = %diag,
+                        "记忆角色 HTTP 请求失败"
+                    );
+                    let err = if e.is_timeout() {
+                        TextRoleError::Timeout {
+                            timeout_secs,
+                            elapsed_ms,
+                        }
+                    } else {
+                        TextRoleError::Network {
+                            detail: diag,
+                            elapsed_ms,
+                        }
+                    };
+                    if attempt == 0
+                        && err.is_transient_retryable()
+                        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(8)
+                    {
+                        tracing::info!(provider = %provider_id, model = %model, "检测到瞬时网络异常，600ms 后重试记忆角色请求 1 次");
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let status = resp.status();
+            let raw_body = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let diag = describe_reqwest_error(&e);
+                    tracing::warn!(
+                        provider = %provider_id,
+                        model = %model,
+                        attempt = attempt + 1,
+                        elapsed_ms = elapsed_ms,
+                        detail = %diag,
+                        "记忆角色读取响应体失败"
+                    );
+                    let err = if e.is_timeout() {
+                        TextRoleError::Timeout {
+                            timeout_secs,
+                            elapsed_ms,
+                        }
+                    } else {
+                        TextRoleError::Network {
+                            detail: diag,
+                            elapsed_ms,
+                        }
+                    };
+                    if attempt == 0
+                        && err.is_transient_retryable()
+                        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(8)
+                    {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if !status.is_success() {
+                let preview: String = raw_body.chars().take(240).collect();
+                tracing::warn!(
+                    provider = %provider_id,
+                    model = %model,
+                    attempt = attempt + 1,
+                    status = status.as_u16(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    body = %preview,
+                    "记忆角色 HTTP 返回非成功状态"
+                );
+                let err = classify_http_status_error(status.as_u16(), &raw_body);
+                if attempt == 0
+                    && err.is_transient_retryable()
+                    && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(8)
+                {
+                    tracing::info!(provider = %provider_id, status = status.as_u16(), "服务端临时异常，600ms 后重试记忆角色请求 1 次");
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let resp_json: Value = serde_json::from_str(&raw_body).map_err(|e| {
+                tracing::warn!(
+                    provider = %provider_id,
+                    model = %model,
+                    error = %e,
+                    "记忆角色响应体非合法 JSON"
+                );
+                TextRoleError::InvalidJson {
+                    detail: format!("响应体 JSON 解析失败: {e}"),
+                }
+            })?;
+
+            let usage = extract_usage(&resp_json);
+            let finish_reason = resp_json
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("unknown");
+            let parsed = extract_assistant_text(&resp_json).and_then(|txt| {
+                let res = parse_planner_json::<T>(&txt);
+                if res.is_none() {
+                    let preview: String = txt.chars().take(240).collect();
+                    tracing::warn!(
+                        provider = %provider_id,
+                        model = %model,
+                        finish_reason = %finish_reason,
+                        preview = %preview,
+                        "记忆角色 JSON 解析失败（仍保留费用统计）"
+                    );
+                }
+                res
+            });
+            tracing::info!(
+                provider = %provider_id,
+                model = %model,
+                latency_ms = started.elapsed().as_millis() as u64,
+                parsed_ok = parsed.is_some(),
+                finish_reason = %finish_reason,
+                "记忆角色 HTTP 调用完成"
+            );
+            return Ok(PlannerCallOutcome {
+                data: parsed,
+                usage,
+                latency_ms: started.elapsed().as_millis() as u64,
+                used_vision: false,
+            });
+        }
+
+        Err(TextRoleError::Timeout {
+            timeout_secs,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    };
+
+    // Outer safety ceiling slightly above `timeout_secs` so reqwest's own timeout fires cleanly first.
+    match tokio::time::timeout(Duration::from_secs(timeout_secs.saturating_add(2)), fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            tracing::warn!(
+                provider = %provider_id,
+                model = %model,
+                timeout_s = timeout_secs,
+                elapsed_ms = elapsed_ms,
+                "记忆角色调用触发外层硬超时"
+            );
+            Err(TextRoleError::Timeout {
+                timeout_secs,
+                elapsed_ms,
+            })
+        }
+    }
+}
+
+/// Backward-compatible wrapper returning `Option<PlannerCallOutcome<T>>`.
 pub async fn execute_text_role_call<T: DeserializeOwned>(
     cfg: &AppConfig,
     system_prompt: &str,
@@ -540,74 +922,16 @@ pub async fn execute_text_role_call<T: DeserializeOwned>(
     timeout_secs: u64,
     privacy_shield: Option<&Arc<AtomicBool>>,
 ) -> Option<PlannerCallOutcome<T>> {
-    if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
-        return None;
-    }
-    let provider = find_planner_provider(cfg)?;
-    let model = cfg.planner_model.trim().to_string();
-    let base = provider.api_base.trim().trim_end_matches('/').to_string();
-    let url = format!("{base}/chat/completions");
-    let api_key = provider.api_key.trim().to_string();
-    let provider_id = provider.id.clone();
-
-    let started = Instant::now();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .unwrap_or_else(|_| planner_http_client().clone());
-
-    let fut = async {
-        if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
-            return None;
-        }
-        let body = build_planner_request_body(
-            &provider_id,
-            &model,
-            system_prompt,
-            user_text,
-            None,
-            max_tokens,
-        );
-        let mut req = client.post(&url).json(&body);
-        if !api_key.is_empty() {
-            req = req.bearer_auth(&api_key);
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(provider = %provider_id, model = %model, error = %e, "记忆角色 HTTP 请求失败");
-                return None;
-            }
-        };
-        let status = resp.status();
-        let raw_body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let preview: String = raw_body.chars().take(200).collect();
-            tracing::warn!(provider = %provider_id, model = %model, status = status.as_u16(), body = %preview, "记忆角色 HTTP 返回非成功状态");
-            return None;
-        }
-        let resp_json: Value = serde_json::from_str(&raw_body).ok()?;
-        let usage = extract_usage(&resp_json);
-        let parsed = extract_assistant_text(&resp_json).and_then(|txt| {
-            let res = parse_planner_json::<T>(&txt);
-            if res.is_none() {
-                let preview: String = txt.chars().take(200).collect();
-                tracing::warn!(preview = %preview, "记忆角色 JSON 解析失败");
-            }
-            res
-        });
-        Some(PlannerCallOutcome {
-            data: parsed,
-            usage,
-            latency_ms: started.elapsed().as_millis() as u64,
-            used_vision: false,
-        })
-    };
-
-    tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
-        .await
-        .ok()
-        .flatten()
+    execute_text_role_call_detailed(
+        cfg,
+        system_prompt,
+        user_text,
+        max_tokens,
+        timeout_secs,
+        privacy_shield,
+    )
+    .await
+    .ok()
 }
 
 fn format_context_block(ctx: &PlannerContext) -> String {
@@ -814,5 +1138,72 @@ mod tests {
             400,
             r#"{"error":{"message":"This model does not support parameter reasoning_effort"}}"#
         ));
+    }
+
+    #[test]
+    fn classifies_http_status_errors_and_formats_clear_user_messages() {
+        let auth = classify_http_status_error(401, r#"{"error":{"message":"Invalid API key"}}"#);
+        assert!(matches!(auth, TextRoleError::Auth { status: 401, .. }));
+        assert!(!auth.is_transient_retryable());
+        assert!(auth.user_message("MiniMax-M4").contains("鉴权失败"));
+
+        let cfg_err = classify_http_status_error(
+            400,
+            r#"{"error":{"message":"unknown model 'MiniMax-M4-Highspeed'"}}"#,
+        );
+        assert!(matches!(cfg_err, TextRoleError::ModelConfig { status: 400, .. }));
+        assert!(!cfg_err.is_transient_retryable());
+        assert!(cfg_err.user_message("MiniMax-M4").contains("unknown model"));
+
+        let rate = classify_http_status_error(429, r#"{"error":{"message":"rate limit"}}"#);
+        assert!(matches!(rate, TextRoleError::RateLimited { status: 429, .. }));
+        assert!(!rate.is_transient_retryable());
+        assert!(rate.user_message("MiniMax-M4").contains("限流"));
+
+        let srv = classify_http_status_error(503, "service unavailable");
+        assert!(matches!(srv, TextRoleError::ServerError { status: 503, .. }));
+        assert!(srv.is_transient_retryable());
+
+        let timeout = TextRoleError::Timeout {
+            timeout_secs: 45,
+            elapsed_ms: 45_010,
+        };
+        assert!(!timeout.is_transient_retryable());
+        assert!(timeout.user_message("MiniMax-M4").contains("超时"));
+        assert!(timeout.user_message("MiniMax-M4").contains("45"));
+
+        let net = TextRoleError::Network {
+            detail: "connect refused".to_string(),
+            elapsed_ms: 300,
+        };
+        assert!(net.is_transient_retryable());
+        assert!(net.user_message("MiniMax-M4").contains("网络"));
+    }
+
+    #[test]
+    fn validate_planner_provider_reports_specific_missing_config() {
+        let mut cfg = AppConfig::default();
+        cfg.planner_enabled = false;
+        assert!(matches!(
+            validate_planner_provider(&cfg),
+            Err(TextRoleError::NotConfigured(_))
+        ));
+
+        cfg.planner_enabled = true;
+        cfg.planner_model = "   ".to_string();
+        assert!(matches!(
+            validate_planner_provider(&cfg),
+            Err(TextRoleError::NotConfigured(_))
+        ));
+
+        cfg.planner_model = "MiniMax-M4".to_string();
+        // Default minimax provider has empty api_key
+        let err = validate_planner_provider(&cfg).unwrap_err();
+        assert!(err.user_message("MiniMax-M4").contains("API Key"));
+
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == "minimax") {
+            p.api_key = "sk-test".to_string();
+        }
+        assert!(validate_planner_provider(&cfg).is_ok());
     }
 }

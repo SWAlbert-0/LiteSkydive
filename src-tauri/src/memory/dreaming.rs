@@ -26,8 +26,125 @@ pub const DREAM_POST_TASK_COOLDOWN_MS: i64 = 2 * 60 * 1000;
 pub const DREAM_POLL_INTERVAL_SECS: u64 = 300;
 pub const DREAM_MAX_DAILY_RUNS: u32 = 2;
 pub const DREAM_MIN_DIVERSE_TRACES: usize = 3;
-const DREAM_TIMEOUT_SECS: u64 = 15;
-const DREAM_MAX_TOKENS: u32 = 1000;
+const DREAM_MANUAL_TIMEOUT_SECS: u64 = 45;
+const DREAM_AUTO_TIMEOUT_SECS: u64 = 35;
+const DREAM_MAX_TOKENS: u32 = 2048;
+const DREAM_MAX_TRACES_IN_PROMPT: usize = 4;
+const DREAM_MAX_STEPS_PER_TRACE: usize = 12;
+const DREAM_TRACES_CHAR_BUDGET: usize = 6000;
+
+/// Single-flight atomic guard preventing manual "整理记忆" and background Dreaming from
+/// overlapping and colliding on `memory_revision`.
+static DREAM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct DreamInFlightGuard;
+
+impl DreamInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        DREAM_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DreamInFlightGuard {
+    fn drop(&mut self) {
+        DREAM_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizeProgressEvent {
+    pub stage: String,
+    pub message: String,
+}
+
+fn emit_organize_progress(app: &AppHandle, is_manual: bool, stage: &str, message: impl Into<String>) {
+    if is_manual {
+        let _ = app.emit(
+            "memory-organize-progress",
+            OrganizeProgressEvent {
+                stage: stage.to_string(),
+                message: message.into(),
+            },
+        );
+    }
+}
+
+/// Compacts sanitized traces for Dreaming so reasoning models (e.g. MiniMax-M4) stay fast
+/// and within context budget instead of serializing 6 × 50 verbose step records verbatim.
+fn compact_traces_for_dreaming(
+    traces: &[crate::memory::learning_trace::LearningTrace],
+) -> String {
+    let mut lines = Vec::new();
+    let mut total_chars = 0usize;
+
+    for tr in traces.iter().take(DREAM_MAX_TRACES_IN_PROMPT) {
+        let mut block = format!(
+            "- 任务「{}」 | 状态:{} | 应用:[{}]",
+            sanitize_free_text(&tr.sanitized_goal, 80),
+            tr.final_outcome,
+            tr.involved_apps.join(",")
+        );
+        if !tr.sanitized_steers.is_empty() {
+            let steers: Vec<String> = tr
+                .sanitized_steers
+                .iter()
+                .take(3)
+                .map(|s| sanitize_free_text(s, 60))
+                .collect();
+            block.push_str(&format!(" | 纠偏:[{}]", steers.join(" / ")));
+        }
+        if !tr.sanitized_summary.trim().is_empty() {
+            block.push_str(&format!(
+                " | 结论:{}",
+                sanitize_free_text(&tr.sanitized_summary, 90)
+            ));
+        }
+        if tr.stagnation_events > 0 || tr.bypass_succeeded {
+            block.push_str(&format!(
+                " | 停滞:{} 绕开旧经验成功:{}",
+                tr.stagnation_events, tr.bypass_succeeded
+            ));
+        }
+        // Keep key steps (failed/stagnated/screen-changed + tail steps), capped at DREAM_MAX_STEPS_PER_TRACE
+        let mut picked: Vec<&crate::memory::learning_trace::SanitizedStep> = tr
+            .actions
+            .iter()
+            .filter(|s| s.receipt_code != "ok" || s.screen_changed)
+            .take(DREAM_MAX_STEPS_PER_TRACE)
+            .collect();
+        if picked.is_empty() {
+            picked = tr.actions.iter().take(DREAM_MAX_STEPS_PER_TRACE).collect();
+        }
+        if !picked.is_empty() {
+            block.push_str("\n  步骤:");
+            for s in picked {
+                block.push_str(&format!(
+                    " [{}:{}:{}->{}]",
+                    s.step,
+                    s.app,
+                    s.action_summary,
+                    s.receipt_code
+                ));
+            }
+        }
+        let blen = block.chars().count();
+        if total_chars + blen > DREAM_TRACES_CHAR_BUDGET && !lines.is_empty() {
+            break;
+        }
+        total_chars += blen;
+        lines.push(block);
+    }
+
+    if lines.is_empty() {
+        "（暂无新的未整理任务轨迹）".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,10 +283,24 @@ async fn run_dreaming_pass(
     target_app: Option<String>,
     is_manual: bool,
 ) -> Result<OrganizeResult, String> {
+    let Some(_flight_guard) = DreamInFlightGuard::try_acquire() else {
+        return Ok(OrganizeResult {
+            ok: false,
+            changes: 0,
+            message: "已有记忆整理正在进行中，请稍候…".to_string(),
+        });
+    };
     let privacy_shield: Arc<AtomicBool> = agent.privacy_shield_flag();
     let gen_before = agent.current_stop_generation();
     let priv_epoch_before = agent.privacy_shield_epoch();
     let dir = storage::data_dir()?;
+
+    emit_organize_progress(
+        app,
+        is_manual,
+        "collecting",
+        "正在读取已有记忆与近期脱敏任务轨迹…",
+    );
 
     let (
         snapshot_rev,
@@ -322,28 +453,56 @@ async fn run_dreaming_pass(
         只输出一个合法 JSON 对象：\n\
         {\"noOp\":false,\"preferencesAdd\":[],\"preferencesRemoveIds\":[],\"experiencesUpsert\":[{\"appKey\":\"...\",\"aliases\":[],\"exeNames\":[],\"content\":\"...\",\"precondition\":\"\",\"expectedSignal\":\"\",\"hasDirectEvidence\":true,\"replaceId\":null,\"evidenceSummary\":\"跨任务整理归纳\"}],\"experiencesRemoveIds\":[{\"appKey\":\"...\",\"id\":\"...\"}],\"workflowsUpsert\":[],\"userFeedbackHint\":null}";
 
-    let traces_txt = serde_json::to_string(&eligible_traces).unwrap_or_else(|_| "[]".to_string());
+    let traces_txt = compact_traces_for_dreaming(&eligible_traces);
     let user_text = format!(
-        "{}\n\n【近期脱敏任务证据（最多 6 条）】\n{}",
-        memory_block, traces_txt
+        "{}\n\n【近期脱敏任务证据（最多 {} 条）】\n{}",
+        memory_block, DREAM_MAX_TRACES_IN_PROMPT, traces_txt
     );
 
-    let outcome = planner::execute_text_role_call::<MemoryPatchProposal>(
+    let timeout_secs = if is_manual {
+        DREAM_MANUAL_TIMEOUT_SECS
+    } else {
+        DREAM_AUTO_TIMEOUT_SECS
+    };
+    let model_label = if cfg.planner_model.trim().is_empty() {
+        "规划模型"
+    } else {
+        cfg.planner_model.trim()
+    };
+    emit_organize_progress(
+        app,
+        is_manual,
+        "requesting",
+        format!("正在调用 {model_label} 梳理记忆，预计需 5~25 秒…"),
+    );
+
+    let outcome = planner::execute_text_role_call_detailed::<MemoryPatchProposal>(
         cfg,
         system_prompt,
         &user_text,
         DREAM_MAX_TOKENS,
-        DREAM_TIMEOUT_SECS,
+        timeout_secs,
         Some(&privacy_shield),
     )
     .await;
 
-    let Some(out) = outcome else {
-        return Ok(OrganizeResult {
-            ok: false,
-            changes: 0,
-            message: "规划模型暂时不可用，稍后再试".to_string(),
-        });
+    let out = match outcome {
+        Ok(o) => o,
+        Err(err) => {
+            let msg = err.user_message(&cfg.planner_model);
+            tracing::warn!(
+                is_manual = is_manual,
+                provider = %cfg.planner_provider,
+                model = %cfg.planner_model,
+                error = ?err,
+                "记忆整理调用规划模型失败（已有记忆已完整保留）"
+            );
+            return Ok(OrganizeResult {
+                ok: false,
+                changes: 0,
+                message: msg,
+            });
+        }
     };
 
     if let Some(u) = out.usage {
@@ -370,9 +529,19 @@ async fn run_dreaming_pass(
         return Ok(OrganizeResult {
             ok: false,
             changes: 0,
-            message: "本次整理未返回有效变更".to_string(),
+            message: planner::TextRoleError::InvalidJson {
+                detail: "模型输出无法解析为合法整理 JSON".to_string(),
+            }
+            .user_message(&cfg.planner_model),
         });
     };
+
+    emit_organize_progress(
+        app,
+        is_manual,
+        "committing",
+        "正在校验并安全保存整理结果…",
+    );
 
     // P1-02: preserve actual oldest evidence trace timestamp instead of `now_ms()` so
     // anti-resurrection watermarks accurately fence out old traces!
@@ -549,5 +718,54 @@ mod tests {
         st.last_dream_date = Local::now().format("%Y-%m-%d").to_string();
         st.dream_runs_today = DREAM_MAX_DAILY_RUNS;
         assert!(select_auto_dream_target(true, true, false, false, DREAM_IDLE_MIN_MS + 1, now, 0.0, 20.0, &st).is_none());
+    }
+
+    #[test]
+    fn compact_traces_caps_count_steps_and_char_budget() {
+        use crate::memory::learning_trace::{LearningTrace, SanitizedStep};
+        let mut traces = Vec::new();
+        for i in 0..8 {
+            let mut steps = Vec::new();
+            for s in 1..=30 {
+                steps.push(SanitizedStep {
+                    step: s,
+                    app: "Excel".to_string(),
+                    action_kind: "click".to_string(),
+                    action_summary: format!("click_item_{s}"),
+                    reason: "测试步骤说明".to_string(),
+                    guard_verdict: "allowed".to_string(),
+                    receipt_code: "ok".to_string(),
+                    screen_changed: true,
+                });
+            }
+            traces.push(LearningTrace {
+                task_id: format!("t-{i}"),
+                finished_at: 1000 + i as i64,
+                sanitized_goal: format!("导出第 {i} 份财务报表为 PDF"),
+                involved_apps: vec!["Excel".to_string()],
+                sanitized_steers: vec![],
+                actions: steps,
+                memory_usage: vec![],
+                stagnation_events: 0,
+                session_bypassed_ids: vec![],
+                bypass_succeeded: false,
+                final_outcome: "completed".to_string(),
+                sanitized_summary: "已完成导出".to_string(),
+            });
+        }
+
+        let compact = compact_traces_for_dreaming(&traces);
+        assert!(compact.chars().count() <= DREAM_TRACES_CHAR_BUDGET);
+        // Should cap at DREAM_MAX_TRACES_IN_PROMPT (4) traces
+        assert!(compact.contains("第 0 份"));
+        assert!(compact.contains("第 3 份"));
+        assert!(!compact.contains("第 4 份"));
+        // Single-flight guard blocks concurrent re-entry and releases on drop
+        {
+            let g1 = DreamInFlightGuard::try_acquire();
+            assert!(g1.is_some());
+            assert!(DreamInFlightGuard::try_acquire().is_none());
+        }
+        assert!(DreamInFlightGuard::try_acquire().is_some());
     }
 }

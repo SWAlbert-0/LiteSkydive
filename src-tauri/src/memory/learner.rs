@@ -20,10 +20,12 @@ use crate::model::planner;
 use crate::storage;
 use crate::telemetry;
 
-const LEARNER_TIMEOUT_SECS: u64 = 12;
-const LEARNER_MAX_TOKENS: u32 = 900;
-const NL_MEMORY_TIMEOUT_SECS: u64 = 8;
-const NL_MEMORY_MAX_TOKENS: u32 = 600;
+// Offline/interactive memory role budgets tuned for reasoning models (e.g. MiniMax-M4)
+// without affecting the 7s real-time desktop Planner SLA.
+const LEARNER_TIMEOUT_SECS: u64 = 30;
+const LEARNER_MAX_TOKENS: u32 = 1536;
+const NL_MEMORY_TIMEOUT_SECS: u64 = 20;
+const NL_MEMORY_MAX_TOKENS: u32 = 1024;
 
 /// Structured patch proposed by `Learner` or `Dreaming` — engineering validates and commits safely.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -346,7 +348,7 @@ pub async fn handle_natural_language_memory(
         existing_ctx
     );
 
-    let outcome = planner::execute_text_role_call::<NlMemoryReply>(
+    let outcome = planner::execute_text_role_call_detailed::<NlMemoryReply>(
         cfg,
         system_prompt,
         &user_text,
@@ -361,8 +363,19 @@ pub async fn handle_natural_language_memory(
         return Err("请求已取消或隐私保护已触发，未写入记忆".to_string());
     }
 
-    let Some(out) = outcome else {
-        return fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget);
+    let out = match outcome {
+        Ok(o) => o,
+        Err(err) => {
+            tracing::warn!(
+                provider = %cfg.planner_provider,
+                model = %cfg.planner_model,
+                error = ?err,
+                "主动记忆请求调用规划模型失败，尝试本地兜底"
+            );
+            // Auth/model-config errors should still be reported clearly if local fallback can't handle the command.
+            return fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget)
+                .map_err(|_| err.user_message(&cfg.planner_model));
+        }
     };
 
     if let Some(u) = out.usage {
@@ -520,7 +533,7 @@ async fn run_post_task_learner(
         trace_json, existing_ctx
     );
 
-    let outcome = planner::execute_text_role_call::<MemoryPatchProposal>(
+    let outcome = planner::execute_text_role_call_detailed::<MemoryPatchProposal>(
         cfg,
         system_prompt,
         &user_text,
@@ -530,8 +543,18 @@ async fn run_post_task_learner(
     )
     .await;
 
-    let Some(out) = outcome else {
-        return Ok(());
+    let out = match outcome {
+        Ok(o) => o,
+        Err(err) => {
+            tracing::warn!(
+                task_id = task_id,
+                provider = %cfg.planner_provider,
+                model = %cfg.planner_model,
+                error = ?err,
+                "后台即时学习调用规划模型失败（已静默跳过，保留现有记忆）"
+            );
+            return Ok(());
+        }
     };
 
     if let Some(u) = out.usage {

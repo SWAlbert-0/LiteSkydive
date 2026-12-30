@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   BookOpen,
   ChevronRight,
@@ -134,6 +135,7 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   }>({});
   const [busy, setBusy] = useState(true);
   const [organizing, setOrganizing] = useState(false);
+  const [organizeFailed, setOrganizeFailed] = useState(false);
 
   // Header "..." menu & clear confirmation
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
@@ -190,7 +192,10 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
         setOverview(ovRes.value);
       }
       setLoadErrors(nextErrs);
-      if (!silentStatus) setStatus("");
+      if (!silentStatus) {
+        setStatus("");
+        setOrganizeFailed(false);
+      }
     } catch (error) {
       setStatus(String(error));
     } finally {
@@ -200,6 +205,17 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   useEffect(() => {
     void refreshAll();
+    const unlisten = listen<{ stage: string; message: string }>(
+      "memory-organize-progress",
+      (e) => {
+        if (e.payload?.message) {
+          setStatus(e.payload.message);
+        }
+      }
+    );
+    return () => {
+      unlisten.then((fn) => fn());
+    };
   }, []);
 
   useEffect(() => {
@@ -214,13 +230,16 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   async function handleOrganizeNow() {
     setOrganizing(true);
-    setStatus("正在整理记忆…");
+    setOrganizeFailed(false);
+    setStatus("正在准备整理记忆…");
     try {
       const res = await invoke<OrganizeResult>("trigger_memory_organize");
       setStatus(res.message);
+      setOrganizeFailed(!res.ok);
       await refreshAll(true);
     } catch (error) {
-      setStatus(`整理失败：${String(error)}`);
+      setStatus(`整理失败：${String(error)}（已有记忆已保留，可重试）`);
+      setOrganizeFailed(true);
     } finally {
       setOrganizing(false);
     }
@@ -557,8 +576,27 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
       </div>
 
       {status && (
-        <div className="memory-status-bar" role="status">
+        <div
+          className="memory-status-bar"
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+          }}
+        >
           <span>{status}</span>
+          {organizeFailed && !organizing && (
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 24, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
+              onClick={handleOrganizeNow}
+            >
+              重试
+            </button>
+          )}
         </div>
       )}
 
