@@ -96,6 +96,7 @@ pub fn resolve_protocol_kind(provider_id: &str, model: &str) -> &'static str {
 pub async fn open_controller_session(
     cfg: &AppConfig,
     system_prompt: String,
+    privacy_flag: Option<Arc<AtomicBool>>,
 ) -> Result<ConnectedSession, String> {
     let provider: &ProviderProfile = cfg
         .providers
@@ -110,23 +111,44 @@ pub async fn open_controller_session(
 
     match resolve_protocol_kind(&provider.id, model) {
         "minicpm-o-fc-duplex" => {
-            let (session, events) =
-                MiniCpmDuplexSession::connect(provider, model, system_prompt).await?;
+            let (session, events) = MiniCpmDuplexSession::connect_with_privacy(
+                provider,
+                model,
+                system_prompt,
+                privacy_flag,
+            )
+            .await?;
             Ok(ConnectedSession {
                 session: Arc::new(session),
                 events,
             })
         }
         "qwen-omni-realtime-ws" => {
+            if privacy_flag
+                .as_ref()
+                .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                .unwrap_or(false)
+            {
+                return Err("隐私遮蔽已开启，中止 Qwen-Omni 建连".to_string());
+            }
             let (session, events) =
                 QwenRealtimeSession::connect(provider, model, system_prompt).await?;
+            if let Some(flag) = privacy_flag {
+                session.bind_privacy_shield_flag(flag);
+            }
             Ok(ConnectedSession {
                 session: Arc::new(session),
                 events,
             })
         }
         _ => {
-            let (session, events) = HttpVlmSession::connect(provider, model, system_prompt).await?;
+            let (session, events) = HttpVlmSession::connect_with_privacy(
+                provider,
+                model,
+                system_prompt,
+                privacy_flag,
+            )
+            .await?;
             Ok(ConnectedSession {
                 session: Arc::new(session),
                 events,

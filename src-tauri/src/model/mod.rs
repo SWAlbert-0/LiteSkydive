@@ -189,6 +189,11 @@ pub enum SessionEvent {
         turn: Option<TurnContext>,
         usage: Option<TokenUsage>,
     },
+    /// Real server-side progress for an in-flight turn (e.g. MiniCPM `response.unit.started`),
+    /// allowing Runner to transition from first-event timeout to absolute turn hard deadline.
+    TurnProgress {
+        turn: Option<TurnContext>,
+    },
     Usage(TokenUsage),
     ContentFiltered {
         detail: String,

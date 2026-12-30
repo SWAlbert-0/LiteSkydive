@@ -68,7 +68,7 @@
 ## 三、环境与运行注意事项
 
 - **Node / 包管理**：使用 `npm`（已生成并提交 `package-lock.json`）。构建命令：`npm run build`（`tsc && vite build`）。
-- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M5 基线为 **71 个测试全过，0 warning**）。
+- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M5 基线为 **77 个测试全过，0 warning**）。
 - **开发启动**：推荐用户在**自己的 PowerShell 终端**运行 `npm run tauri dev`。在 Claude Code 后台任务里跑容易因系统内存不足被后台空闲回收机制杀掉。
 - **NTFS 权限坑（已清理但需防复发）**：父目录 `D:\Dev\Projects\Personal` 曾被 Codex Windows 沙箱写入 `Low Mandatory Level` 继承标签，导致编译出的 `liteskydive.exe` 被系统强制低完整性运行（WebView2 `os error 5` / `0x8000FFFF`、无法注入输入）。已用管理员 PowerShell `icacls /reset` 清理，当前项目为正常 `Medium` 完整性。**不要再用会改写 ACL 的沙箱跑该项目**；GPT 6.3 只以只读方式审查代码。
 - **代理网络**：本机运行 Clash Verge（TUN + fake-IP `198.18.x.x`，系统代理 `127.0.0.1:7897`），已做对照测试确认 `dashscope.aliyuncs.com` 经代理和直连都 ~1s/回合正常，无需绕过。

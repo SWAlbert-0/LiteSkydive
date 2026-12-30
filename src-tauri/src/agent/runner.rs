@@ -51,6 +51,17 @@ use crate::telemetry::trace::TraceRecorder;
 const MAX_PLANNER_CONSULTS_PER_TASK: u32 = 6;
 const FIRST_EVENT_TIMEOUT_SECS: u64 = 10;
 const TURN_HARD_DEADLINE_SECS: u64 = 16;
+const HTTP_VLM_TURN_TIMEOUT_SECS: u64 = 26;
+
+/// Protocol-aware turn timeout pair `(first_event_timeout_secs, turn_hard_deadline_secs)` (P1-05).
+/// - Qwen-Omni / MiniCPM-o streaming WS keep the proven 10s first-event + 16s hard deadline.
+/// - Non-streaming OpenAI HTTP VLM matches `HttpVlmSession`'s 25s request timeout with 26s.
+fn protocol_turn_timeouts(protocol_id: &str) -> (u64, u64) {
+    match protocol_id {
+        "openai-http-vlm" => (HTTP_VLM_TURN_TIMEOUT_SECS, HTTP_VLM_TURN_TIMEOUT_SECS),
+        _ => (FIRST_EVENT_TIMEOUT_SECS, TURN_HARD_DEADLINE_SECS),
+    }
+}
 
 /// Control commands delivered from UI/Hooks into the live dual-channel task runner.
 #[derive(Debug, Clone)]
@@ -696,7 +707,13 @@ pub async fn run_task(
         &steer_history,
         &initial_memory_bundle.prompt_block,
     );
-    let connected = match open_controller_session(&cfg, sys_prompt).await {
+    let connected = match open_controller_session(
+        &cfg,
+        sys_prompt,
+        Some(agent.privacy_shield_flag()),
+    )
+    .await
+    {
         Ok(c) => c,
         Err(e) => {
             let rt = agent.fail_task(task_id, &format!("连接模型失败: {e}"));
@@ -779,8 +796,9 @@ pub async fn run_task(
             };
             turn_started = Instant::now();
             first_event_received = false;
-            first_event_deadline = turn_started + Duration::from_secs(FIRST_EVENT_TIMEOUT_SECS);
-            turn_hard_deadline = turn_started + Duration::from_secs(TURN_HARD_DEADLINE_SECS);
+            let (first_secs, hard_secs) = protocol_turn_timeouts(session.protocol_id());
+            first_event_deadline = turn_started + Duration::from_secs(first_secs);
+            turn_hard_deadline = turn_started + Duration::from_secs(hard_secs);
             active_turn
         }};
     }
@@ -2062,6 +2080,14 @@ pub async fn run_task(
                         // P1-07: mark first event received, but NEVER reset `timeout_retried` or extend `turn_hard_deadline`!
                         first_event_received = true;
                         update_subtitle(&app, &cfg, &sub);
+                    }
+
+                    Ok(Some(SessionEvent::TurnProgress { turn })) => {
+                        // P1-05: real server-side progress (e.g. MiniCPM `response.unit.started`)
+                        // marks first_event_received for the active turn without extending hard deadline.
+                        if turn == Some(active_turn) {
+                            first_event_received = true;
+                        }
                     }
 
                     Ok(Some(SessionEvent::Usage(u))) => {
@@ -4110,7 +4136,7 @@ async fn rebuild_clean_session(
         progress_notes,
         &recalled.prompt_block,
     );
-    let new_conn = open_controller_session(cfg, fresh_prompt)
+    let new_conn = open_controller_session(cfg, fresh_prompt, Some(agent.privacy_shield_flag()))
         .await
         .map_err(RebuildError::Fatal)?;
     let session = new_conn.session;

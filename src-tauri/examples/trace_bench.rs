@@ -58,6 +58,9 @@ fn main() {
     }
 
     let mut metas: Vec<(PathBuf, TraceMeta)> = Vec::new();
+    let mut skipped_running = 0usize;
+    let mut skipped_corrupt = 0usize;
+
     if let Ok(entries) = fs::read_dir(&base_dir) {
         for entry in entries.flatten() {
             let dir = entry.path();
@@ -66,16 +69,32 @@ fn main() {
             }
             let meta_path = dir.join("meta.json");
             let Ok(raw) = fs::read_to_string(&meta_path) else {
+                skipped_corrupt += 1;
                 continue;
             };
-            if let Ok(meta) = serde_json::from_str::<TraceMeta>(&raw) {
-                metas.push((dir, meta));
+            match serde_json::from_str::<TraceMeta>(&raw) {
+                Ok(meta) => {
+                    // P2-02: exclude unfinished / crashed `running` traces from scored pass rate & averages
+                    if meta.finished_at.is_none() || meta.final_status == "running" {
+                        skipped_running += 1;
+                        continue;
+                    }
+                    metas.push((dir, meta));
+                }
+                Err(_) => {
+                    skipped_corrupt += 1;
+                }
             }
         }
     }
 
     if metas.is_empty() {
-        println!("No trace runs found in {}", base_dir.display());
+        println!(
+            "No finished trace runs found in {} (skipped: running={}, corrupt={})",
+            base_dir.display(),
+            skipped_running,
+            skipped_corrupt
+        );
         return;
     }
 
@@ -105,7 +124,13 @@ fn main() {
     }
 
     println!("=== LiteSkydive Local Trace Benchmark ===");
-    println!("Source: {} ({} tasks)\n", base_dir.display(), metas.len());
+    println!(
+        "Source: {} ({} finished tasks; skipped running={}, corrupt={})\n",
+        base_dir.display(),
+        metas.len(),
+        skipped_running,
+        skipped_corrupt
+    );
     println!(
         "{:<24} {:<30} {:>5} {:>6} {:>7} {:>9} {:>9} {:>9} {:>9} {:>8}",
         "Protocol",
@@ -159,7 +184,7 @@ fn main() {
         );
     }
 
-    println!("\n=== Recent 10 Tasks ===");
+    println!("\n=== Recent 10 Finished Tasks ===");
     for (_, m) in metas.iter().take(10) {
         let goal_preview: String = m.goal.chars().take(36).collect();
         println!(

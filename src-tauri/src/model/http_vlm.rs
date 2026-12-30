@@ -24,6 +24,7 @@ enum WorkerCmd {
         visual_b64: String,
         user_text: String,
         turn: TurnContext,
+        enqueued_gen: u64,
     },
     DeliverOutputsOnly(Vec<ToolResultPayload>),
     Cancel,
@@ -98,7 +99,6 @@ pub fn prune_old_images_in_history(messages: &mut [Value]) {
 /// `assistant(tool_calls)` message from its paired `tool` response messages.
 pub fn trim_history_preserving_tool_pairs(history: &mut Vec<Value>, max_non_system: usize) {
     while history.len() > max_non_system {
-        // Find a safe cut index >= 1 where the remaining slice starts with a `user` message.
         let cut = history
             .iter()
             .enumerate()
@@ -114,7 +114,14 @@ pub fn trim_history_preserving_tool_pairs(history: &mut Vec<Value>, max_non_syst
     }
 }
 
-/// Parses an OpenAI `/chat/completions` JSON response into `(assistant_history_msg, pending_call_ids, SessionEvent)`.
+/// Parses an OpenAI `/chat/completions` JSON response into
+/// `(normalized_assistant_history_msg, pending_call_ids, SessionEvent)`.
+///
+/// Safety invariants:
+/// - P0-01: Rejects `finish_reason == "length"` / `"content_filter"` / abnormal stop reasons
+///   BEFORE executing any tool call, even if a partial tool call JSON happens to parse cleanly.
+/// - P1-03: Normalizes `tool_calls` stored in assistant history so finalized IDs and stringified
+///   `arguments` always match subsequent `role:"tool"` messages; rejects duplicate `call_id` batches.
 pub fn parse_chat_completion_response(
     body: &Value,
     turn: TurnContext,
@@ -139,6 +146,47 @@ pub fn parse_chat_completion_response(
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .ok_or_else(|| "HTTP VLM 响应缺少 choices 字段".to_string())?;
+
+    // P0-01: enforce finish_reason gate BEFORE executing any tool call
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|r| r.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if finish_reason == "content_filter" {
+        return Ok((
+            None,
+            Vec::new(),
+            SessionEvent::ContentFiltered {
+                detail: "HTTP VLM 响应触发服务商内容过滤 (finish_reason=content_filter)".to_string(),
+            },
+        ));
+    }
+    if finish_reason == "length" {
+        return Ok((
+            None,
+            Vec::new(),
+            SessionEvent::RecoverableError(
+                "HTTP VLM 响应因达到 max_tokens 被截断 (finish_reason=length)，禁止执行未完整动作"
+                    .to_string(),
+            ),
+        ));
+    }
+    if !finish_reason.is_empty()
+        && !matches!(
+            finish_reason.as_str(),
+            "stop" | "tool_calls" | "function_call" | "end_turn"
+        )
+    {
+        return Ok((
+            None,
+            Vec::new(),
+            SessionEvent::RecoverableError(format!(
+                "HTTP VLM 返回异常结束状态 finish_reason={finish_reason}，禁止执行动作"
+            )),
+        ));
+    }
 
     let msg = choice
         .get("message")
@@ -177,6 +225,8 @@ pub fn parse_chat_completion_response(
     }
 
     let mut all_ids: Vec<String> = Vec::with_capacity(raw_tool_calls.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(raw_tool_calls.len());
+    let mut normalized_tool_calls: Vec<Value> = Vec::with_capacity(raw_tool_calls.len());
     let mut parsed_calls: Vec<ProposedToolCall> = Vec::new();
     let mut malformed: Option<(String, String, String)> = None;
 
@@ -184,9 +234,19 @@ pub fn parse_chat_completion_response(
         let cid = tc
             .get("id")
             .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("http_tc_{}_{}", turn.turn_id, idx));
+        // P1-03: reject duplicate call_id batches to keep history tool-call pairing strictly 1:1
+        if !seen_ids.insert(cid.clone()) {
+            return Ok((
+                None,
+                Vec::new(),
+                SessionEvent::RecoverableError(format!(
+                    "HTTP VLM 返回重复 tool_call_id `{cid}`，拒绝执行以保护会话一致性"
+                )),
+            ));
+        }
         all_ids.push(cid.clone());
 
         let func = tc.get("function").unwrap_or(&Value::Null);
@@ -201,6 +261,15 @@ pub fn parse_chat_completion_response(
             Some(other) => other.to_string(),
             None => "{}".to_string(),
         };
+
+        normalized_tool_calls.push(json!({
+            "id": cid,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args_str
+            }
+        }));
 
         match parse_action_from_tool_call(&name, &args_str) {
             Ok((action, reason)) => {
@@ -221,7 +290,7 @@ pub fn parse_chat_completion_response(
     let hist_msg = json!({
         "role": "assistant",
         "content": if content_text.is_empty() { Value::Null } else { Value::String(content_text.clone()) },
-        "tool_calls": raw_tool_calls
+        "tool_calls": normalized_tool_calls
     });
 
     if let Some((bad_cid, bad_name, bad_err)) = malformed {
@@ -288,6 +357,22 @@ impl HttpVlmSession {
         model: &str,
         system_prompt: String,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), String> {
+        Self::connect_with_privacy(provider, model, system_prompt, None).await
+    }
+
+    pub async fn connect_with_privacy(
+        provider: &ProviderProfile,
+        model: &str,
+        system_prompt: String,
+        privacy_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), String> {
+        if privacy_flag
+            .as_ref()
+            .map(|f| f.load(Ordering::Acquire))
+            .unwrap_or(false)
+        {
+            return Err("隐私遮蔽已开启，中止 HTTP VLM 初始化".to_string());
+        }
         let api_base = provider.api_base.trim().trim_end_matches('/').to_string();
         if api_base.is_empty() {
             return Err(format!(
@@ -300,8 +385,16 @@ impl HttpVlmSession {
             return Err(format!("请先填写 {} 的 API Key", provider.name));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(HTTP_VLM_TIMEOUT_SECS))
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(HTTP_VLM_TIMEOUT_SECS));
+        let lower_base = api_base.to_ascii_lowercase();
+        if lower_base.starts_with("http://127.0.0.1")
+            || lower_base.starts_with("http://localhost")
+            || lower_base.starts_with("http://[::1]")
+        {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| format!("初始化 HTTP VLM 客户端失败: {e}"))?;
 
@@ -312,7 +405,8 @@ impl HttpVlmSession {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<SessionEvent>();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
         let latest_cached_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let privacy_shield_slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let privacy_shield_slot: Arc<Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(privacy_flag));
         let cancel_gen = Arc::new(AtomicU64::new(0));
         let cancel_notify = Arc::new(Notify::new());
         let closed = Arc::new(AtomicBool::new(false));
@@ -366,24 +460,19 @@ impl HttpVlmSession {
                         visual_b64,
                         user_text,
                         turn,
+                        enqueued_gen,
                     } => {
+                        // Always commit genuine already-executed tool outputs first.
                         append_tool_outputs(tool_outputs, &mut history, &mut pending_call_ids);
+
+                        // P1-01: immediately discard stale queued StartTurn superseded by interrupt()
+                        if w_cancel_gen.load(Ordering::Acquire) != enqueued_gen {
+                            continue;
+                        }
 
                         if is_privacy_shielded() {
                             tracing::info!(target: "http_vlm", "隐私遮蔽已开启，跳过 HTTP VLM 请求");
                             continue;
-                        }
-
-                        // Ensure no dangling unanswered tool_calls remain before appending a new user message.
-                        if !pending_call_ids.is_empty() {
-                            let leftovers: Vec<String> = pending_call_ids.drain().collect();
-                            for cid in leftovers {
-                                history.push(json!({
-                                    "role": "tool",
-                                    "tool_call_id": cid,
-                                    "content": "{\"ok\":false,\"code\":\"cancelled\",\"detail\":\"旧回合已被用户打断或覆盖\"}"
-                                }));
-                            }
                         }
 
                         let capped_b64 = match decode_and_cap_b64(&visual_b64) {
@@ -394,17 +483,34 @@ impl HttpVlmSession {
                             }
                         };
 
-                        let user_msg = build_user_vision_message(&user_text, &capped_b64);
-                        history.push(user_msg);
-                        trim_history_preserving_tool_pairs(&mut history, MAX_HISTORY_MESSAGES);
-                        prune_old_images_in_history(&mut history);
+                        // P1-02: build candidate_history transactionally so cancelled/failed turns
+                        // NEVER leave orphan user messages in official `history`.
+                        let mut candidate_history = history.clone();
+                        let filled_dangling = !pending_call_ids.is_empty();
+                        if filled_dangling {
+                            for cid in &pending_call_ids {
+                                candidate_history.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": cid,
+                                    "content": "{\"ok\":false,\"code\":\"cancelled\",\"detail\":\"旧回合已被用户打断或覆盖\"}"
+                                }));
+                            }
+                        }
 
-                        let mut full_messages = Vec::with_capacity(history.len() + 1);
+                        let user_msg = build_user_vision_message(&user_text, &capped_b64);
+                        candidate_history.push(user_msg);
+                        trim_history_preserving_tool_pairs(
+                            &mut candidate_history,
+                            MAX_HISTORY_MESSAGES,
+                        );
+                        prune_old_images_in_history(&mut candidate_history);
+
+                        let mut full_messages = Vec::with_capacity(candidate_history.len() + 1);
                         full_messages.push(json!({
                             "role": "system",
                             "content": system_prompt
                         }));
-                        full_messages.extend(history.iter().cloned());
+                        full_messages.extend(candidate_history.iter().cloned());
 
                         let mut req_body = json!({
                             "model": model_name,
@@ -419,21 +525,24 @@ impl HttpVlmSession {
                             req_body["enable_thinking"] = json!(false);
                         }
 
-                        // Final privacy check right before network dispatch
-                        if is_privacy_shielded() {
-                            let _ = history.pop();
-                            tracing::info!(target: "http_vlm", "HTTP 请求发出前检测到隐私遮蔽开启，中止发送");
+                        // Final privacy & cancel check right before network dispatch
+                        if is_privacy_shielded()
+                            || w_cancel_gen.load(Ordering::Acquire) != enqueued_gen
+                        {
+                            tracing::info!(target: "http_vlm", "HTTP 请求发出前检测到隐私遮蔽或打断，中止发送");
                             continue;
                         }
 
-                        let gen_before = w_cancel_gen.load(Ordering::Acquire);
                         let mut req = client.post(&endpoint).json(&req_body);
                         if !api_key.is_empty() {
                             req = req.bearer_auth(&api_key);
                         }
 
                         let send_fut = async {
-                            let resp = req.send().await.map_err(|e| format!("HTTP VLM 请求失败: {e}"))?;
+                            let resp = req
+                                .send()
+                                .await
+                                .map_err(|e| format!("HTTP VLM 请求失败: {e}"))?;
                             let status = resp.status();
                             let txt = resp
                                 .text()
@@ -442,10 +551,25 @@ impl HttpVlmSession {
                             Ok::<(reqwest::StatusCode, String), String>((status, txt))
                         };
 
+                        // P1-01: unconditionally listen for cancel_notify with race-free enable()
+                        let cancel_fut = async {
+                            loop {
+                                let notified = w_cancel_notify.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if w_cancel_gen.load(Ordering::Acquire) != enqueued_gen
+                                    || w_closed.load(Ordering::Acquire)
+                                {
+                                    return;
+                                }
+                                notified.await;
+                            }
+                        };
+
                         let resp_res = tokio::select! {
                             biased;
-                            _ = w_cancel_notify.notified(), if w_cancel_gen.load(Ordering::Acquire) != gen_before => {
-                                // Interrupted mid-flight; remove unsent/cancelled user prompt only if nothing came back.
+                            _ = cancel_fut => {
+                                // Cancelled mid-flight; candidate_history is dropped untouched.
                                 continue;
                             }
                             r = send_fut => r,
@@ -454,7 +578,7 @@ impl HttpVlmSession {
                         if w_closed.load(Ordering::Acquire) {
                             break;
                         }
-                        if w_cancel_gen.load(Ordering::Acquire) != gen_before {
+                        if w_cancel_gen.load(Ordering::Acquire) != enqueued_gen {
                             continue;
                         }
 
@@ -487,11 +611,16 @@ impl HttpVlmSession {
 
                                 match parse_chat_completion_response(&parsed_val, turn) {
                                     Ok((hist_msg, new_ids, ev)) => {
+                                        // Commit candidate_history + assistant msg ONLY on valid non-cancelled response
                                         if let Some(m) = hist_msg {
+                                            if filled_dangling {
+                                                pending_call_ids.clear();
+                                            }
+                                            history = candidate_history;
                                             history.push(m);
-                                        }
-                                        for id in new_ids {
-                                            pending_call_ids.insert(id);
+                                            for id in new_ids {
+                                                pending_call_ids.insert(id);
+                                            }
                                         }
                                         if let SessionEvent::ToolCallsBatch {
                                             ref model_note, ..
@@ -581,12 +710,14 @@ impl ModelSession for HttpVlmSession {
         }
         if trigger_response {
             let frame_b64 = self.latest_frame_or_err()?;
+            let enqueued_gen = self.cancel_gen.load(Ordering::Acquire);
             self.cmd_tx
                 .send(WorkerCmd::StartTurn {
                     tool_outputs: Vec::new(),
                     visual_b64: frame_b64,
                     user_text: text,
                     turn,
+                    enqueued_gen,
                 })
                 .map_err(|_| "发送 HTTP VLM 回合失败：通道已关闭".to_string())?;
         }
@@ -610,12 +741,14 @@ impl ModelSession for HttpVlmSession {
         } else {
             next_turn_note
         };
+        let enqueued_gen = self.cancel_gen.load(Ordering::Acquire);
         self.cmd_tx
             .send(WorkerCmd::StartTurn {
                 tool_outputs: results,
                 visual_b64: visual,
                 user_text: note,
                 turn,
+                enqueued_gen,
             })
             .map_err(|_| "发送 HTTP VLM 工具回执失败：通道已关闭".to_string())?;
         Ok(())
@@ -666,6 +799,17 @@ impl ModelSession for HttpVlmSession {
 mod tests {
     use super::*;
     use crate::model::Action;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn tiny_valid_jpeg_b64() -> String {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 60);
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([120, 140, 160]));
+        enc.encode(img.as_raw(), 4, 4, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        BASE64.encode(buf.into_inner())
+    }
 
     #[test]
     fn prune_old_images_keeps_only_latest_screenshot() {
@@ -703,6 +847,7 @@ mod tests {
     fn parse_chat_completion_tool_call_and_usage() {
         let body = json!({
             "choices": [{
+                "finish_reason": "tool_calls",
                 "message": {
                     "role": "assistant",
                     "content": "准备点击保存按钮",
@@ -745,5 +890,237 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn truncated_length_and_content_filter_responses_never_execute_tool_calls() {
+        let turn = TurnContext {
+            revision: 2,
+            turn_id: 4,
+        };
+        let truncated = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_trunc",
+                        "type": "function",
+                        "function": {
+                            "name": "click",
+                            "arguments": "{\"x\":500,\"y\":500,\"reason\":\"点击按钮\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let (hist_msg, ids, ev) = parse_chat_completion_response(&truncated, turn).unwrap();
+        assert!(hist_msg.is_none());
+        assert!(ids.is_empty());
+        assert!(matches!(ev, SessionEvent::RecoverableError(_)));
+
+        let filtered = json!({
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_filt",
+                        "type": "function",
+                        "function": { "name": "click", "arguments": "{\"x\":100,\"y\":100}" }
+                    }]
+                }
+            }]
+        });
+        let (hist_msg2, ids2, ev2) = parse_chat_completion_response(&filtered, turn).unwrap();
+        assert!(hist_msg2.is_none());
+        assert!(ids2.is_empty());
+        assert!(matches!(ev2, SessionEvent::ContentFiltered { .. }));
+    }
+
+    #[test]
+    fn normalizes_missing_id_object_arguments_and_rejects_duplicate_ids() {
+        let turn = TurnContext {
+            revision: 1,
+            turn_id: 3,
+        };
+        let obj_args = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "function": {
+                            "name": "click",
+                            "arguments": { "x": 500, "y": 500 }
+                        }
+                    }]
+                }
+            }]
+        });
+        let (hist_msg, ids, ev) = parse_chat_completion_response(&obj_args, turn).unwrap();
+        assert_eq!(ids, vec!["http_tc_3_0".to_string()]);
+        let hm = hist_msg.unwrap();
+        assert_eq!(hm["tool_calls"][0]["id"], "http_tc_3_0");
+        assert!(hm["tool_calls"][0]["function"]["arguments"].is_string());
+        assert!(matches!(ev, SessionEvent::ToolCallsBatch { .. }));
+
+        let dup_ids = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        { "id": "dup", "function": { "name": "wait", "arguments": "{\"ms\":500}" } },
+                        { "id": "dup", "function": { "name": "wait", "arguments": "{\"ms\":500}" } }
+                    ]
+                }
+            }]
+        });
+        let (hm_dup, ids_dup, ev_dup) = parse_chat_completion_response(&dup_ids, turn).unwrap();
+        assert!(hm_dup.is_none());
+        assert!(ids_dup.is_empty());
+        assert!(matches!(ev_dup, SessionEvent::RecoverableError(_)));
+    }
+
+    #[tokio::test]
+    async fn interrupt_cancels_slow_http_request_and_keeps_history_clean() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_second_body = Arc::new(Mutex::new(String::new()));
+        let cap_clone = captured_second_body.clone();
+
+        let server = tokio::spawn(async move {
+            let mut req_idx = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                req_idx += 1;
+                let cap = cap_clone.clone();
+                if req_idx == 1 {
+                    // Request 1: stall for 10s in its own task so Request 2 can be accepted immediately
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut full = Vec::new();
+                        let mut tmp = vec![0u8; 8192];
+                        loop {
+                            match tokio::time::timeout(
+                                Duration::from_millis(200),
+                                sock.read(&mut tmp),
+                            )
+                            .await
+                            {
+                                Ok(Ok(0)) | Err(_) => break,
+                                Ok(Ok(n)) => {
+                                    full.extend_from_slice(&tmp[..n]);
+                                    let text = String::from_utf8_lossy(&full);
+                                    if let Some(idx) = text.find("\r\n\r\n") {
+                                        if text[idx + 4..].contains("\"model\"") {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(Err(_)) => break,
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&full).to_string();
+                        *cap.lock().unwrap() = req_str;
+
+                        let body = json!({
+                            "choices": [{
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [{
+                                        "id": "call_b",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "finish",
+                                            "arguments": "{\"status\":\"completed\",\"summary\":\"B完成\"}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                    break;
+                }
+            }
+        });
+
+        let provider = ProviderProfile {
+            id: "ollama".to_string(),
+            name: "LocalMock".to_string(),
+            api_base: format!("http://{addr}/v1"),
+            ws_host: String::new(),
+            api_key: String::new(),
+            workspace_id: String::new(),
+            cached_models: Vec::new(),
+        };
+
+        let (session, mut events) =
+            HttpVlmSession::connect(&provider, "mock-vlm", "sys".to_string())
+                .await
+                .unwrap();
+        session.push_frame(tiny_valid_jpeg_b64(), true).await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        session
+            .send_user_text(
+                "过期任务A_SHOULD_NOT_REMAIN".to_string(),
+                true,
+                TurnContext {
+                    revision: 1,
+                    turn_id: 1,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Interrupt slow request A and immediately issue new turn B
+        session.interrupt().await.unwrap();
+        let turn_b = TurnContext {
+            revision: 2,
+            turn_id: 2,
+        };
+        session
+            .send_user_text("新任务B".to_string(), true, turn_b)
+            .await
+            .unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("must not stall 10s on cancelled request A")
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(matches!(
+            ev,
+            SessionEvent::ToolCallsBatch { turn: Some(t), .. } if t == turn_b
+        ));
+
+        let second_req = captured_second_body.lock().unwrap().clone();
+        assert!(second_req.contains("新任务B"));
+        assert!(
+            !second_req.contains("过期任务A_SHOULD_NOT_REMAIN"),
+            "cancelled turn A leaked into turn B history: {second_req}"
+        );
+
+        let _ = session.close().await;
+        server.abort();
     }
 }
