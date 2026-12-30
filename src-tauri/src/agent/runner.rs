@@ -768,16 +768,42 @@ fn classify_finish_policy(
     }
 }
 
-/// Guards against false "color changed" completions when a model returns `font_color` in
-/// `finish` but engineering did not apply it (e.g., unrecognized/untrusted color phrasing).
+/// Distinguishes whether a goal is an unparsed pure answer-card recolor attempt (vs a normal
+/// desktop task or screen inquiry) so unapplied `font_color` never overwrites real task feedback
+/// or `blocked` handoff messages (P1-04).
+fn looks_like_unparsed_recolor_attempt(goal: &str) -> bool {
+    let s = goal.trim();
+    if s.is_empty() || looks_like_desktop_action_goal(s) || looks_like_inquiry_goal(s) {
+        return false;
+    }
+    let has_color_subject = ["回答框", "显示框", "字体", "字色", "颜色"]
+        .iter()
+        .any(|k| s.contains(k));
+    let has_change_cue = ["改", "换", "变", "设", "调", "恢复", "切换", "弄", "成", "用", "#"]
+        .iter()
+        .any(|k| s.contains(k));
+    has_color_subject && has_change_cue
+}
+
+/// Guards against false "color changed" completions when a model returns `font_color` in `finish`
+/// but engineering did not apply it (P1-04):
+/// - `status == "blocked"` ALWAYS preserves `base_summary` verbatim (never hides login/handoff prompt).
+/// - Pure unparsed recolor goals replace false "已改色" with honest guidance.
+/// - Normal desktop tasks / unverified warnings preserve `base_summary` and only append a note.
 fn guard_unapplied_font_color_summary(
+    status: &str,
+    goal: &str,
+    base_summary: &str,
     applied_color: bool,
     proposed_font_color: Option<&str>,
-) -> Option<String> {
-    if !applied_color && proposed_font_color.is_some() {
-        Some("未能确认改色指令，未修改回答框字体颜色；请输入如「把回答框字体改成绿色」".to_string())
+) -> String {
+    if applied_color || proposed_font_color.is_none() || status == "blocked" {
+        return base_summary.to_string();
+    }
+    if looks_like_unparsed_recolor_attempt(goal) {
+        "未能确认改色指令，未修改回答框字体颜色；请输入如「把回答框字体改成绿色」".to_string()
     } else {
-        None
+        format!("{base_summary}（未应用附加字体颜色变更）")
     }
 }
 
@@ -3107,6 +3133,13 @@ pub async fn run_task(
 
                                 if !need_verify {
                                     final_outcome = if status == "blocked" { "blocked" } else { "completed" };
+                                    let guarded_summary = guard_unapplied_font_color_summary(
+                                        final_outcome,
+                                        &goal,
+                                        &summary,
+                                        finish_policy.open_answer_card,
+                                        font_color.as_deref(),
+                                    );
                                     trace.record_step(
                                         step_num + 1,
                                         expected_rev,
@@ -3116,7 +3149,7 @@ pub async fn run_task(
                                         ToolReceipt {
                                             ok: true,
                                             code: final_outcome.to_string(),
-                                            detail: summary.clone(),
+                                            detail: guarded_summary.clone(),
                                             latency_ms: 0,
                                             screen_changed: false,
                                         },
@@ -3143,20 +3176,15 @@ pub async fn run_task(
                                     }
                                     let pill_status = if let Some(w) = persist_warn {
                                         format!("已更新显示（但颜色配置保存失败：{w}）")
-                                    } else if let Some(unapplied_msg) = guard_unapplied_font_color_summary(
-                                        finish_policy.open_answer_card,
-                                        font_color.as_deref(),
-                                    ) {
-                                        unapplied_msg
                                     } else if finish_policy.open_answer_card
                                         && !finish_policy.preserve_existing_content
                                     {
                                         "已在屏幕显示回答".to_string()
                                     } else {
-                                        summary.clone()
+                                        guarded_summary.clone()
                                     };
                                     let rt = agent.finish_task(task_id, final_outcome, &pill_status);
-                                    final_summary_text = summary.clone();
+                                    final_summary_text = guarded_summary;
                                     broadcast_runtime_state_ext(&app, &rt);
                                     break 'main_loop;
                                 }
@@ -3318,18 +3346,18 @@ pub async fn run_task(
                                     last_verify_reject_reason.as_deref(),
                                 ) {
                                     VerifyDecision::Accept { verified } => {
-                                        let final_summary = if let Some(unapplied_msg) =
-                                            guard_unapplied_font_color_summary(
-                                                false,
-                                                font_color.as_deref(),
-                                            )
-                                        {
-                                            unapplied_msg
-                                        } else if verified {
+                                        let base_summary = if verified {
                                             summary.clone()
                                         } else {
                                             format!("{summary}（复核服务暂不可用，按主控结果结束，请核对）")
                                         };
+                                        let final_summary = guard_unapplied_font_color_summary(
+                                            "completed",
+                                            &goal,
+                                            &base_summary,
+                                            false,
+                                            font_color.as_deref(),
+                                        );
                                         final_outcome = "completed";
                                         trace.record_step(
                                             step_num + 1,
@@ -5270,9 +5298,28 @@ mod tests {
             Some("#2563eb".to_string())
         );
         // Guard against false "color changed" summary when engineering did not apply font_color
-        assert!(guard_unapplied_font_color_summary(false, Some("#10b981")).is_some());
-        assert!(guard_unapplied_font_color_summary(true, Some("#10b981")).is_none());
-        assert!(guard_unapplied_font_color_summary(false, None).is_none());
+        assert!(guard_unapplied_font_color_summary(
+            "completed",
+            "把回答框字色弄成薄荷绿",
+            "已把回答框字体改成绿色",
+            false,
+            Some("#10b981"),
+        )
+        .contains("未能确认改色指令"));
+        assert_eq!(
+            guard_unapplied_font_color_summary(
+                "completed",
+                "把字体改成绿色",
+                "已改为绿色",
+                true,
+                Some("#10b981"),
+            ),
+            "已改为绿色"
+        );
+        assert_eq!(
+            guard_unapplied_font_color_summary("completed", "随便问问", "回答内容", false, None),
+            "回答内容"
+        );
         // When card is closed, generic "把字体改成白色" must NOT fire (could be Word/PPT!)
         assert!(parse_pure_answer_color_command("把字体改成白色", false).is_none());
 
@@ -5531,5 +5578,51 @@ mod tests {
         assert!(is_nl_memory_query("我有哪些偏好"));
         assert!(!is_nl_memory_query("记住，以后默认使用 Chrome"));
         assert!(!is_nl_memory_query("忘掉我之前说的默认保存位置"));
+    }
+
+    #[test]
+    fn guard_unapplied_font_color_preserves_blocked_and_unverified_feedback() {
+        // R08-1: status == "blocked" MUST preserve login/handoff prompt verbatim
+        let blocked = guard_unapplied_font_color_summary(
+            "blocked",
+            "帮我登录公司邮箱",
+            "需要你亲自输入账号密码完成登录",
+            false,
+            Some("#ffffff"),
+        );
+        assert_eq!(blocked, "需要你亲自输入账号密码完成登录");
+
+        // R08-2: normal desktop task with unverified warning MUST keep original summary + warning
+        let desktop = guard_unapplied_font_color_summary(
+            "completed",
+            "打开计算器算 128 乘以 36",
+            "已算出 4608（复核服务暂不可用，按主控结果结束，请核对）",
+            false,
+            Some("#10b981"),
+        );
+        assert!(desktop.contains("已算出 4608"));
+        assert!(desktop.contains("复核服务暂不可用"));
+        assert!(desktop.contains("未应用附加字体颜色变更"));
+
+        // R08-3: pure unparsed recolor attempt replaces false "已改色" with honest guidance
+        let unparsed_recolor = guard_unapplied_font_color_summary(
+            "completed",
+            "把那个回答框的字色弄绿一点",
+            "已把回答框字体改成绿色",
+            false,
+            Some("#10b981"),
+        );
+        assert!(unparsed_recolor.contains("未能确认改色指令"));
+        assert!(!unparsed_recolor.contains("已把回答框字体改成绿色"));
+
+        // R08-4: when color WAS actually applied, base summary stays untouched
+        let applied = guard_unapplied_font_color_summary(
+            "completed",
+            "把字体改成白色",
+            "已将回答框字体改成白色",
+            true,
+            Some("#ffffff"),
+        );
+        assert_eq!(applied, "已将回答框字体改成白色");
     }
 }

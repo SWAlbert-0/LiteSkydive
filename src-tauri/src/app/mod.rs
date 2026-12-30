@@ -1161,6 +1161,11 @@ pub async fn trigger_memory_organize(app: AppHandle) -> Result<OrganizeResult, S
 }
 
 #[tauri::command]
+pub fn get_memory_organize_status() -> Option<memory::dreaming::OrganizeProgressEvent> {
+    memory::dreaming::current_organize_progress()
+}
+
+#[tauri::command]
 pub fn clear_all_memory() -> Result<(), String> {
     memory::clear_all_memory()
 }
@@ -1550,6 +1555,7 @@ pub fn run() {
             delete_preference,
             get_memory_overview,
             trigger_memory_organize,
+            get_memory_organize_status,
             list_workflows,
             save_workflow,
             delete_workflow,

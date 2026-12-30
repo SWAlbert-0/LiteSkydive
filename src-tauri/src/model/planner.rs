@@ -45,25 +45,58 @@ fn text_role_http_client() -> &'static reqwest::Client {
 }
 
 /// Categorized failure reason for memory-role HTTP calls so logs and Settings UI can distinguish
-/// timeouts, network/TLS issues, auth failures, invalid model configs, rate limits, and bad JSON.
+/// connect vs inference timeouts, network/TLS issues, response-read drops (non-retryable), auth
+/// failures, invalid model configs, rate limits, preemption, and bad JSON — without leaking secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextRoleError {
     PrivacyShielded,
+    Preempted,
+    BudgetExceeded,
     NotConfigured(String),
+    ConnectTimeout { connect_timeout_secs: u64, elapsed_ms: u64 },
     Timeout { timeout_secs: u64, elapsed_ms: u64 },
-    Network { detail: String, elapsed_ms: u64 },
-    Auth { status: u16, detail: String },
-    ModelConfig { status: u16, detail: String },
-    RateLimited { status: u16, detail: String },
-    ServerError { status: u16, detail: String },
-    InvalidJson { detail: String },
+    ConnectFailed { elapsed_ms: u64 },
+    Network { elapsed_ms: u64 },
+    ResponseReadFailed { status: u16, elapsed_ms: u64 },
+    Auth { status: u16, safe_code: String },
+    ModelConfig { status: u16, safe_code: String },
+    RateLimited { status: u16, safe_code: String },
+    ServerError { status: u16, safe_code: String },
+    InvalidJson,
 }
 
 impl TextRoleError {
-    /// Returns whether a single transient backoff retry is safe and useful.
-    /// NEVER retries auth/config errors, privacy blocks, or full-budget timeouts.
+    /// Short safe error category tag for structured logs (never contains raw response text).
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            TextRoleError::PrivacyShielded => "privacy_shielded",
+            TextRoleError::Preempted => "preempted",
+            TextRoleError::BudgetExceeded => "budget_exceeded",
+            TextRoleError::NotConfigured(_) => "not_configured",
+            TextRoleError::ConnectTimeout { .. } => "connect_timeout",
+            TextRoleError::Timeout { .. } => "inference_timeout",
+            TextRoleError::ConnectFailed { .. } => "connect_failed",
+            TextRoleError::Network { .. } => "network_error",
+            TextRoleError::ResponseReadFailed { .. } => "response_read_failed",
+            TextRoleError::Auth { .. } => "auth_error",
+            TextRoleError::ModelConfig { .. } => "model_config_error",
+            TextRoleError::RateLimited { .. } => "rate_limited",
+            TextRoleError::ServerError { .. } => "server_error",
+            TextRoleError::InvalidJson => "invalid_json",
+        }
+    }
+
+    /// Returns whether a single transient backoff retry is safe without risking duplicate billing (P1-01):
+    /// ONLY retries pre-inference connection failures (`ConnectFailed` / `ConnectTimeout`) or
+    /// server-side `5xx` errors (`ServerError`). NEVER retries HTTP 2xx body read drops, auth,
+    /// model config, rate limit, full inference timeouts, preemption, or privacy blocks!
     pub fn is_transient_retryable(&self) -> bool {
-        matches!(self, TextRoleError::Network { .. } | TextRoleError::ServerError { .. })
+        matches!(
+            self,
+            TextRoleError::ConnectFailed { .. }
+                | TextRoleError::ConnectTimeout { .. }
+                | TextRoleError::ServerError { .. }
+        )
     }
 
     /// Formats a clear, actionable Chinese message for Settings UI / pill feedback while assuring
@@ -75,22 +108,39 @@ impl TextRoleError {
             model.trim()
         };
         match self {
-            TextRoleError::PrivacyShielded => "隐私遮蔽已开启，已中止记忆整理".to_string(),
+            TextRoleError::PrivacyShielded => "隐私遮蔽已开启，已中止请求".to_string(),
+            TextRoleError::Preempted => "任务已启动或设置变更，本次整理已自动让路".to_string(),
+            TextRoleError::BudgetExceeded => {
+                "今日费用已达上限，已中止记忆整理（已有记忆已保留）".to_string()
+            }
             TextRoleError::NotConfigured(msg) => msg.clone(),
-            TextRoleError::Timeout { timeout_secs, .. } => format!(
-                "规划模型（{model_label}）响应超时（超过 {timeout_secs} 秒），已有记忆已保留，请重试或在「模型与接口」换用响应更快的规划模型"
-            ),
-            TextRoleError::Network { .. } => {
+            TextRoleError::ConnectTimeout { elapsed_ms, .. } => {
+                let secs = (*elapsed_ms as f64 / 1000.0).ceil().max(1.0) as u64;
+                format!(
+                    "连接规划模型接口超时（耗时约 {secs} 秒），已有记忆已保留，请检查网络、代理或接口地址后重试"
+                )
+            }
+            TextRoleError::Timeout { timeout_secs, elapsed_ms } => {
+                let actual_s = (*elapsed_ms as f64 / 1000.0).ceil().max(1.0) as u64;
+                let display_s = actual_s.min(*timeout_secs);
+                format!(
+                    "规划模型（{model_label}）推理响应超时（已等待 {display_s} 秒），已有记忆已保留，请重试或换用响应更快的规划模型"
+                )
+            }
+            TextRoleError::ConnectFailed { .. } | TextRoleError::Network { .. } => {
                 "无法连接到规划模型接口（网络、TLS 或代理异常），已有记忆已保留，请检查网络连接或接口地址后重试".to_string()
             }
+            TextRoleError::ResponseReadFailed { status, .. } => format!(
+                "已收到规划模型响应（HTTP {status}），但读取结果时连接中断，为避免重复计费未自动重试；已有记忆已保留，请稍后重试"
+            ),
             TextRoleError::Auth { status, .. } => format!(
                 "规划模型鉴权失败（HTTP {status}），请检查「模型与接口」中对应服务商的 API Key 是否有效"
             ),
-            TextRoleError::ModelConfig { status, detail } => {
-                if detail.is_empty() {
+            TextRoleError::ModelConfig { status, safe_code } => {
+                if safe_code.is_empty() {
                     format!("规划模型配置或参数错误（HTTP {status}），请检查模型名称与接口地址")
                 } else {
-                    format!("规划模型配置错误（HTTP {status}）：{detail}，请检查「模型与接口」配置")
+                    format!("规划模型配置错误（HTTP {status}，错误码 {safe_code}），请检查「模型与接口」中的模型名称与接口地址")
                 }
             }
             TextRoleError::RateLimited { status, .. } => format!(
@@ -99,28 +149,79 @@ impl TextRoleError {
             TextRoleError::ServerError { status, .. } => format!(
                 "规划模型服务商暂时异常（HTTP {status}），已有记忆已保留，请稍后重试"
             ),
-            TextRoleError::InvalidJson { .. } => format!(
+            TextRoleError::InvalidJson => format!(
                 "规划模型（{model_label}）返回格式无法解析（可能因思考过程过长被截断），已有记忆已保留，请重试"
             ),
         }
     }
 }
 
-/// Formats full `reqwest::Error` diagnostic tags & underlying cause chain so logs never hide
-/// timeouts or DNS/TLS root causes behind the opaque `error sending request for url (...)` string.
+/// Strips URL userinfo (`user:pass@`) and query/fragment strings (`?api_key=...`) and scrubs
+/// secrets/paths/emails via `sanitize_free_text` so diagnostic strings never leak credentials (P1-03).
+pub fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 32));
+    for token in raw.split_whitespace() {
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("http://") || lower.contains("https://") {
+            let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '\'' | ',' | ';'));
+            if let Some(scheme_end) = trimmed.find("://") {
+                let scheme = &trimmed[..scheme_end + 3];
+                let after_scheme = &trimmed[scheme_end + 3..];
+                // Strip query/fragment first
+                let no_query = after_scheme
+                    .split(&['?', '#'][..])
+                    .next()
+                    .unwrap_or(after_scheme);
+                // Strip userinfo (`user:pass@host/...` -> `host/...`)
+                let authority_and_path = match no_query.find('/') {
+                    Some(slash) => {
+                        let auth = &no_query[..slash];
+                        let path = &no_query[slash..];
+                        let host = auth.rsplit('@').next().unwrap_or(auth);
+                        format!("{host}{path}")
+                    }
+                    None => no_query.rsplit('@').next().unwrap_or(no_query).to_string(),
+                };
+                cleaned.push_str(scheme);
+                cleaned.push_str(&authority_and_path);
+                continue;
+            }
+        }
+        let trimmed_tok = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '"' | '\'' | ',' | ';' | '[' | ']' | '{' | '}')
+        });
+        let trimmed_lower = trimmed_tok.to_ascii_lowercase();
+        if trimmed_lower.starts_with("sk-")
+            || trimmed_lower.starts_with("ghp_")
+            || trimmed_lower.starts_with("gho_")
+            || trimmed_lower.starts_with("akia")
+        {
+            cleaned.push_str("<redacted_secret>");
+            continue;
+        }
+        cleaned.push_str(token);
+    }
+    crate::memory::learning_trace::sanitize_free_text(&cleaned, max_chars)
+}
+
+/// Formats sanitized `reqwest::Error` diagnostic tags & cause chain (stripping URL credentials,
+/// query strings, and secrets — P1-03) so logs always show timeout/connect root cause safely.
 pub fn describe_reqwest_error(err: &reqwest::Error) -> String {
     use std::error::Error as StdError;
     let mut causes = Vec::new();
     let mut cur: Option<&(dyn StdError + 'static)> = err.source();
     while let Some(src) = cur {
-        let s = src.to_string();
+        let s = sanitize_diagnostic_text(&src.to_string(), 120);
         if !s.is_empty() && causes.last().map(|p: &String| p != &s).unwrap_or(true) {
             causes.push(s);
         }
         cur = src.source();
     }
     let cause_str = if causes.is_empty() {
-        err.to_string()
+        sanitize_diagnostic_text(&err.to_string(), 120)
     } else {
         causes.join(" -> ")
     };
@@ -135,33 +236,44 @@ pub fn describe_reqwest_error(err: &reqwest::Error) -> String {
     )
 }
 
-/// Extracts a concise human-readable error message from a provider JSON error response if present.
-fn extract_provider_error_detail(raw_body: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(raw_body) {
-        if let Some(msg) = v
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .or_else(|| v.get("message").and_then(|m| m.as_str()))
-            .or_else(|| v.get("base_resp").and_then(|b| b.get("status_msg")).and_then(|m| m.as_str()))
+/// Extracts ONLY a short machine error code/type (strictly ASCII identifier/digits, never raw
+/// echoed prompt/preference text) from a provider JSON error body (P1-03).
+pub fn extract_safe_provider_error_code(raw_body: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(raw_body) else {
+        return String::new();
+    };
+    let candidates = [
+        v.get("error").and_then(|e| e.get("code")),
+        v.get("error").and_then(|e| e.get("type")),
+        v.get("base_resp").and_then(|b| b.get("status_code")),
+        v.get("code"),
+    ];
+    for c in candidates.into_iter().flatten() {
+        let s = match c {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if !s.is_empty()
+            && s.len() <= 40
+            && s.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
         {
-            let trimmed = msg.trim();
-            if !trimmed.is_empty() {
-                return trimmed.chars().take(120).collect();
-            }
+            return s;
         }
     }
-    raw_body.trim().chars().take(120).collect()
+    String::new()
 }
 
-/// Classifies non-2xx HTTP responses into structured `TextRoleError` variants.
+/// Classifies non-2xx HTTP responses into structured `TextRoleError` variants using ONLY
+/// sanitized machine error codes (zero raw provider response echo — P1-03).
 pub fn classify_http_status_error(status: u16, raw_body: &str) -> TextRoleError {
-    let detail = extract_provider_error_detail(raw_body);
+    let safe_code = extract_safe_provider_error_code(raw_body);
     match status {
-        401 | 403 => TextRoleError::Auth { status, detail },
-        402 | 429 => TextRoleError::RateLimited { status, detail },
-        500..=599 => TextRoleError::ServerError { status, detail },
-        _ => TextRoleError::ModelConfig { status, detail },
+        401 | 403 => TextRoleError::Auth { status, safe_code },
+        402 | 429 => TextRoleError::RateLimited { status, safe_code },
+        500..=599 => TextRoleError::ServerError { status, safe_code },
+        _ => TextRoleError::ModelConfig { status, safe_code },
     }
 }
 
@@ -690,19 +802,37 @@ async fn execute_planner_call<T: DeserializeOwned>(
 }
 
 /// Detailed memory-role HTTP caller (`Dreaming`, `Learner`, `NL Memory`) reusing a shared
-/// keep-alive client with per-request timeout, 1x transient network/5xx retry, explicit privacy
-/// checks before every attempt, and rich categorized `TextRoleError` diagnostics.
-pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
+/// keep-alive client with per-request timeout, explicit pre-send privacy/preemption callback on
+/// EVERY attempt (P0-01), zero duplicate-billing retries after HTTP 2xx (P1-01), and sanitized
+/// diagnostic logging without raw response/output previews (P1-03, P2-02).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_text_role_call_detailed<T, F>(
     cfg: &AppConfig,
+    role: &'static str,
     system_prompt: &str,
     user_text: &str,
     max_tokens: u32,
     timeout_secs: u64,
     privacy_shield: Option<&Arc<AtomicBool>>,
-) -> Result<PlannerCallOutcome<T>, TextRoleError> {
-    if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
-        return Err(TextRoleError::PrivacyShielded);
-    }
+    should_abort: F,
+) -> Result<PlannerCallOutcome<T>, TextRoleError>
+where
+    T: DeserializeOwned,
+    F: Fn() -> Option<TextRoleError>,
+{
+    const CONNECT_TIMEOUT_SECS: u64 = 10;
+
+    let check_pre_send = || -> Result<(), TextRoleError> {
+        if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(TextRoleError::PrivacyShielded);
+        }
+        if let Some(abort_err) = should_abort() {
+            return Err(abort_err);
+        }
+        Ok(())
+    };
+
+    check_pre_send()?;
     let provider = validate_planner_provider(cfg)?;
     let model = cfg.planner_model.trim().to_string();
     let base = provider.api_base.trim().trim_end_matches('/').to_string();
@@ -724,9 +854,16 @@ pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
 
     let fut = async {
         for attempt in 0..2 {
-            if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
-                tracing::info!(provider = %provider_id, "记忆角色发送前检测到隐私遮蔽开启，中止请求");
-                return Err(TextRoleError::PrivacyShielded);
+            // P0-01: verify privacy shield, privacy epoch, task preemption, and budget BEFORE every attempt!
+            if let Err(abort_err) = check_pre_send() {
+                tracing::info!(
+                    role = role,
+                    provider = %provider_id,
+                    attempt = attempt + 1,
+                    reason = abort_err.kind_label(),
+                    "记忆角色发送前命中隐私或抢占栅栏，中止请求"
+                );
+                return Err(abort_err);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.as_millis() < 500 {
@@ -736,6 +873,7 @@ pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
                 });
             }
 
+            let attempt_started = Instant::now();
             let mut req = client.post(&url).timeout(remaining).json(&body);
             if !api_key.is_empty() {
                 req = req.bearer_auth(&api_key);
@@ -745,32 +883,56 @@ pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
                 Ok(r) => r,
                 Err(e) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let attempt_ms = attempt_started.elapsed().as_millis() as u64;
                     let diag = describe_reqwest_error(&e);
+                    // P2-02: distinguish connect timeout vs full inference timeout accurately
+                    let err = if e.is_connect() && e.is_timeout() {
+                        TextRoleError::ConnectTimeout {
+                            connect_timeout_secs: CONNECT_TIMEOUT_SECS,
+                            elapsed_ms,
+                        }
+                    } else if e.is_timeout() {
+                        if attempt_ms < (remaining.as_millis() as u64).saturating_sub(2500)
+                            && attempt_ms <= (CONNECT_TIMEOUT_SECS * 1000).saturating_add(1500)
+                        {
+                            TextRoleError::ConnectTimeout {
+                                connect_timeout_secs: CONNECT_TIMEOUT_SECS,
+                                elapsed_ms,
+                            }
+                        } else {
+                            TextRoleError::Timeout {
+                                timeout_secs,
+                                elapsed_ms,
+                            }
+                        }
+                    } else if e.is_connect() {
+                        TextRoleError::ConnectFailed { elapsed_ms }
+                    } else {
+                        TextRoleError::Network { elapsed_ms }
+                    };
                     tracing::warn!(
+                        role = role,
                         provider = %provider_id,
                         model = %model,
                         attempt = attempt + 1,
                         elapsed_ms = elapsed_ms,
                         timeout_s = timeout_secs,
+                        error_kind = err.kind_label(),
                         detail = %diag,
                         "记忆角色 HTTP 请求失败"
                     );
-                    let err = if e.is_timeout() {
-                        TextRoleError::Timeout {
-                            timeout_secs,
-                            elapsed_ms,
-                        }
-                    } else {
-                        TextRoleError::Network {
-                            detail: diag,
-                            elapsed_ms,
-                        }
-                    };
                     if attempt == 0
                         && err.is_transient_retryable()
                         && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(8)
                     {
-                        tracing::info!(provider = %provider_id, model = %model, "检测到瞬时网络异常，600ms 后重试记忆角色请求 1 次");
+                        // Re-check privacy & preemption immediately before sleeping for backoff
+                        check_pre_send()?;
+                        tracing::info!(
+                            role = role,
+                            provider = %provider_id,
+                            model = %model,
+                            "建连阶段瞬时失败，600ms 后重试 1 次"
+                        );
                         tokio::time::sleep(Duration::from_millis(600)).await;
                         continue;
                     }
@@ -779,74 +941,86 @@ pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
             };
 
             let status = resp.status();
-            let raw_body = match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    let elapsed_ms = started.elapsed().as_millis() as u64;
-                    let diag = describe_reqwest_error(&e);
-                    tracing::warn!(
-                        provider = %provider_id,
-                        model = %model,
-                        attempt = attempt + 1,
-                        elapsed_ms = elapsed_ms,
-                        detail = %diag,
-                        "记忆角色读取响应体失败"
-                    );
-                    let err = if e.is_timeout() {
-                        TextRoleError::Timeout {
-                            timeout_secs,
-                            elapsed_ms,
-                        }
-                    } else {
-                        TextRoleError::Network {
-                            detail: diag,
-                            elapsed_ms,
-                        }
-                    };
-                    if attempt == 0
-                        && err.is_transient_retryable()
-                        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(8)
-                    {
-                        tokio::time::sleep(Duration::from_millis(600)).await;
-                        continue;
-                    }
-                    return Err(err);
-                }
-            };
+            let status_code = status.as_u16();
 
+            // P1-01: inspect HTTP status BEFORE reading body so 401/403/400/429 are ALWAYS classified
+            // accurately even if the body stream drops, and HTTP 2xx body read failure NEVER retries!
             if !status.is_success() {
-                let preview: String = raw_body.chars().take(240).collect();
+                let raw_body = resp.text().await.unwrap_or_default();
+                let err = classify_http_status_error(status_code, &raw_body);
+                let safe_code = extract_safe_provider_error_code(&raw_body);
                 tracing::warn!(
+                    role = role,
                     provider = %provider_id,
                     model = %model,
                     attempt = attempt + 1,
-                    status = status.as_u16(),
+                    status = status_code,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    body = %preview,
+                    error_kind = err.kind_label(),
+                    safe_code = %safe_code,
+                    body_len = raw_body.len(),
                     "记忆角色 HTTP 返回非成功状态"
                 );
-                let err = classify_http_status_error(status.as_u16(), &raw_body);
                 if attempt == 0
                     && err.is_transient_retryable()
                     && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(8)
                 {
-                    tracing::info!(provider = %provider_id, status = status.as_u16(), "服务端临时异常，600ms 后重试记忆角色请求 1 次");
+                    // Re-check privacy & preemption immediately before sleeping for backoff
+                    check_pre_send()?;
+                    tracing::info!(
+                        role = role,
+                        provider = %provider_id,
+                        status = status_code,
+                        "服务端临时异常，600ms 后重试 1 次"
+                    );
                     tokio::time::sleep(Duration::from_millis(600)).await;
                     continue;
                 }
                 return Err(err);
             }
 
-            let resp_json: Value = serde_json::from_str(&raw_body).map_err(|e| {
+            // HTTP 2xx received: server already accepted/ran inference -> NEVER auto-retry on body read drop!
+            let raw_body = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let diag = describe_reqwest_error(&e);
+                    let err = if e.is_timeout() {
+                        TextRoleError::Timeout {
+                            timeout_secs,
+                            elapsed_ms,
+                        }
+                    } else {
+                        TextRoleError::ResponseReadFailed {
+                            status: status_code,
+                            elapsed_ms,
+                        }
+                    };
+                    tracing::warn!(
+                        role = role,
+                        provider = %provider_id,
+                        model = %model,
+                        attempt = attempt + 1,
+                        status = status_code,
+                        elapsed_ms = elapsed_ms,
+                        error_kind = err.kind_label(),
+                        detail = %diag,
+                        "记忆角色 HTTP 2xx 读取响应体中断（避免重复计费，不重试）"
+                    );
+                    return Err(err);
+                }
+            };
+
+            let resp_json: Value = serde_json::from_str(&raw_body).map_err(|_| {
                 tracing::warn!(
+                    role = role,
                     provider = %provider_id,
                     model = %model,
-                    error = %e,
+                    body_len = raw_body.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
                     "记忆角色响应体非合法 JSON"
                 );
-                TextRoleError::InvalidJson {
-                    detail: format!("响应体 JSON 解析失败: {e}"),
-                }
+                TextRoleError::InvalidJson
             })?;
 
             let usage = extract_usage(&resp_json);
@@ -860,18 +1034,21 @@ pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
             let parsed = extract_assistant_text(&resp_json).and_then(|txt| {
                 let res = parse_planner_json::<T>(&txt);
                 if res.is_none() {
-                    let preview: String = txt.chars().take(240).collect();
+                    // P1-03: log metadata ONLY (finish_reason + length), NEVER raw model text preview!
                     tracing::warn!(
+                        role = role,
                         provider = %provider_id,
                         model = %model,
                         finish_reason = %finish_reason,
-                        preview = %preview,
+                        content_len = txt.len(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
                         "记忆角色 JSON 解析失败（仍保留费用统计）"
                     );
                 }
                 res
             });
             tracing::info!(
+                role = role,
                 provider = %provider_id,
                 model = %model,
                 latency_ms = started.elapsed().as_millis() as u64,
@@ -899,6 +1076,7 @@ pub async fn execute_text_role_call_detailed<T: DeserializeOwned>(
         Err(_) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             tracing::warn!(
+                role = role,
                 provider = %provider_id,
                 model = %model,
                 timeout_s = timeout_secs,
@@ -924,11 +1102,13 @@ pub async fn execute_text_role_call<T: DeserializeOwned>(
 ) -> Option<PlannerCallOutcome<T>> {
     execute_text_role_call_detailed(
         cfg,
+        "text_role",
         system_prompt,
         user_text,
         max_tokens,
         timeout_secs,
         privacy_shield,
+        || None,
     )
     .await
     .ok()
@@ -1142,20 +1322,27 @@ mod tests {
 
     #[test]
     fn classifies_http_status_errors_and_formats_clear_user_messages() {
-        let auth = classify_http_status_error(401, r#"{"error":{"message":"Invalid API key"}}"#);
+        let auth = classify_http_status_error(
+            401,
+            r#"{"error":{"code":"invalid_api_key","message":"Invalid API key sk-secret12345"}}"#,
+        );
         assert!(matches!(auth, TextRoleError::Auth { status: 401, .. }));
         assert!(!auth.is_transient_retryable());
         assert!(auth.user_message("MiniMax-M4").contains("鉴权失败"));
+        assert!(!auth.user_message("MiniMax-M4").contains("sk-secret"));
 
         let cfg_err = classify_http_status_error(
             400,
-            r#"{"error":{"message":"unknown model 'MiniMax-M4-Highspeed'"}}"#,
+            r#"{"error":{"code":"model_not_found","message":"unknown model 'MiniMax-M4-Highspeed'"}}"#,
         );
-        assert!(matches!(cfg_err, TextRoleError::ModelConfig { status: 400, .. }));
+        assert!(matches!(
+            cfg_err,
+            TextRoleError::ModelConfig { status: 400, ref safe_code } if safe_code == "model_not_found"
+        ));
         assert!(!cfg_err.is_transient_retryable());
-        assert!(cfg_err.user_message("MiniMax-M4").contains("unknown model"));
+        assert!(cfg_err.user_message("MiniMax-M4").contains("model_not_found"));
 
-        let rate = classify_http_status_error(429, r#"{"error":{"message":"rate limit"}}"#);
+        let rate = classify_http_status_error(429, r#"{"error":{"code":"rate_limit"}}"#);
         assert!(matches!(rate, TextRoleError::RateLimited { status: 429, .. }));
         assert!(!rate.is_transient_retryable());
         assert!(rate.user_message("MiniMax-M4").contains("限流"));
@@ -1164,20 +1351,270 @@ mod tests {
         assert!(matches!(srv, TextRoleError::ServerError { status: 503, .. }));
         assert!(srv.is_transient_retryable());
 
+        let conn_to = TextRoleError::ConnectTimeout {
+            connect_timeout_secs: 10,
+            elapsed_ms: 10_050,
+        };
+        assert!(conn_to.is_transient_retryable());
+        assert!(conn_to.user_message("MiniMax-M4").contains("连接规划模型接口超时"));
+
         let timeout = TextRoleError::Timeout {
             timeout_secs: 45,
             elapsed_ms: 45_010,
         };
         assert!(!timeout.is_transient_retryable());
-        assert!(timeout.user_message("MiniMax-M4").contains("超时"));
+        assert!(timeout.user_message("MiniMax-M4").contains("推理响应超时"));
         assert!(timeout.user_message("MiniMax-M4").contains("45"));
 
-        let net = TextRoleError::Network {
-            detail: "connect refused".to_string(),
-            elapsed_ms: 300,
+        let conn_fail = TextRoleError::ConnectFailed { elapsed_ms: 300 };
+        assert!(conn_fail.is_transient_retryable());
+        assert!(conn_fail.user_message("MiniMax-M4").contains("网络"));
+
+        // P1-01: HTTP 2xx body-read interruption MUST NOT auto-retry (avoid duplicate billing!)
+        let body_drop = TextRoleError::ResponseReadFailed {
+            status: 200,
+            elapsed_ms: 1200,
         };
-        assert!(net.is_transient_retryable());
-        assert!(net.user_message("MiniMax-M4").contains("网络"));
+        assert!(!body_drop.is_transient_retryable());
+        assert!(body_drop.user_message("MiniMax-M4").contains("避免重复计费"));
+
+        let net = TextRoleError::Network { elapsed_ms: 300 };
+        assert!(!net.is_transient_retryable());
+    }
+
+    #[test]
+    fn diagnostic_and_error_helpers_never_leak_secrets_or_raw_echo() {
+        // R06: URL userinfo, query api_key, Bearer token, quoted sk- key, and raw provider echo
+        let raw_diag = r#"error sending request for url (https://alice:topsecret@api.example.com/v1/chat?api_key=sk-leak999#frag) Bearer tok_live_8888 "sk-secretkey123456""#;
+        let scrubbed = sanitize_diagnostic_text(raw_diag, 200);
+        assert!(!scrubbed.contains("topsecret"));
+        assert!(!scrubbed.contains("alice:"));
+        assert!(!scrubbed.contains("sk-leak999"));
+        assert!(!scrubbed.contains("tok_live_8888"));
+        assert!(!scrubbed.contains("sk-secretkey123456"));
+        assert!(scrubbed.contains("https://api.example.com/v1/chat"));
+
+        // Provider error body echoing user preference / secret MUST NOT pass safe_code filter
+        let echo_body = r#"{"error":{"code":"invalid key sk-abc123","message":"用户偏好：默认保存到 D:\\Private\\客户名单.xlsx"}}"#;
+        assert_eq!(extract_safe_provider_error_code(echo_body), "");
+        let err = classify_http_status_error(400, echo_body);
+        let msg = err.user_message("MiniMax-M4");
+        assert!(!msg.contains("客户名单"));
+        assert!(!msg.contains("sk-abc123"));
+    }
+
+    fn make_mock_planner_config(port: u16) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.planner_enabled = true;
+        cfg.planner_provider = "minimax".to_string();
+        cfg.planner_model = "MiniMax-M4".to_string();
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == "minimax") {
+            p.api_base = format!("http://127.0.0.1:{port}/v1");
+            p.api_key = "sk-test-local-mock".to_string();
+        }
+        cfg
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<Vec<u8>>,
+        on_hit: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        tokio::spawn(async move {
+            for raw_resp in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hit_idx = hits_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if let Some(ref cb) = on_hit {
+                    cb(hit_idx);
+                }
+                let _ = sock.write_all(&raw_resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn retry_aborts_when_privacy_epoch_changes_even_if_shield_turned_back_off() {
+        // R01: 503 on attempt 1 + privacy shield briefly toggled on->off (epoch bumped)
+        let privacy_epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let epoch_cb = privacy_epoch.clone();
+        let (port, hits) = spawn_mock_http_server(
+            vec![
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            ],
+            Some(Arc::new(move |_| {
+                epoch_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .await;
+
+        let cfg = make_mock_planner_config(port);
+        let shield = Arc::new(AtomicBool::new(false)); // already turned back OFF!
+        let res = execute_text_role_call_detailed::<VerifyResult, _>(
+            &cfg,
+            "dreaming_test",
+            "sys",
+            "usr",
+            256,
+            15,
+            Some(&shield),
+            || {
+                if privacy_epoch.load(Ordering::SeqCst) != 1 {
+                    Some(TextRoleError::PrivacyShielded)
+                } else {
+                    None
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(res.unwrap_err(), TextRoleError::PrivacyShielded);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_aborts_when_preempted_during_attempt_or_backoff() {
+        // R02: 503 on attempt 1 + task preemption triggered before attempt 2
+        let preempted = Arc::new(AtomicBool::new(false));
+        let p_cb = preempted.clone();
+        let (port, hits) = spawn_mock_http_server(
+            vec![
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            ],
+            Some(Arc::new(move |_| {
+                p_cb.store(true, Ordering::SeqCst);
+            })),
+        )
+        .await;
+
+        let cfg = make_mock_planner_config(port);
+        let res = execute_text_role_call_detailed::<VerifyResult, _>(
+            &cfg,
+            "dreaming_test",
+            "sys",
+            "usr",
+            256,
+            15,
+            None,
+            || {
+                if preempted.load(Ordering::SeqCst) {
+                    Some(TextRoleError::Preempted)
+                } else {
+                    None
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(res.unwrap_err(), TextRoleError::Preempted);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn http_200_truncated_body_never_retries_to_prevent_duplicate_billing() {
+        // R03: HTTP 200 header with Content-Length: 500, truncated body then EOF -> 1 hit, NO retry!
+        let (port, hits) = spawn_mock_http_server(
+            vec![
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"choices\":[".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            ],
+            None,
+        )
+        .await;
+
+        let cfg = make_mock_planner_config(port);
+        let res = execute_text_role_call_detailed::<VerifyResult, _>(
+            &cfg,
+            "dreaming_test",
+            "sys",
+            "usr",
+            256,
+            15,
+            None,
+            || None,
+        )
+        .await;
+
+        assert!(matches!(
+            res.unwrap_err(),
+            TextRoleError::ResponseReadFailed { status: 200, .. }
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn http_401_truncated_body_still_classifies_as_auth_without_retry() {
+        // R04: HTTP 401 with truncated body still reports Auth and never retries
+        let (port, hits) = spawn_mock_http_server(
+            vec![
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"error\":".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            ],
+            None,
+        )
+        .await;
+
+        let cfg = make_mock_planner_config(port);
+        let res = execute_text_role_call_detailed::<VerifyResult, _>(
+            &cfg,
+            "dreaming_test",
+            "sys",
+            "usr",
+            256,
+            15,
+            None,
+            || None,
+        )
+        .await;
+
+        assert!(matches!(
+            res.unwrap_err(),
+            TextRoleError::Auth { status: 401, .. }
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn valid_http_200_with_unclosed_think_preserves_usage_and_returns_none_data() {
+        // R07: HTTP 200 with usage + truncated unclosed <think> retains usage for billing accuracy
+        let body = r#"{"choices":[{"finish_reason":"length","message":{"content":"<think>先整理一下，内容太长被截断"}}],"usage":{"prompt_tokens":120,"completion_tokens":45}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (port, hits) = spawn_mock_http_server(vec![resp.into_bytes()], None).await;
+
+        let cfg = make_mock_planner_config(port);
+        let out = execute_text_role_call_detailed::<VerifyResult, _>(
+            &cfg,
+            "dreaming_test",
+            "sys",
+            "usr",
+            256,
+            15,
+            None,
+            || None,
+        )
+        .await
+        .expect("HTTP 200 valid JSON envelope should return Ok outcome");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(out.data.is_none());
+        let usage = out.usage.expect("usage must be preserved even when JSON parsing fails");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 45);
     }
 
     #[test]

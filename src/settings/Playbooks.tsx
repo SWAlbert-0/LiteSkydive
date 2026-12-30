@@ -135,7 +135,8 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   }>({});
   const [busy, setBusy] = useState(true);
   const [organizing, setOrganizing] = useState(false);
-  const [organizeFailed, setOrganizeFailed] = useState(false);
+  const [organizeProgress, setOrganizeProgress] = useState("");
+  const [organizeError, setOrganizeError] = useState<string | null>(null);
 
   // Header "..." menu & clear confirmation
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
@@ -194,7 +195,6 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
       setLoadErrors(nextErrs);
       if (!silentStatus) {
         setStatus("");
-        setOrganizeFailed(false);
       }
     } catch (error) {
       setStatus(String(error));
@@ -205,11 +205,29 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   useEffect(() => {
     void refreshAll();
+    // P2-03: sync with any in-flight manual organize when remounting / switching Settings tabs
+    void invoke<{ stage: string; message: string } | null>("get_memory_organize_status")
+      .then((ev) => {
+        if (ev && ev.stage !== "done") {
+          setOrganizing(true);
+          setOrganizeProgress(ev.message || "正在整理记忆…");
+        }
+      })
+      .catch(() => {});
+
     const unlisten = listen<{ stage: string; message: string }>(
       "memory-organize-progress",
       (e) => {
-        if (e.payload?.message) {
-          setStatus(e.payload.message);
+        const payload = e.payload;
+        if (!payload) return;
+        if (payload.stage === "done") {
+          setOrganizing(false);
+          setOrganizeProgress("");
+          void refreshAll(true);
+        } else {
+          setOrganizing(true);
+          setOrganizeError(null);
+          setOrganizeProgress(payload.message || "正在整理记忆…");
         }
       }
     );
@@ -230,18 +248,25 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   async function handleOrganizeNow() {
     setOrganizing(true);
-    setOrganizeFailed(false);
-    setStatus("正在准备整理记忆…");
+    setOrganizeError(null);
+    setOrganizeProgress("正在准备整理记忆…");
+    setStatus("");
     try {
       const res = await invoke<OrganizeResult>("trigger_memory_organize");
-      setStatus(res.message);
-      setOrganizeFailed(!res.ok);
+      if (res.ok) {
+        setStatus(res.message);
+        setOrganizeError(null);
+      } else {
+        setOrganizeError(res.message);
+        setStatus("");
+      }
       await refreshAll(true);
     } catch (error) {
-      setStatus(`整理失败：${String(error)}（已有记忆已保留，可重试）`);
-      setOrganizeFailed(true);
+      setOrganizeError(`整理失败：${String(error)}（已有记忆已保留，可重试）`);
+      setStatus("");
     } finally {
       setOrganizing(false);
+      setOrganizeProgress("");
     }
   }
 
@@ -575,10 +600,16 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
         )}
       </div>
 
-      {status && (
+      {organizing && organizeProgress && (
+        <div className="memory-status-bar" role="status">
+          <span>{organizeProgress}</span>
+        </div>
+      )}
+
+      {organizeError && !organizing && (
         <div
           className="memory-status-bar"
-          role="status"
+          role="alert"
           style={{
             display: "flex",
             alignItems: "center",
@@ -586,17 +617,31 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
             gap: 10,
           }}
         >
-          <span>{status}</span>
-          {organizeFailed && !organizing && (
+          <span>{organizeError}</span>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
             <button
               type="button"
               className="btn"
-              style={{ height: 24, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
+              style={{ height: 24, padding: "0 10px", fontSize: 12 }}
               onClick={handleOrganizeNow}
             >
               重试
             </button>
-          )}
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 24, padding: "0 8px", fontSize: 12 }}
+              onClick={() => setOrganizeError(null)}
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+
+      {status && (
+        <div className="memory-status-bar" role="status">
+          <span>{status}</span>
         </div>
       )}
 

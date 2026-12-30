@@ -300,10 +300,12 @@ pub async fn handle_natural_language_memory(
     input: &str,
     privacy_shield: &Arc<AtomicBool>,
 ) -> Result<String, String> {
+    let priv_epoch_before = agent.privacy_shield_epoch();
     let still_valid = || {
         agent.is_active_task(task_id)
             && agent.current_revision() == expected_rev
             && !privacy_shield.load(Ordering::Acquire)
+            && agent.privacy_shield_epoch() == priv_epoch_before
             && !agent.is_task_privacy_touched(task_id)
     };
 
@@ -329,7 +331,14 @@ pub async fn handle_natural_language_memory(
         if !still_valid() {
             return Err("请求已取消，未写入记忆".to_string());
         }
-        return fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget);
+        return match fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget) {
+            Ok(msg) => Ok(msg),
+            Err(LocalFallbackError::ExecutionFailed(e)) => Err(e),
+            Err(LocalFallbackError::Unrecognized) => Err(
+                "按需规划模型未启用，复杂记忆修改或遗忘请先开启规划模型，或在设置页「记忆」中直接管理"
+                    .to_string(),
+            ),
+        };
     }
 
     let existing_ctx = format_existing_memory_snapshot(&prefs, &books, &wfs);
@@ -348,13 +357,27 @@ pub async fn handle_natural_language_memory(
         existing_ctx
     );
 
-    let outcome = planner::execute_text_role_call_detailed::<NlMemoryReply>(
+    let outcome = planner::execute_text_role_call_detailed::<NlMemoryReply, _>(
         cfg,
+        "nl_memory",
         system_prompt,
         &user_text,
         NL_MEMORY_MAX_TOKENS,
         NL_MEMORY_TIMEOUT_SECS,
         Some(privacy_shield),
+        || {
+            // P0-01: enforce privacy epoch & task/revision cancellation before every retry
+            if privacy_shield.load(Ordering::Acquire)
+                || agent.privacy_shield_epoch() != priv_epoch_before
+                || agent.is_task_privacy_touched(task_id)
+            {
+                return Some(planner::TextRoleError::PrivacyShielded);
+            }
+            if !agent.is_active_task(task_id) || agent.current_revision() != expected_rev {
+                return Some(planner::TextRoleError::Preempted);
+            }
+            None
+        },
     )
     .await;
 
@@ -367,14 +390,25 @@ pub async fn handle_natural_language_memory(
         Ok(o) => o,
         Err(err) => {
             tracing::warn!(
+                role = "nl_memory",
                 provider = %cfg.planner_provider,
                 model = %cfg.planner_model,
-                error = ?err,
+                error_kind = err.kind_label(),
                 "主动记忆请求调用规划模型失败，尝试本地兜底"
             );
-            // Auth/model-config errors should still be reported clearly if local fallback can't handle the command.
-            return fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget)
-                .map_err(|_| err.user_message(&cfg.planner_model));
+            if matches!(
+                err,
+                planner::TextRoleError::PrivacyShielded | planner::TextRoleError::Preempted
+            ) {
+                return Err(err.user_message(&cfg.planner_model));
+            }
+            // P2-01: preserve real local write/conflict errors instead of masking them with remote error!
+            return match fallback_local_nl_memory(&dir, input, &prefs, snapshot_rev, snapshot_forget)
+            {
+                Ok(msg) => Ok(msg),
+                Err(LocalFallbackError::ExecutionFailed(local_err)) => Err(local_err),
+                Err(LocalFallbackError::Unrecognized) => Err(err.user_message(&cfg.planner_model)),
+            };
         }
     };
 
@@ -428,13 +462,21 @@ pub async fn handle_natural_language_memory(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LocalFallbackError {
+    /// Input is not a simple local query/remember command — caller should surface remote error.
+    Unrecognized,
+    /// Input was recognized locally, but validation/revision/IO failed — preserve real local error (P2-01).
+    ExecutionFailed(String),
+}
+
 fn fallback_local_nl_memory(
     dir: &Path,
     input: &str,
     prefs: &[UserPreference],
     expected_rev: u64,
     expected_forget: u64,
-) -> Result<String, String> {
+) -> Result<String, LocalFallbackError> {
     let trimmed = input.trim();
     if trimmed.contains("记得") && (trimmed.contains("什么") || trimmed.contains("偏好") || trimmed.contains("吗")) {
         if prefs.is_empty() {
@@ -451,12 +493,16 @@ fn fallback_local_nl_memory(
             .trim_start_matches(|c: char| matches!(c, '，' | ',' | '：' | ':' | ' '))
             .trim();
         if cleaned.is_empty() {
-            return Err("请说明需要记住的具体内容".to_string());
+            return Err(LocalFallbackError::ExecutionFailed(
+                "请说明需要记住的具体内容".to_string(),
+            ));
         }
         let _g = io_lock().lock().unwrap();
-        let st = load_memory_state_in(dir)?;
+        let st = load_memory_state_in(dir).map_err(LocalFallbackError::ExecutionFailed)?;
         if st.memory_revision != expected_rev || st.forget_epoch != expected_forget {
-            return Err("记忆库刚刚被同步修改，请重试一次".to_string());
+            return Err(LocalFallbackError::ExecutionFailed(
+                "记忆库刚刚被同步修改，请重试一次".to_string(),
+            ));
         }
         crate::memory::save_preference_in(
             dir,
@@ -465,10 +511,11 @@ fn fallback_local_nl_memory(
             ExperienceSource::UserExplicit,
             true,
             "由你在悬浮条中明确记住",
-        )?;
+        )
+        .map_err(LocalFallbackError::ExecutionFailed)?;
         return Ok(format!("已记住：{cleaned}"));
     }
-    Err("按需规划模型未启用，复杂记忆修改或遗忘请先开启规划模型，或在设置页「记忆」中直接管理".to_string())
+    Err(LocalFallbackError::Unrecognized)
 }
 
 /// Spawns non-blocking post-task Learner (Track A) after a desktop task finishes.
@@ -497,6 +544,7 @@ async fn run_post_task_learner(
     let state = app.state::<AppState>();
     let agent = state.agent.clone();
     let privacy_shield = agent.privacy_shield_flag();
+    let priv_epoch_before = agent.privacy_shield_epoch();
     if privacy_shield.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -533,13 +581,33 @@ async fn run_post_task_learner(
         trace_json, existing_ctx
     );
 
-    let outcome = planner::execute_text_role_call_detailed::<MemoryPatchProposal>(
+    let max_daily_cost = cfg.max_daily_cost_cny;
+    let outcome = planner::execute_text_role_call_detailed::<MemoryPatchProposal, _>(
         cfg,
+        "learner",
         system_prompt,
         &user_text,
         LEARNER_MAX_TOKENS,
         LEARNER_TIMEOUT_SECS,
         Some(&privacy_shield),
+        || {
+            // P0-01: enforce privacy epoch, auto_learning toggle, and daily budget BEFORE every retry!
+            if privacy_shield.load(Ordering::Acquire)
+                || agent.privacy_shield_epoch() != priv_epoch_before
+            {
+                return Some(planner::TextRoleError::PrivacyShielded);
+            }
+            let auto_on = state.config.lock().unwrap().auto_learning;
+            if !auto_on && !has_explicit_memory_intent {
+                return Some(planner::TextRoleError::Preempted);
+            }
+            if max_daily_cost > 0.0
+                && telemetry::load_usage_stats().today_cost_cny >= max_daily_cost
+            {
+                return Some(planner::TextRoleError::BudgetExceeded);
+            }
+            None
+        },
     )
     .await;
 
@@ -547,10 +615,11 @@ async fn run_post_task_learner(
         Ok(o) => o,
         Err(err) => {
             tracing::warn!(
+                role = "learner",
                 task_id = task_id,
                 provider = %cfg.planner_provider,
                 model = %cfg.planner_model,
-                error = ?err,
+                error_kind = err.kind_label(),
                 "后台即时学习调用规划模型失败（已静默跳过，保留现有记忆）"
             );
             return Ok(());
@@ -575,9 +644,12 @@ async fn run_post_task_learner(
         return Ok(());
     }
 
-    // Re-check auto_learning toggle and privacy shield right before committing
+    // Re-check auto_learning toggle, privacy shield, and privacy epoch right before committing
     let auto_still_on = state.config.lock().unwrap().auto_learning;
-    if privacy_shield.load(Ordering::Acquire) || (!auto_still_on && !has_explicit_memory_intent) {
+    if privacy_shield.load(Ordering::Acquire)
+        || agent.privacy_shield_epoch() != priv_epoch_before
+        || (!auto_still_on && !has_explicit_memory_intent)
+    {
         return Ok(());
     }
 
@@ -1430,5 +1502,41 @@ mod tests {
         assert!(should_run_immediate_learner(
             true, true, true, false, false, true, 1, 2, 0, false, false, "completed", false
         ));
+    }
+
+    #[test]
+    fn fallback_local_nl_memory_distinguishes_unrecognized_from_execution_failure() {
+        // P2-01: local write/revision conflict MUST return ExecutionFailed (never masked by remote error)
+        let dir = temp_dir("nl-fallback");
+        fs::create_dir_all(&dir).unwrap();
+        let st = load_memory_state_in(&dir).unwrap();
+
+        // Complex forget command -> Unrecognized (caller should show remote error)
+        assert_eq!(
+            fallback_local_nl_memory(&dir, "忘掉我之前说的默认浏览器", &[], st.memory_revision, st.forget_epoch),
+            Err(LocalFallbackError::Unrecognized)
+        );
+
+        // Stale expected_rev on a local "记住，..." command -> ExecutionFailed (conflict preserved!)
+        let conflict = fallback_local_nl_memory(
+            &dir,
+            "记住，以后默认用 Chrome",
+            &[],
+            st.memory_revision.wrapping_add(99),
+            st.forget_epoch,
+        );
+        assert!(matches!(conflict, Err(LocalFallbackError::ExecutionFailed(msg)) if msg.contains("同步修改")));
+
+        // Matching rev -> succeeds locally
+        let ok = fallback_local_nl_memory(
+            &dir,
+            "记住，以后默认用 Chrome",
+            &[],
+            st.memory_revision,
+            st.forget_epoch,
+        );
+        assert!(ok.unwrap().contains("已记住：以后默认用 Chrome"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
