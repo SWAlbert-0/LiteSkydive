@@ -324,6 +324,7 @@ export default function SettingsApp() {
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
   useWindowEscape(runtime);
   const [dirty, setDirty] = useState(false);
+  const dirtyFieldsRef = useRef<Set<keyof AppConfig>>(new Set());
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
 
@@ -372,14 +373,19 @@ export default function SettingsApp() {
     });
     const u3 = listen<UsageStatsSnapshot>("usage-updated", (e) => setUsage(e.payload));
     const u4 = listen<AppConfig>("config-updated", (e) => {
-      // Sync live fields modified outside Settings (e.g. AI-driven answer font color or card bg toggle)
-      // without clobbering unrelated unsaved drafts in other tabs.
+      // P2-01: Sync only non-dirty live appearance fields modified outside Settings (e.g. AI-driven
+      // font color or Answer Card background toggle) so unsaved drafts in Settings are NEVER clobbered.
+      const dirtyFields = dirtyFieldsRef.current;
       setConfig((prev) =>
         prev
           ? {
               ...prev,
-              answerFontColor: e.payload.answerFontColor ?? prev.answerFontColor,
-              answerBgMode: e.payload.answerBgMode ?? prev.answerBgMode,
+              answerFontColor: dirtyFields.has("answerFontColor")
+                ? prev.answerFontColor
+                : e.payload.answerFontColor ?? prev.answerFontColor,
+              answerBgMode: dirtyFields.has("answerBgMode")
+                ? prev.answerBgMode
+                : e.payload.answerBgMode ?? prev.answerBgMode,
             }
           : e.payload
       );
@@ -398,6 +404,7 @@ export default function SettingsApp() {
   }
 
   function setField<K extends keyof AppConfig>(key: K, value: AppConfig[K]) {
+    dirtyFieldsRef.current.add(key);
     setConfig((prev) => (prev ? { ...prev, [key]: value } : prev));
     setDirty(true);
   }
@@ -432,6 +439,7 @@ export default function SettingsApp() {
     setSaving(true);
     try {
       await invoke("save_config", { newConfig: config });
+      dirtyFieldsRef.current.clear();
       setDirty(false);
       flash("更改已保存（API Key 已使用 DPAPI 加密）");
     } catch (e) {
@@ -447,6 +455,7 @@ export default function SettingsApp() {
     setConnResult(null);
     try {
       await invoke("save_config", { newConfig: config });
+      dirtyFieldsRef.current.clear();
       setDirty(false);
       const res = await invoke<ConnectionTestResult>("test_provider_connection", {
         providerId: pid,

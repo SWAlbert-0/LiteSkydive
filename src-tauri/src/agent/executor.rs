@@ -45,10 +45,63 @@ pub struct ExecutionOutcome {
     pub settled: bool,
 }
 
+/// Constant sanitized outbound receipt detail when an action is blocked by privacy blacklist (P0-02):
+/// NEVER expose raw window titles or matched blacklist entries in `ToolReceipt` sent to remote models!
+pub const SANITIZED_PRIVACY_RECEIPT_DETAIL: &str = "目标窗口受隐私保护，操作未执行";
+
+fn inspect_point_targets_safety(
+    points: &[(i32, i32)],
+    blacklist: &[String],
+    allow_privacy_once: bool,
+    process_elevated: bool,
+    my_pid: u32,
+) -> Result<(), String> {
+    let mut point_targets: Vec<privilege::ForegroundWindowInfo> = Vec::new();
+    for &(px, py) in points {
+        for win in privilege::windows_at_point(px, py) {
+            if win.pid != my_pid {
+                point_targets.push(win);
+            }
+        }
+    }
+
+    if !allow_privacy_once {
+        let fg_opt = privilege::foreground_window_info();
+        for win in fg_opt.iter().chain(point_targets.iter()) {
+            if let Some(matched) = match_privacy_blacklist(win, blacklist) {
+                return Err(format!("PRIVACY_HIT:{matched}"));
+            }
+        }
+    }
+
+    if !process_elevated {
+        let uipi_hit = if !point_targets.is_empty() {
+            point_targets.iter().find(|w| w.is_elevated).cloned()
+        } else {
+            privilege::foreground_window_info().filter(|w| w.is_elevated)
+        };
+        if let Some(target) = uipi_hit {
+            let label = if !target.title.trim().is_empty() {
+                target.title.clone()
+            } else if !target.exe_name.trim().is_empty() {
+                target.exe_name.clone()
+            } else {
+                "管理员权限窗口".to_string()
+            };
+            return Err(format!(
+                "UIPI_BLOCK:目标窗口「{label}」({}) 处于管理员提权状态，当前普通权限无法注入输入（Windows UIPI 限制）；请勿盲目重试，需用户手动操作或以管理员身份重启 LiteSkydive",
+                target.exe_name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Executes a single validated desktop primitive under deterministic guard fences:
 /// 1. Revision fence (checked before & mid-motion)
-/// 2. Privacy shield & foreground privacy blacklist fence
-/// 3. Physical pill avoidance & UIPI privilege boundary check
+/// 2. Privacy shield & sanitized foreground/point blacklist fence (P0-02, P1-05)
+/// 3. Physical pill avoidance BEFORE point-level safety check, plus post-lead re-check (P0-03)
 /// 4. Smooth SendInput execution with ScanCode / Unicode / clipboard preservation
 /// 5. Post-action frame diff for objective `screen_changed`
 pub async fn execute_primitive(
@@ -69,59 +122,16 @@ pub async fn execute_primitive(
         return blocked_outcome("stale_revision", "动作提案已因用户接管、纠偏或急停而过期作废", started);
     }
 
-    // Resolve target window(s) for coordinate-based mouse actions so privacy & UIPI checks
-    // inspect the ACTUAL window under the cursor (even when that window is not foreground!).
-    // Exclude LiteSkydive's own process windows (e.g. if pill hasn't teleported away yet).
-    let my_pid = std::process::id();
-    let mut point_targets: Vec<privilege::ForegroundWindowInfo> = Vec::new();
-    match action {
-        Action::Click { x, y, .. }
-        | Action::Scroll { x, y, .. }
-        | Action::Move {
-            x,
-            y,
-            relative: false,
-        } => {
-            let (px, py) = input::normalized_to_physical(monitor, *x, *y);
-            if let Some(win) = privilege::window_info_at_point(px, py) {
-                if win.pid != my_pid {
-                    point_targets.push(win);
-                }
-            }
-        }
-        Action::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-        } => {
-            let (fx, fy) = input::normalized_to_physical(monitor, *from_x, *from_y);
-            if let Some(win) = privilege::window_info_at_point(fx, fy) {
-                if win.pid != my_pid {
-                    point_targets.push(win);
-                }
-            }
-            let (tx, ty) = input::normalized_to_physical(monitor, *to_x, *to_y);
-            if let Some(win) = privilege::window_info_at_point(tx, ty) {
-                if win.pid != my_pid {
-                    point_targets.push(win);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    // 2. Privacy shield & blacklist fence (foreground + target window under cursor)
+    // 2. Privacy shield & foreground blacklist fence (P0-02: sanitized outbound detail)
     if agent.snapshot().privacy_shield {
         return blocked_outcome("blocked_privacy_shield", "一键隐私遮蔽已开启，禁止执行", started);
     }
     if !allow_privacy_once {
-        let fg_opt = privilege::foreground_window_info();
-        for win in fg_opt.iter().chain(point_targets.iter()) {
-            if let Some(matched) = match_privacy_blacklist(win, &cfg.privacy_blacklist) {
+        if let Some(fg) = privilege::foreground_window_info() {
+            if let Some(matched) = match_privacy_blacklist(&fg, &cfg.privacy_blacklist) {
                 let mut out = blocked_outcome(
                     "blocked_privacy",
-                    &format!("目标窗口命中隐私黑名单「{matched}」({})", win.title),
+                    SANITIZED_PRIVACY_RECEIPT_DETAIL,
                     started,
                 );
                 out.privacy_hit = Some(matched);
@@ -130,38 +140,34 @@ pub async fn execute_primitive(
         }
     }
 
-    // 3. UIPI check for physical input actions (when LiteSkydive is standard user & target is elevated)
-    let needs_physical_input = matches!(
+    // 3. UIPI check for non-coordinate keyboard/relative actions (coordinate actions check AFTER
+    // own-window avoidance inside `spawn_blocking` AND re-check after `visual_lead` — P0-03).
+    let process_elevated = privilege::is_process_elevated();
+    let is_keyboard_or_relative = matches!(
         action,
-        Action::Click { .. }
-            | Action::Move { .. }
-            | Action::Drag { .. }
-            | Action::Scroll { .. }
-            | Action::TypeText { .. }
+        Action::TypeText { .. }
             | Action::PressKey { .. }
+            | Action::Move { relative: true, .. }
     );
-    if needs_physical_input && !privilege::is_process_elevated() {
-        let uipi_hit = if !point_targets.is_empty() {
-            point_targets.iter().find(|w| w.is_elevated).cloned()
-        } else {
-            privilege::foreground_window_info().filter(|w| w.is_elevated)
-        };
-        if let Some(target) = uipi_hit {
-            let label = if !target.title.trim().is_empty() {
-                target.title.clone()
-            } else if !target.exe_name.trim().is_empty() {
-                target.exe_name.clone()
-            } else {
-                "管理员权限窗口".to_string()
-            };
-            return blocked_outcome(
-                "blocked_uipi",
-                &format!(
-                    "目标窗口「{label}」({}) 处于管理员提权状态，当前普通权限无法注入输入（Windows UIPI 限制）；请勿盲目重试，需用户手动操作或以管理员身份重启 LiteSkydive",
-                    target.exe_name
-                ),
-                started,
-            );
+    if is_keyboard_or_relative && !process_elevated {
+        if let Some(fg) = privilege::foreground_window_info() {
+            if fg.is_elevated {
+                let label = if !fg.title.trim().is_empty() {
+                    fg.title.clone()
+                } else if !fg.exe_name.trim().is_empty() {
+                    fg.exe_name.clone()
+                } else {
+                    "管理员权限窗口".to_string()
+                };
+                return blocked_outcome(
+                    "blocked_uipi",
+                    &format!(
+                        "目标窗口「{label}」({}) 处于管理员提权状态，当前普通权限无法注入输入（Windows UIPI 限制）；请勿盲目重试，需用户手动操作或以管理员身份重启 LiteSkydive",
+                        fg.exe_name
+                    ),
+                    started,
+                );
+            }
         }
     }
 
@@ -173,11 +179,25 @@ pub async fn execute_primitive(
     let agent_clone = agent.clone();
     let hook_epoch_before = hook::global_interrupt_epoch();
     let privacy_blacklist_for_roi = cfg.privacy_blacklist.clone();
+    let my_pid = std::process::id();
 
     let exec_res = tokio::task::spawn_blocking(move || -> Result<(String, Option<CursorTrail>, bool, Option<String>), String> {
         let is_cancelled = || {
             agent_clone.current_revision() != expected_revision
                 || hook::global_interrupt_epoch() != hook_epoch_before
+        };
+
+        let verify_points_safe = |pts: &[(i32, i32)]| -> Result<(), String> {
+            if agent_clone.snapshot().privacy_shield {
+                return Err("一键隐私遮蔽已开启".to_string());
+            }
+            inspect_point_targets_safety(
+                pts,
+                &privacy_blacklist_for_roi,
+                allow_privacy_once,
+                process_elevated,
+                my_pid,
+            )
         };
 
         match action_clone {
@@ -188,12 +208,14 @@ pub async fn execute_primitive(
                 clicks,
             } => {
                 let (px, py) = input::normalized_to_physical(&monitor_clone, x, y);
+                // P0-03: Avoid own floating pill FIRST, then inspect the real target window underneath!
                 let avoided = pill_hwnd
                     .map(|h| window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect()))
                     .unwrap_or(false);
                 if avoided {
                     input::sleep_interruptible(30, &is_cancelled)?;
                 }
+                verify_points_safe(&[(px, py)])?;
                 if is_visual_lead {
                     // Plan 2 (视觉先行、落点再点): Overlay blue cursor leads first while physical cursor stays still;
                     // right when the lead animation lands (and ripple starts), physical cursor snaps to target and clicks.
@@ -225,6 +247,8 @@ pub async fn execute_primitive(
                     if is_cancelled() {
                         return Err("动作已取消".to_string());
                     }
+                    // P0-03: Re-verify actual target window right after visual lead BEFORE physical injection!
+                    verify_points_safe(&[(px, py)])?;
                     let trail = input::move_mouse_smooth(&monitor_clone, px, py, Some(0), &is_cancelled)?;
                     if is_cancelled() {
                         return Err("动作已取消".to_string());
@@ -250,6 +274,7 @@ pub async fn execute_primitive(
                 if is_cancelled() {
                     return Err("动作已取消".to_string());
                 }
+                verify_points_safe(&[(px, py)])?;
                 input::click_mouse(&button, clicks, Some((px, py)), &is_cancelled)?;
                 Ok((
                     format!(
@@ -270,9 +295,13 @@ pub async fn execute_primitive(
                     Ok((format!("relative move ({:.0}, {:.0})", x, y), None, false, None))
                 } else {
                     let (px, py) = input::normalized_to_physical(&monitor_clone, x, y);
-                    if let Some(h) = pill_hwnd {
-                        let _ = window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect());
+                    let avoided = pill_hwnd
+                        .map(|h| window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect()))
+                        .unwrap_or(false);
+                    if avoided {
+                        input::sleep_interruptible(30, &is_cancelled)?;
                     }
+                    verify_points_safe(&[(px, py)])?;
                     let plan = input::plan_mouse_move(&monitor_clone, px, py, None);
                     if let Some(cb) = &on_motion_start {
                         cb(plan.trail.clone(), false);
@@ -289,10 +318,15 @@ pub async fn execute_primitive(
             } => {
                 let (fx, fy) = input::normalized_to_physical(&monitor_clone, from_x, from_y);
                 let (tx, ty) = input::normalized_to_physical(&monitor_clone, to_x, to_y);
+                let mut avoided = false;
                 if let Some(h) = pill_hwnd {
-                    let _ = window::avoid_pill_if_needed(h, fx, fy, &monitor_clone.as_rect());
-                    let _ = window::avoid_pill_if_needed(h, tx, ty, &monitor_clone.as_rect());
+                    avoided |= window::avoid_pill_if_needed(h, fx, fy, &monitor_clone.as_rect());
+                    avoided |= window::avoid_pill_if_needed(h, tx, ty, &monitor_clone.as_rect());
                 }
+                if avoided {
+                    input::sleep_interruptible(30, &is_cancelled)?;
+                }
+                verify_points_safe(&[(fx, fy), (tx, ty)])?;
                 if let Some(cb) = &on_motion_start {
                     let preview = CursorTrail {
                         id: chrono::Utc::now().timestamp_millis() as u64,
@@ -316,15 +350,20 @@ pub async fn execute_primitive(
                 delta_y,
             } => {
                 let (px, py) = input::normalized_to_physical(&monitor_clone, x, y);
-                if let Some(h) = pill_hwnd {
-                    let _ = window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect());
+                let avoided = pill_hwnd
+                    .map(|h| window::avoid_pill_if_needed(h, px, py, &monitor_clone.as_rect()))
+                    .unwrap_or(false);
+                if avoided {
+                    input::sleep_interruptible(30, &is_cancelled)?;
                 }
+                verify_points_safe(&[(px, py)])?;
                 let trail = if is_visual_lead {
                     let plan = input::plan_mouse_move(&monitor_clone, px, py, Some(90));
                     if let Some(cb) = &on_motion_start {
                         cb(plan.trail.clone(), false);
                     }
                     input::sleep_interruptible(90, is_cancelled)?;
+                    verify_points_safe(&[(px, py)])?;
                     input::move_mouse_smooth(&monitor_clone, px, py, Some(0), is_cancelled)?
                 } else {
                     let plan = input::plan_mouse_move(&monitor_clone, px, py, Some(110));
@@ -332,6 +371,7 @@ pub async fn execute_primitive(
                         cb(plan.trail.clone(), false);
                     }
                     input::run_mouse_move_plan(&plan, is_cancelled)?;
+                    verify_points_safe(&[(px, py)])?;
                     plan.trail
                 };
                 if is_cancelled() {
@@ -549,14 +589,13 @@ pub async fn execute_primitive(
                     }
                 }
                 Ok(Err(SettleError::PrivacyBlacklist(matched))) => {
+                    // P0-02: never leak matched blacklist entry or raw window title in outbound receipt
                     ExecutionOutcome {
                         guard_verdict: "blocked_privacy_after_act".to_string(),
                         receipt: ToolReceipt {
                             ok: !is_wait_action,
                             code: "ok_privacy_after_act".to_string(),
-                            detail: format!(
-                                "动作已执行（{raw_detail}），随后检测到前台窗口命中隐私黑名单「{matched}」，已丢弃动作后截图并暂停画面共享"
-                            ),
+                            detail: "动作已执行，随后检测到隐私受保护窗口，已丢弃动作后截图并暂停画面共享".to_string(),
                             latency_ms: act_ms,
                             screen_changed: true,
                         },
@@ -660,13 +699,17 @@ pub async fn execute_primitive(
         }
         Ok(Err(err_msg)) => {
             if let Some(matched) = err_msg.strip_prefix("PRIVACY_HIT:") {
+                // P0-02: sanitized outbound detail — keep `matched` strictly in `privacy_hit` for local prompt
                 let mut out = blocked_outcome(
                     "blocked_privacy",
-                    &format!("前台窗口命中隐私黑名单「{matched}」，禁止截图"),
+                    SANITIZED_PRIVACY_RECEIPT_DETAIL,
                     started,
                 );
                 out.privacy_hit = Some(matched.to_string());
                 return out;
+            }
+            if let Some(uipi_detail) = err_msg.strip_prefix("UIPI_BLOCK:") {
+                return blocked_outcome("blocked_uipi", uipi_detail, started);
             }
             let code = if err_msg.contains("已取消") {
                 "stale_revision"
@@ -969,5 +1012,15 @@ mod tests {
 
         let list3 = vec!["支付宝".to_string()];
         assert!(match_privacy_blacklist(&fg, &list3).is_none());
+
+        // P0-02: outbound privacy receipt detail must NEVER leak raw window titles or matched keywords
+        let mut out = blocked_outcome("blocked_privacy", SANITIZED_PRIVACY_RECEIPT_DETAIL, Instant::now());
+        out.privacy_hit = Some("1password".to_string());
+        let wire_json = serde_json::to_string(&out.receipt).unwrap();
+        assert!(!wire_json.contains("Vault"));
+        assert!(!wire_json.contains("1Password"));
+        assert!(!wire_json.contains("1password"));
+        assert!(!wire_json.contains("KeePass"));
+        assert!(wire_json.contains("blocked_privacy"));
     }
 }

@@ -213,44 +213,46 @@ pub fn foreground_window_info() -> Option<ForegroundWindowInfo> {
     None
 }
 
-/// Inspects the actual target window under a physical screen coordinate `(x, y)` (walking up to
-/// its `GA_ROOT` top-level window while also checking the child HWND's own PID for cross-process
-/// embedded controls). Critical for detecting UIPI elevation on unfocused Administrator windows
-/// (e.g. game launchers that opened behind the pill or desktop after UAC).
+/// Inspects the target window(s) under a physical screen coordinate `(x, y)`, returning BOTH
+/// the `GA_ROOT` top-level window and any distinct-PID embedded child window (P1-05) so both
+/// privacy blacklist matching and UIPI elevation checks inspect every process owning pixels at `(x, y)`.
 #[cfg(windows)]
-pub fn window_info_at_point(x: i32, y: i32) -> Option<ForegroundWindowInfo> {
+pub fn windows_at_point(x: i32, y: i32) -> Vec<ForegroundWindowInfo> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
     };
 
+    let mut out = Vec::new();
     unsafe {
         let hit = WindowFromPoint(POINT { x, y });
         if hit.0.is_null() {
-            return None;
+            return out;
         }
         let root = GetAncestor(hit, GA_ROOT);
         let top = if root.0.is_null() { hit } else { root };
-        let mut info = window_info_from_hwnd(top)?;
+        let top_pid = if let Some(info) = window_info_from_hwnd(top) {
+            let pid = info.pid;
+            out.push(info);
+            pid
+        } else {
+            0
+        };
 
         if hit.0 != top.0 {
             let mut child_pid = 0u32;
             GetWindowThreadProcessId(hit, Some(&mut child_pid));
-            if child_pid != 0 && child_pid != info.pid {
-                let (child_exe, child_elevated) = is_pid_elevated(child_pid);
-                if child_elevated {
-                    info.is_elevated = true;
-                    if info.exe_name.is_empty() && !child_exe.is_empty() {
-                        info.exe_name = child_exe;
-                    }
+            if child_pid != 0 && child_pid != top_pid {
+                if let Some(child_info) = window_info_from_hwnd(hit) {
+                    out.push(child_info);
                 }
             }
         }
-        Some(info)
     }
+    out
 }
 
 #[cfg(not(windows))]
-pub fn window_info_at_point(_x: i32, _y: i32) -> Option<ForegroundWindowInfo> {
-    None
+pub fn windows_at_point(_x: i32, _y: i32) -> Vec<ForegroundWindowInfo> {
+    Vec::new()
 }

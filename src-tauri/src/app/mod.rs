@@ -108,39 +108,74 @@ pub fn is_answer_card_visible_ext(app: &AppHandle) -> bool {
     visible
 }
 
+/// Temporarily hides the Answer Card window right before executing physical desktop actions
+/// (P1-03) so a capture-excluded Answer Card can never physically intercept mouse clicks or
+/// `WindowFromPoint`, while preserving its last displayed text & settings in memory.
+pub fn hide_answer_card_for_action_ext(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        if !card.visible {
+            return;
+        }
+        card.visible = false;
+        card.clone()
+    };
+    if let Some(ans) = app.get_webview_window("answer") {
+        if let Some(hwnd) = hwnd_of(&ans) {
+            window::hide_window_native(hwnd);
+        }
+        let _ = ans.hide();
+    }
+    let _ = app.emit_to("answer", "answer-card", &payload);
+}
+
+/// Persists `answer_font_color` to disk FIRST before committing memory state & emitting
+/// `"config-updated"` (P2-03). Returns `Ok(normalized_hex)` on disk commit success.
+pub fn persist_answer_font_color_ext(app: &AppHandle, color_hex: &str) -> Result<String, String> {
+    let sanitized = config::sanitize_answer_color(color_hex)
+        .ok_or_else(|| format!("不支持的颜色格式: {color_hex}"))?;
+    let state = app.state::<AppState>();
+    let updated_cfg = {
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.answer_font_color == sanitized {
+            return Ok(sanitized);
+        }
+        let mut next = cfg.clone();
+        next.answer_font_color = sanitized.clone();
+        config::save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let _ = app.emit("config-updated", &updated_cfg);
+    Ok(sanitized)
+}
+
 /// Shows or updates the ultra-minimal on-screen Answer Card (strictly for inquiry/Q&A
 /// responses or AI-driven font color changes).
-/// - When `font_color_override` is valid, persists it into `AppConfig.answer_font_color` and
-///   emits `"config-updated"` so Settings stays synchronized.
-/// - When `keep_content` is true and existing content is present, preserves the displayed answer
-///   text while applying the new color.
+/// - When `font_color_override` is valid, persists it to disk BEFORE committing memory state (P2-03).
+/// - Returns `Err(msg)` ONLY if persistence of a new font color failed (card still renders the color
+///   for this session while caller can surface a non-fatal persistence warning).
 pub fn show_answer_card_ext(
     app: &AppHandle,
     title: &str,
     content: &str,
     font_color_override: Option<&str>,
     keep_content: bool,
-) {
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     let sanitized_override = font_color_override.and_then(config::sanitize_answer_color);
+    let mut persist_err: Option<String> = None;
 
-    let (cfg_snapshot, cfg_changed) = {
-        let mut cfg = state.config.lock().unwrap();
-        let mut changed = false;
-        if let Some(ref color) = sanitized_override {
-            if cfg.answer_font_color != *color {
-                cfg.answer_font_color = color.clone();
-                if let Err(e) = config::save_config(&cfg) {
-                    tracing::warn!("持久化回答框字体颜色失败: {e}");
-                }
-                changed = true;
-            }
+    if let Some(ref color) = sanitized_override {
+        if let Err(e) = persist_answer_font_color_ext(app, color) {
+            tracing::warn!("持久化回答框字体颜色失败: {e}");
+            persist_err = Some(e);
         }
-        (cfg.clone(), changed)
-    };
-    if cfg_changed {
-        let _ = app.emit("config-updated", &cfg_snapshot);
     }
+
+    let cfg_snapshot = state.config.lock().unwrap().clone();
+    let effective_color = sanitized_override.unwrap_or_else(|| cfg_snapshot.answer_font_color.clone());
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -155,7 +190,7 @@ pub fn show_answer_card_ext(
             card.content = content.trim().to_string();
         }
         card.visible = true;
-        card.font_color = cfg_snapshot.answer_font_color.clone();
+        card.font_color = effective_color;
         card.bg_mode = cfg_snapshot.answer_bg_mode.clone();
         card.updated_at = now_ms;
         card.clone()
@@ -181,6 +216,10 @@ pub fn show_answer_card_ext(
         "显示或更新屏幕回答框"
     );
     let _ = app.emit_to("answer", "answer-card", &payload);
+    match persist_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn monitor_containing_point(x: i32, y: i32) -> Option<MonitorInfo> {
@@ -556,16 +595,33 @@ pub fn set_pill_bounds(app: AppHandle, width: u32, height: u32) -> Result<(), St
             .map_err(|e| format!("调整悬浮条尺寸失败: {e}"))?;
 
         if let (Some(pos), Some(sz)) = (old_pos, old_size) {
-            if (sz.width as i32 - new_phys_w).abs() > 1 {
+            let width_changed = (sz.width as i32 - new_phys_w).abs() > 1;
+            let height_changed = (sz.height as i32 - new_phys_h).abs() > 1;
+            if width_changed || height_changed {
                 let center_x = pos.x + (sz.width as i32) / 2;
                 let center_y = pos.y + (sz.height as i32) / 2;
-                let mut new_x = center_x - new_phys_w / 2;
+                let mut new_x = if width_changed {
+                    center_x - new_phys_w / 2
+                } else {
+                    pos.x
+                };
+                let mut new_y = pos.y;
+                // P2-02: clamp BOTH X and Y against the containing monitor's usable work area
+                // (reserving taskbar height at the bottom) so expanding to 4 lines or a prompt card
+                // near the bottom edge shifts upward instead of clipping buttons off-screen.
                 if let Some(mon) = monitor_containing_point(center_x, center_y) {
-                    let min_x = mon.x + 8;
-                    let max_x = (mon.x + mon.width - new_phys_w - 8).max(min_x);
+                    let margin = (8.0 * scale).round() as i32;
+                    let taskbar_pad = (52.0 * scale).round() as i32;
+                    let min_x = mon.x + margin;
+                    let max_x = (mon.x + mon.width - new_phys_w - margin).max(min_x);
+                    let min_y = mon.y + margin;
+                    let max_y = (mon.y + mon.height - new_phys_h - taskbar_pad).max(min_y);
                     new_x = new_x.clamp(min_x, max_x);
+                    new_y = new_y.clamp(min_y, max_y);
                 }
-                let _ = pill.set_position(PhysicalPosition::new(new_x, pos.y));
+                if new_x != pos.x || new_y != pos.y {
+                    let _ = pill.set_position(PhysicalPosition::new(new_x, new_y));
+                }
             }
         }
     }
