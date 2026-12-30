@@ -55,9 +55,9 @@
 3. **MiniCPM-o (`fc_duplex`) 全双工协议实测结论**（`wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5&mode=omni` 实测确认）：
    - `session.init` 必须设 `fc_duplex: true`、`generate_audio: false`，且 `tools` **必须**放在 `payload.system.tools` 内（放在顶层 `payload.tools` 会直接触发 `session.closed: backend_error`）。
    - 文字指令与纠偏走 `{"type":"input.standalone_event","content":"..."}`（`content` 在顶层，不要包在 `payload` 里）。
-   - `mode=omni` 下每次 `input.append` 必须携带 `1.0s` 16kHz PCM16 静音（32,000 字节）且 `video_frames` 至少含 1 帧 JPEG（空数组会直接触发 `input_mode_error` 关闭会话）。
-   - 默认单单元非语音 token 预算为 45；长参数工具调用会先返回 `response.non_spoken.end (reason: "budget_reached")`，必须继续发送后续 `input.append` 单元直到服务端返回 `response.tool_call.done`（**严禁在 `tool_call.done` 之前发送 `input.tool_result`**，否则触发 `tool_result_error` 断连）。
-   - `response.tool_call.done` 已经由服务端解析好 `call.name` 与 `call.arguments`（适配器同时保留 `full_text` XML 回退解析）。
+   - `mode=omni` 下每次 `input.append` 必须携带 `1.0s` 16kHz 单声道 **float32 LE** 静音（**64,000 字节**，Base64 85,336 字节）且 `video_frames` 恰好含 1 帧固定画布分辨率（如 `960×600`，`≤120KB`）的 JPEG（会话内严禁变化分辨率，空数组会触发 `input_mode_error`）。
+   - `response.unit.committed` 为官方单元完成结算边界，`response.unit.metrics` 仅用于统计；`input_id` 经 `HashMap` 精确关联 `SentUnit`；同一 `Revision` 内因服务端预生成导致的跨本地 `turn_id` 工具由适配器按方案 B 自动回传 `skipped_single_action_per_turn` 并在当前回合续跑，不触发会话重建；跨 `Revision`（真实纠偏/接管）严格拦截不执行。
+   - `response.tool_call.done` 须先清理开放调用状态并检查服务端 `error` 字段（有错则按规范既不执行也不回传 `input.tool_result`），再按 `call_id` 去重。
 
 4. **UI / 视觉边界**：
    - Overlay 窗口：`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` + Tauri `set_ignore_cursor_events(true)` + `SetWindowPos(..., SWP_NOACTIVATE)`；`pill` 必须总在 `overlay` 之上（否则弹卡按钮点不到）。
@@ -68,7 +68,7 @@
 ## 三、环境与运行注意事项
 
 - **Node / 包管理**：使用 `npm`（已生成并提交 `package-lock.json`）。构建命令：`npm run build`（`tsc && vite build`）。
-- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M5 基线为 **77 个测试全过，0 warning**）。
+- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M5 基线为 **81 个测试全过，0 warning**）。
 - **开发启动**：推荐用户在**自己的 PowerShell 终端**运行 `npm run tauri dev`。在 Claude Code 后台任务里跑容易因系统内存不足被后台空闲回收机制杀掉。
 - **NTFS 权限坑（已清理但需防复发）**：父目录 `D:\Dev\Projects\Personal` 曾被 Codex Windows 沙箱写入 `Low Mandatory Level` 继承标签，导致编译出的 `liteskydive.exe` 被系统强制低完整性运行（WebView2 `os error 5` / `0x8000FFFF`、无法注入输入）。已用管理员 PowerShell `icacls /reset` 清理，当前项目为正常 `Medium` 完整性。**不要再用会改写 ACL 的沙箱跑该项目**；GPT 6.3 只以只读方式审查代码。
 - **代理网络**：本机运行 Clash Verge（TUN + fake-IP `198.18.x.x`，系统代理 `127.0.0.1:7897`），已做对照测试确认 `dashscope.aliyuncs.com` 经代理和直连都 ~1s/回合正常，无需绕过。

@@ -48,6 +48,12 @@ fn generate_synthetic_test_card_jpeg() -> Vec<u8> {
 /// to capture the primary display (still guarded by `privacy_blacklist`).
 #[tokio::main]
 async fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("minicpm_wire=info")),
+        )
+        .try_init();
     let live_screen = std::env::args().any(|a| a == "--live-screen");
     let cfg = liteskydive_lib::config::load_config();
     let provider = cfg
@@ -179,11 +185,27 @@ async fn main() {
             .await
             .expect("send_tool_results");
 
+        let mut nudged = false;
         let dl2 = Instant::now() + Duration::from_secs(12);
         while Instant::now() < dl2 {
             match tokio::time::timeout(Duration::from_secs(6), events.recv()).await {
                 Ok(Some(SessionEvent::Subtitle(s))) => print!("[SUB2] {s}"),
                 Ok(Some(SessionEvent::TurnProgress { .. })) => {}
+                Ok(Some(SessionEvent::TurnFinished { .. })) if !nudged => {
+                    nudged = true;
+                    let turn3 = TurnContext {
+                        revision: 1,
+                        turn_id: 3,
+                    };
+                    let _ = session
+                        .send_user_text(
+                            "请立即调用 finish(status=\"completed\", summary=\"测试完成\") 工具结束任务。"
+                                .to_string(),
+                            true,
+                            turn3,
+                        )
+                        .await;
+                }
                 Ok(Some(SessionEvent::ToolCallsBatch {
                     calls,
                     model_note,

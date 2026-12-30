@@ -789,11 +789,19 @@ pub async fn run_task(
     // Allocates a fresh TurnContext bound to the current Agent revision and resets turn deadlines (P0-01, P1-07)
     macro_rules! alloc_turn {
         () => {{
+            let old_turn = active_turn;
             turn_seq = turn_seq.wrapping_add(1).max(1);
             active_turn = TurnContext {
                 revision: agent.current_revision(),
                 turn_id: turn_seq,
             };
+            tracing::info!(
+                target: "minicpm_wire",
+                "ALLOC_TURN task_id={} old={:?} new={:?}",
+                task_id,
+                old_turn,
+                active_turn
+            );
             turn_started = Instant::now();
             first_event_received = false;
             let (first_secs, hard_secs) = protocol_turn_timeouts(session.protocol_id());
