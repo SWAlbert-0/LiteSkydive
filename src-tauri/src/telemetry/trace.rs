@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{Action, ToolReceipt};
 use crate::storage;
-use crate::telemetry::{TraceMeta, TraceStepRecord};
+use crate::telemetry::{MemoryUsageRecord, TraceMeta, TraceStepRecord};
 
 /// Model-agnostic local trace exporter mounted above `ModelSession`.
 /// Writes `%APPDATA%/LiteSkydive/traces/<task-id>/{meta.json, trace.jsonl, frames/}`
@@ -80,6 +80,11 @@ impl TraceRecorder {
             total_duration_ms: 0,
             total_tokens: 0,
             estimated_cost_cny: 0.0,
+            // P0-01: running / crashed traces default to FALSE; ONLY finalize() can mark true!
+            learning_eligible: false,
+            privacy_touched: false,
+            involved_apps: Vec::new(),
+            memory_usage: Vec::new(),
         };
 
         if enabled {
@@ -154,6 +159,21 @@ impl TraceRecorder {
         }
     }
 
+    /// Irreversibly disqualifies this trace from automatic learning or Dreaming (DESIGN.md §6.6).
+    pub fn mark_privacy_touched(&mut self) {
+        self.meta.privacy_touched = true;
+        self.meta.learning_eligible = false;
+    }
+
+    pub fn set_memory_context(
+        &mut self,
+        involved_apps: Vec<String>,
+        memory_usage: Vec<MemoryUsageRecord>,
+    ) {
+        self.meta.involved_apps = involved_apps;
+        self.meta.memory_usage = memory_usage;
+    }
+
     pub fn finalize(&mut self, final_status: &str, total_tokens: u64, estimated_cost_cny: f64) {
         let now = Utc::now().timestamp_millis();
         self.meta.finished_at = Some(now);
@@ -161,6 +181,8 @@ impl TraceRecorder {
         self.meta.total_duration_ms = now.saturating_sub(self.meta.started_at) as u64;
         self.meta.total_tokens = total_tokens;
         self.meta.estimated_cost_cny = estimated_cost_cny;
+        // P0-01: ONLY cleanly finalized non-privacy traces become learning_eligible
+        self.meta.learning_eligible = !self.meta.privacy_touched && final_status != "running";
         if self.enabled {
             let _ = Self::write_meta(&self.dir, &self.meta);
         }

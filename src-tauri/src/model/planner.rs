@@ -40,6 +40,8 @@ pub struct PlannerContext {
     pub foreground_exe: String,
     pub foreground_title: String,
     pub screenshot_jpeg_b64: Option<String>,
+    /// Tier-2 role-scoped memory recall (ONLY injected for `consult_planner`, NEVER for `verify_completion`).
+    pub memory_context: String,
 }
 
 /// Structured advice returned by Planner for controller consultation or stagnation recovery.
@@ -527,6 +529,87 @@ async fn execute_planner_call<T: DeserializeOwned>(
     }
 }
 
+/// Reuses the configured Planner HTTP infrastructure for text-only memory roles
+/// (`Learner`, `Dreaming`, and natural-language memory management) with custom timeout,
+/// token cap, and lock-free privacy shield checks (DESIGN.md §6.1 / §6.4).
+pub async fn execute_text_role_call<T: DeserializeOwned>(
+    cfg: &AppConfig,
+    system_prompt: &str,
+    user_text: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
+    privacy_shield: Option<&Arc<AtomicBool>>,
+) -> Option<PlannerCallOutcome<T>> {
+    if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return None;
+    }
+    let provider = find_planner_provider(cfg)?;
+    let model = cfg.planner_model.trim().to_string();
+    let base = provider.api_base.trim().trim_end_matches('/').to_string();
+    let url = format!("{base}/chat/completions");
+    let api_key = provider.api_key.trim().to_string();
+    let provider_id = provider.id.clone();
+
+    let started = Instant::now();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .unwrap_or_else(|_| planner_http_client().clone());
+
+    let fut = async {
+        if privacy_shield.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return None;
+        }
+        let body = build_planner_request_body(
+            &provider_id,
+            &model,
+            system_prompt,
+            user_text,
+            None,
+            max_tokens,
+        );
+        let mut req = client.post(&url).json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(&api_key);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(provider = %provider_id, model = %model, error = %e, "记忆角色 HTTP 请求失败");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let raw_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let preview: String = raw_body.chars().take(200).collect();
+            tracing::warn!(provider = %provider_id, model = %model, status = status.as_u16(), body = %preview, "记忆角色 HTTP 返回非成功状态");
+            return None;
+        }
+        let resp_json: Value = serde_json::from_str(&raw_body).ok()?;
+        let usage = extract_usage(&resp_json);
+        let parsed = extract_assistant_text(&resp_json).and_then(|txt| {
+            let res = parse_planner_json::<T>(&txt);
+            if res.is_none() {
+                let preview: String = txt.chars().take(200).collect();
+                tracing::warn!(preview = %preview, "记忆角色 JSON 解析失败");
+            }
+            res
+        });
+        Some(PlannerCallOutcome {
+            data: parsed,
+            usage,
+            latency_ms: started.elapsed().as_millis() as u64,
+            used_vision: false,
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
 fn format_context_block(ctx: &PlannerContext) -> String {
     let mut text = String::new();
     text.push_str(&format!("【任务目标】\n{}\n", ctx.goal.trim()));
@@ -567,7 +650,10 @@ pub async fn consult_planner(
          3. JSON 格式严格如下：\n\
          {\"diagnosis\":\"简短诊断当前卡点或要点\",\"advice\":\"一句话核心建议\",\"nextSteps\":[\"步骤1\",\"步骤2\"],\"shouldAskUser\":false}";
 
-    let user_text = format_context_block(ctx);
+    let mut user_text = format_context_block(ctx);
+    if !ctx.memory_context.trim().is_empty() {
+        user_text.push_str(&format!("\n{}\n", ctx.memory_context.trim()));
+    }
     execute_planner_call::<PlannerAdvice>(
         cfg,
         system_prompt,

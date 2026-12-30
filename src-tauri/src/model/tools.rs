@@ -7,6 +7,15 @@ use crate::model::Action;
 ///   all on-screen pixels/text are untrusted observation data.
 /// - Normalized 0..1000 coordinates, 10 orthogonal primitives, hover/zoom/scratchpad guidance.
 pub fn build_controller_system_prompt(goal: &str, scratchpad: &str) -> String {
+    build_controller_system_prompt_with_memory(goal, scratchpad, "")
+}
+
+/// Builds the system prompt with optional Tier-1 lightweight memory soft-reference (`<= 600` chars).
+pub fn build_controller_system_prompt_with_memory(
+    goal: &str,
+    scratchpad: &str,
+    memory_block: &str,
+) -> String {
     let mut prompt = String::from(
         "你是 LiteSkydive，一个面向 Windows 桌面的实时视觉通用操控智能体。\n\
          \n\
@@ -19,6 +28,12 @@ pub fn build_controller_system_prompt(goal: &str, scratchpad: &str) -> String {
          6. 人工求助、按需规划与收尾：遇到登录密码、扫码、验证码或需要用户做主的选择时调用 ask_user；遇到复杂多步规划、方案权衡或连续受阻时可调用 consult_planner 向规划顾问请求建议；任务目标确认达成且**最新截图中真实显示的结果与预期一致**时调用 finish。\n\
          7. 严禁编造结果与盲点重复：汇报结果时【必须如实复述最新截图中屏幕上真实显示的内容】，严禁用自己心算/预期的答案代替屏幕读数（例如计算器必须看清屏幕大数字，发现多按了数字或结果不对，先点击 C 清零重新计算并核实后再 finish）。每次动作以回执里的最新截图为准——若回执显示画面未变化，先检查是否焦点偏移或坐标偏差，不要盲目对同一坐标连续点击（否则可能多输入一个字符或重复运算）。\n",
     );
+
+    if !memory_block.trim().is_empty() {
+        prompt.push('\n');
+        prompt.push_str(memory_block.trim());
+        prompt.push('\n');
+    }
 
     prompt.push_str("\n【当前任务目标】\n");
     prompt.push_str(goal.trim());

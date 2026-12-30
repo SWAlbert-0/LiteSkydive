@@ -1,6 +1,7 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use image::RgbImage;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,16 +23,29 @@ use crate::app::{
     broadcast_runtime_state_ext, hide_overlay_if_gen_ext, show_overlay_ext, show_pill_ext, AppState,
 };
 use crate::config::AppConfig;
+use crate::memory;
+use crate::memory::health::ExternalFailureCause;
+use crate::memory::learner::{
+    contains_explicit_memory_intent, handle_natural_language_memory, is_pure_nl_memory_command,
+    should_run_immediate_learner, spawn_post_task_learner,
+};
+use crate::memory::learning_trace::{
+    normalize_app_label, sanitize_action, sanitize_free_text, sanitize_step_reason, LearningTrace,
+    SanitizedStep,
+};
+use crate::memory::recall::{
+    recall_for_controller, recall_for_planner, PlannerRecallMode, PlannerRecallResult,
+};
 use crate::model::planner::{self, PlannerContext};
 use crate::model::session::{open_controller_session, ModelSession, ToolResultPayload};
-use crate::model::tools::build_controller_system_prompt;
+use crate::model::tools::build_controller_system_prompt_with_memory;
 use crate::model::{Action, SessionEvent, TokenUsage, ToolReceipt, TurnContext};
 use crate::platform::capture::{self, MonitorInfo};
 use crate::platform::hook;
 use crate::platform::input;
 use crate::platform::privilege;
 use crate::platform::uia::{self, ElementInfo, UiaQueryOutcome};
-use crate::telemetry;
+use crate::telemetry::{self, MemoryUsageRecord};
 use crate::telemetry::trace::TraceRecorder;
 
 const MAX_PLANNER_CONSULTS_PER_TASK: u32 = 6;
@@ -175,7 +189,8 @@ enum SafeCaptureError {
     Failed(String),
 }
 
-/// Unified privacy check before/after any screen capture or transmission (P0-03).
+/// Unified privacy check before/after any screen capture or transmission (P0-03, P0-01).
+/// Latches irreversible `task_privacy_touched` directly at the detection source!
 fn check_privacy_gate(
     cfg: &AppConfig,
     agent: &AgentController,
@@ -187,11 +202,13 @@ fn check_privacy_gate(
         return Err(SafeCaptureError::Inactive);
     }
     if rt.privacy_shield {
+        agent.mark_task_privacy_touched(task_id);
         return Err(SafeCaptureError::PrivacyShield);
     }
     if !allow_privacy_once {
         if let Some(fg) = privilege::foreground_window_info() {
             if let Some(matched) = match_privacy_blacklist(&fg, &cfg.privacy_blacklist) {
+                agent.mark_task_privacy_touched(task_id);
                 return Err(SafeCaptureError::PrivacyBlacklist(matched));
             }
         }
@@ -309,6 +326,7 @@ fn spawn_hot_stream(
                 if !t_allow_priv.load(Ordering::Acquire) {
                     if let Some(matched) = match_privacy_blacklist(fg_info, &cfg.privacy_blacklist)
                     {
+                        agent.mark_task_privacy_touched(task_id);
                         if let Ok(mut g) = t_latest.lock() {
                             g.rgb = None;
                             g.jpeg = None;
@@ -455,6 +473,116 @@ pub async fn run_task(
 ) {
     let state = app.state::<AppState>();
     let agent = state.agent.clone();
+    // P0-01: capture THIS task's dedicated irreversible Arc<AtomicBool> latch once at start
+    // so starting a later task can NEVER reset or race with this task's final privacy check!
+    let task_privacy_latch = agent.task_privacy_latch(task_id);
+
+    // M4.3 + P1-01: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
+    // Runs synchronously with zero WebSocket / screen overhead, handles mid-flight Steer/Interrupt/Stop,
+    // and ALWAYS settles `agent` before exiting so no orphaned active task is ever left behind!
+    if is_pure_nl_memory_command(&goal) {
+        let priv_flag = agent.privacy_shield_flag();
+        let mut current_goal = goal.clone();
+
+        loop {
+            let expected_rev = agent.current_revision();
+            enum NlWaitOutcome {
+                Done(Option<Result<String, String>>),
+                Steered(String),
+                Cancelled,
+            }
+            let wait_res = {
+                let nl_fut = run_interruptible_future(
+                    &agent,
+                    task_id,
+                    expected_rev,
+                    handle_natural_language_memory(
+                        &app,
+                        &agent,
+                        task_id,
+                        expected_rev,
+                        &cfg,
+                        &current_goal,
+                        &priv_flag,
+                    ),
+                );
+                tokio::pin!(nl_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(RunnerCommand::Steer(new_text)) => {
+                                    break NlWaitOutcome::Steered(new_text);
+                                }
+                                Some(RunnerCommand::Stop)
+                                | Some(RunnerCommand::Interrupt)
+                                | None => break NlWaitOutcome::Cancelled,
+                                _ => {}
+                            }
+                        }
+                        res = &mut nl_fut => break NlWaitOutcome::Done(res),
+                    }
+                }
+            };
+
+            match wait_res {
+                NlWaitOutcome::Steered(new_text) => {
+                    if is_pure_nl_memory_command(&new_text) && agent.is_active_task(task_id) {
+                        current_goal = new_text;
+                        continue;
+                    }
+                    if agent.is_active_task(task_id) {
+                        let rt = agent.finish_task(
+                            task_id,
+                            "stopped",
+                            "已取消刚才的记忆请求，请重新发送桌面任务",
+                        );
+                        broadcast_runtime_state_ext(&app, &rt);
+                    }
+                    break;
+                }
+                NlWaitOutcome::Cancelled => {
+                    // P1-01: never leave an active task without a Runner!
+                    if agent.is_active_task(task_id) {
+                        let rt = agent.finish_task(task_id, "stopped", "已取消记忆请求");
+                        broadcast_runtime_state_ext(&app, &rt);
+                    }
+                    break;
+                }
+                NlWaitOutcome::Done(outcome) => {
+                    if agent.is_active_task(task_id) && agent.current_revision() == expected_rev {
+                        match outcome {
+                            Some(Ok(msg)) => {
+                                let rt = agent.finish_task(task_id, "completed", &msg);
+                                broadcast_runtime_state_ext(&app, &rt);
+                            }
+                            Some(Err(err)) => {
+                                let rt = agent.fail_task(task_id, &err);
+                                broadcast_runtime_state_ext(&app, &rt);
+                            }
+                            None => {
+                                let rt = agent.finish_task(task_id, "stopped", "已取消记忆请求");
+                                broadcast_runtime_state_ext(&app, &rt);
+                            }
+                        }
+                    } else if agent.is_active_task(task_id) {
+                        let rt = agent.finish_task(task_id, "stopped", "记忆请求已被中断取消");
+                        broadcast_runtime_state_ext(&app, &rt);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let mut slot = state.active_runner_tx.lock().unwrap();
+        if let Some((tid, _)) = slot.as_ref() {
+            if *tid == task_id {
+                *slot = None;
+            }
+        }
+        return;
+    }
 
     let monitor = match capture::resolve_monitor(&cfg.capture_monitor) {
         Ok(m) => m,
@@ -472,6 +600,9 @@ pub async fn run_task(
     );
 
     let mut scratchpad = String::new();
+    // P1-05: Factual-only scratchpad (observed actions, receipts & user steers — ZERO Planner/memory advice)
+    // passed exclusively to Completion Verifier so Verifier stays strictly independent!
+    let mut factual_scratchpad = String::new();
     let mut steer_history = String::new();
     let mut recent_step_summaries: Vec<String> = Vec::new();
     let mut step_num: u32 = 0;
@@ -515,7 +646,56 @@ pub async fn run_task(
     let mut my_overlay_gen: Option<u64> = None;
     let mut disconnected_while_paused = false;
 
-    let sys_prompt = build_controller_system_prompt(&goal, &steer_history);
+    // M4 memory tracking: Tier-1 recall, adoption tracking, two-level Session Bypass, sanitized trace
+    let mut has_explicit_memory_intent = contains_explicit_memory_intent(&goal);
+    let mut steer_count: u32 = 0;
+    let mut sanitized_steers: Vec<String> = Vec::new();
+    let mut stagnation_events: u32 = 0;
+    let mut session_bypassed_ids: HashSet<String> = HashSet::new();
+    let mut bypass_level1_triggered = false;
+    let mut bypass_level2_rebuilt = false;
+    let mut adopted_memory_ids: HashSet<String> = HashSet::new();
+    // IDs of Planner-surfaced Candidate/Demoted memories (kept separate so arbitrary actions never auto-promote them).
+    let mut candidate_memory_ids: HashSet<String> = HashSet::new();
+    let mut verified_app_memory_adopted = false;
+    let mut memory_usage_map: BTreeMap<String, MemoryUsageRecord> = BTreeMap::new();
+    let mut involved_apps_set: HashSet<String> = HashSet::new();
+    let mut sanitized_steps: Vec<SanitizedStep> = Vec::new();
+    let mut external_failure_cause = ExternalFailureCause::None;
+    let mut final_summary_text = String::new();
+
+    let initial_memory_bundle = load_and_recall_tier1(&goal, &session_bypassed_ids);
+    for app_k in &initial_memory_bundle.matched_app_keys {
+        involved_apps_set.insert(app_k.clone());
+    }
+    let init_ts = memory::now_ms();
+    for r in &initial_memory_bundle.injected_refs {
+        memory_usage_map.insert(
+            r.memory_id.clone(),
+            MemoryUsageRecord {
+                memory_id: r.memory_id.clone(),
+                scope: r.scope.clone(),
+                app_key: r.app_key.clone(),
+                injected_at: init_ts,
+                matched_steps: Vec::new(),
+                outcome: "injected".to_string(),
+            },
+        );
+    }
+    if !initial_memory_bundle.injected_refs.is_empty() {
+        tracing::info!(
+            task_id = task_id,
+            recalled = initial_memory_bundle.injected_refs.len(),
+            chars = initial_memory_bundle.prompt_block.chars().count(),
+            "已按确定性召回注入轻量长期记忆（Tier-1）"
+        );
+    }
+
+    let sys_prompt = build_controller_system_prompt_with_memory(
+        &goal,
+        &steer_history,
+        &initial_memory_bundle.prompt_block,
+    );
     let connected = match open_controller_session(&cfg, sys_prompt).await {
         Ok(c) => c,
         Err(e) => {
@@ -539,7 +719,7 @@ pub async fn run_task(
     let mut trace = TraceRecorder::start(
         cfg.trace_recording_enabled,
         cfg.max_stored_traces,
-        task_slug,
+        task_slug.clone(),
         goal.clone(),
         cfg.controller_provider.clone(),
         cfg.controller_model.clone(),
@@ -564,6 +744,7 @@ pub async fn run_task(
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     if agent.is_active_task(task_id) {
@@ -649,6 +830,9 @@ pub async fn run_task(
         ($matched:expr) => {{
             let matched_str: String = $matched;
             privacy_touched = true;
+            agent.mark_task_privacy_touched(task_id);
+            trace.mark_privacy_touched();
+            external_failure_cause = ExternalFailureCause::PrivacyPause;
             hot_stream.clear_cache();
             session.clear_cached_frame().await;
             let _ = session.interrupt().await;
@@ -674,13 +858,18 @@ pub async fn run_task(
         }};
     }
 
-    // Record model/planner usage and return current daily total cost.
+    // Record model/planner usage under explicit category ("controller" | "planner" | "learning")
+    // and return current daily total cost.
     macro_rules! record_usage_only {
         ($provider_id:expr, $model_name:expr, $usage:expr) => {{
+            record_usage_only!("controller", $provider_id, $model_name, $usage)
+        }};
+        ($category:expr, $provider_id:expr, $model_name:expr, $usage:expr) => {{
             let u: TokenUsage = $usage;
             total_in_tokens = total_in_tokens.saturating_add(u.input_tokens);
             total_out_tokens = total_out_tokens.saturating_add(u.output_tokens);
-            let (snap, cost_opt) = telemetry::record_model_usage(
+            let (snap, cost_opt) = telemetry::record_model_usage_with_category(
+                $category,
                 $provider_id,
                 $model_name,
                 u.input_tokens,
@@ -816,6 +1005,9 @@ pub async fn run_task(
                 hot_stream.stop();
                 let _ = session.close().await;
                 let rt = agent.fail_task(task_id, &format!("压缩或缓存初始画面失败: {e}"));
+                if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+                    trace.mark_privacy_touched();
+                }
                 trace.finalize("failed", 0, 0.0);
                 if let Some(gen) = my_overlay_gen {
                     hide_overlay_if_gen_ext(&app, &cfg, gen);
@@ -835,6 +1027,9 @@ pub async fn run_task(
                 hot_stream.stop();
                 let _ = session.close().await;
                 let rt = agent.fail_task(task_id, &format!("发送首帧与任务指令失败: {e}"));
+                if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+                    trace.mark_privacy_touched();
+                }
                 trace.finalize("failed", 0, 0.0);
                 if let Some(gen) = my_overlay_gen {
                     hide_overlay_if_gen_ext(&app, &cfg, gen);
@@ -864,6 +1059,9 @@ pub async fn run_task(
             hot_stream.stop();
             let _ = session.close().await;
             let rt = agent.fail_task(task_id, &format!("采集初始桌面画面失败: {e}"));
+            if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+                trace.mark_privacy_touched();
+            }
             trace.finalize("failed", 0, 0.0);
             if let Some(gen) = my_overlay_gen {
                 hide_overlay_if_gen_ext(&app, &cfg, gen);
@@ -899,30 +1097,43 @@ pub async fn run_task(
                 match cmd {
                     Some(RunnerCommand::Stop) | None => {
                         let _ = session.interrupt().await;
+                        external_failure_cause = ExternalFailureCause::UserCancelled;
                         final_outcome = "stopped";
                         break 'main_loop;
                     }
                     Some(RunnerCommand::Interrupt) => {
                         tracing::info!(task_id = task_id, "收到 Interrupt 指令（打字暂停/急停前打断），当前 pause_reason={:?}", agent.snapshot().pause_reason);
                         let _ = session.interrupt().await;
-                        if agent.snapshot().privacy_shield {
+                        let snap_int = agent.snapshot();
+                        if snap_int.privacy_shield {
+                            privacy_touched = true;
+                            trace.mark_privacy_touched();
+                            external_failure_cause = ExternalFailureCause::PrivacyPause;
                             hot_stream.clear_cache();
                             session.clear_cached_frame().await;
+                        } else if snap_int.pause_reason.as_deref() == Some("mouse") {
+                            external_failure_cause = ExternalFailureCause::HumanTakeover;
                         }
                         awaiting_model = false;
                     }
                     Some(RunnerCommand::Steer(steer_text)) => {
                         let _ = session.interrupt().await;
                         stagnation.reset_counters();
+                        steer_count = steer_count.saturating_add(1);
+                        if contains_explicit_memory_intent(&steer_text) {
+                            has_explicit_memory_intent = true;
+                        }
+                        sanitized_steers.push(sanitize_free_text(&steer_text, 140));
                         steer_history.push_str(&format!("- 用户中途补充/纠偏：{steer_text}\n"));
                         append_scratchpad(&mut scratchpad, &format!("- 用户纠偏要求：{steer_text}"));
+                        append_scratchpad(&mut factual_scratchpad, &format!("- 用户纠偏要求：{steer_text}"));
 
                         let prev_prompt = active_prompt.take();
                         if disconnected_while_paused {
                             settle_replaced_prompt(prev_prompt, &mut unanswered_call_ids);
                             unanswered_call_ids.clear();
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("用户中途纠偏指令（优先级最高）：{steer_text}\n请结合最新桌面截图立即调整后续操作。"), turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("用户中途纠偏指令（优先级最高）：{steer_text}\n请结合最新桌面截图立即调整后续操作。"), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
                                     disconnected_while_paused = false;
@@ -1058,7 +1269,7 @@ pub async fn run_task(
                         if need_rebuild {
                             unanswered_call_ids.clear();
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "用户已恢复任务，请基于最新桌面画面继续执行原任务。".to_string(), turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "用户已恢复任务，请基于最新桌面画面继续执行原任务。".to_string(), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
                                     disconnected_while_paused = false;
@@ -1123,6 +1334,7 @@ pub async fn run_task(
                         if choice == "stop" {
                             let rt = agent.emergency_stop("用户在询问卡选择停止");
                             broadcast_runtime_state_ext(&app, &rt);
+                            external_failure_cause = ExternalFailureCause::UserCancelled;
                             final_outcome = "stopped";
                             break 'main_loop;
                         }
@@ -1175,7 +1387,7 @@ pub async fn run_task(
                             };
                             unanswered_call_ids.clear();
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, rebuild_note, turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, rebuild_note, turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
                                     disconnected_while_paused = false;
@@ -1601,7 +1813,7 @@ pub async fn run_task(
                                     "用户已手动处理敏感步骤，请基于最新桌面画面继续执行任务。".to_string()
                                 };
                                 let turn = alloc_turn!();
-                                match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, note, turn).await {
+                                match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, note, turn).await {
                                     Ok((s, ev, hs)) => {
                                         session = s; events_rx = ev; hot_stream = hs;
                                         awaiting_model = true; timeout_retried = false;
@@ -1701,7 +1913,7 @@ pub async fn run_task(
                             update_subtitle(&app, &cfg, "当前回合响应超时，正在重建干净会话恢复…");
                             let notes = format!("{}\n{}", steer_history, scratchpad);
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &notes, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("原任务目标：{goal}。请基于最新桌面画面和已完成进度，立即调用一个工具继续执行。"), turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &notes, &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("原任务目标：{goal}。请基于最新桌面画面和已完成进度，立即调用一个工具继续执行。"), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
                                     awaiting_model = true;
@@ -1746,7 +1958,7 @@ pub async fn run_task(
                             reconnect_attempts += 1;
                             update_subtitle(&app, &cfg, &format!("连接断开（{reason}），正在自动重连（第 {reconnect_attempts} 次）…"));
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "连接已恢复，请基于最新提交的桌面画面和任务进度继续执行原任务。".to_string(), turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "连接已恢复，请基于最新提交的桌面画面和任务进度继续执行原任务。".to_string(), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
                                     awaiting_model = true; timeout_retried = false;
@@ -1759,6 +1971,7 @@ pub async fn run_task(
                                     awaiting_model = false;
                                 }
                                 Err(RebuildError::Fatal(e)) => {
+                                    external_failure_cause = ExternalFailureCause::NetworkError;
                                     let rt = agent.fail_task(task_id, &format!("自动重连失败: {e}"));
                                     broadcast_runtime_state_ext(&app, &rt);
                                     final_outcome = "failed";
@@ -1766,6 +1979,7 @@ pub async fn run_task(
                                 }
                             }
                         } else {
+                            external_failure_cause = ExternalFailureCause::NetworkError;
                             let rt = agent.fail_task(task_id, &format!("连接已关闭且重连失败: {reason}"));
                             broadcast_runtime_state_ext(&app, &rt);
                             final_outcome = "failed";
@@ -1803,7 +2017,7 @@ pub async fn run_task(
                             update_subtitle(&app, &cfg, "正在同步模型会话状态并继续…");
                             let notes = format!("{}\n{}", steer_history, scratchpad);
                             let turn = alloc_turn!();
-                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &notes, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("原任务目标：{goal}。请结合上述已完成步骤记录和最新桌面画面，直接执行下一步操作。"), turn).await {
+                            match rebuild_clean_session(&cfg, &agent, task_id, &goal, &notes, &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, format!("原任务目标：{goal}。请结合上述已完成步骤记录和最新桌面画面，直接执行下一步操作。"), turn).await {
                                 Ok((s, ev, hs)) => {
                                     session = s; events_rx = ev; hot_stream = hs;
                                     awaiting_model = true; timeout_retried = false;
@@ -1994,7 +2208,7 @@ pub async fn run_task(
                             // If turn was completely unbound while we were awaiting a response, rebuild cleanly
                             if turn.is_none() && awaiting_model && agent.snapshot().pause_reason.is_none() {
                                 let rebuild_turn = alloc_turn!();
-                                if let Ok((s, ev, hs)) = rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "检测到协议回合身份失步，已重建干净会话，请基于最新桌面画面继续执行。".to_string(), rebuild_turn).await {
+                                if let Ok((s, ev, hs)) = rebuild_clean_session(&cfg, &agent, task_id, &goal, &format!("{}\n{}", steer_history, scratchpad), &session_bypassed_ids, session.clone(), &mut hot_stream, &priv_tx, &allow_privacy_once, "检测到协议回合身份失步，已重建干净会话，请基于最新桌面画面继续执行。".to_string(), rebuild_turn).await {
                                     session = s; events_rx = ev; hot_stream = hs;
                                 }
                             }
@@ -2156,6 +2370,7 @@ pub async fn run_task(
                                         let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                     }
                                     let rt = agent.finish_task(task_id, final_outcome, &summary);
+                                    final_summary_text = summary.clone();
                                     broadcast_runtime_state_ext(&app, &rt);
                                     break 'main_loop;
                                 }
@@ -2256,13 +2471,15 @@ pub async fn run_task(
                                 }
 
                                 let fresh_b64 = fresh_jpg.as_deref().map(|j| BASE64.encode(j));
+                                // Completion Verifier MUST stay independent — NEVER inject historical memory OR Planner advice (P1-05)
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
-                                    &scratchpad,
+                                    &factual_scratchpad,
                                     &recent_step_summaries,
                                     "请核验任务是否已完成",
                                     fresh_b64,
+                                    String::new(),
                                 );
 
                                 let verify_outcome = run_interruptible_future(
@@ -2290,6 +2507,7 @@ pub async fn run_task(
                                 if let Some(ref vo) = verify_outcome {
                                     if let Some(u) = vo.usage.clone() {
                                         let today = record_usage_only!(
+                                            "planner",
                                             &cfg.planner_provider,
                                             &cfg.planner_model,
                                             u
@@ -2343,6 +2561,7 @@ pub async fn run_task(
                                             let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                         }
                                         let rt = agent.finish_task(task_id, final_outcome, &final_summary);
+                                        final_summary_text = final_summary.clone();
                                         broadcast_runtime_state_ext(&app, &rt);
                                         break 'main_loop;
                                     }
@@ -2376,6 +2595,10 @@ pub async fn run_task(
                                         );
                                         append_scratchpad(
                                             &mut scratchpad,
+                                            &format!("- 完成核验打回（第 {verify_reject_count}/{MAX_VERIFY_REJECTS} 次）：{detail}"),
+                                        );
+                                        append_scratchpad(
+                                            &mut factual_scratchpad,
                                             &format!("- 完成核验打回（第 {verify_reject_count}/{MAX_VERIFY_REJECTS} 次）：{detail}"),
                                         );
                                         update_subtitle(&app, &cfg, &format!("完成复核未通过（第 {verify_reject_count} 次），继续补齐…"));
@@ -2528,6 +2751,24 @@ pub async fn run_task(
                                 }
 
                                 let fresh_b64 = fresh_jpg.as_deref().map(|j| BASE64.encode(j));
+                                let planner_mem_res = load_and_recall_tier2(
+                                    &goal,
+                                    &session_bypassed_ids,
+                                    PlannerRecallMode::Planning,
+                                );
+                                // P1-06: register surfaced Candidate/Demoted refs separately so arbitrary clicks don't auto-promote them
+                                let now_ref = memory::now_ms();
+                                for r in planner_mem_res.surfaced_refs {
+                                    candidate_memory_ids.insert(r.memory_id.clone());
+                                    memory_usage_map.entry(r.memory_id.clone()).or_insert_with(|| MemoryUsageRecord {
+                                        memory_id: r.memory_id,
+                                        scope: r.scope,
+                                        app_key: r.app_key,
+                                        injected_at: now_ref,
+                                        matched_steps: Vec::new(),
+                                        outcome: "injected".to_string(),
+                                    });
+                                }
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
@@ -2535,6 +2776,7 @@ pub async fn run_task(
                                     &recent_step_summaries,
                                     question,
                                     fresh_b64,
+                                    planner_mem_res.prompt_text,
                                 );
 
                                 let consult_res = run_interruptible_future(
@@ -2563,6 +2805,7 @@ pub async fn run_task(
                                     Some(out) => {
                                         if let Some(u) = out.usage {
                                             let today = record_usage_only!(
+                                                "planner",
                                                 &cfg.planner_provider,
                                                 &cfg.planner_model,
                                                 u
@@ -2835,6 +3078,57 @@ pub async fn run_task(
                             hot_stream.mark_action_burst();
                             update_terminal_buffer(&call.action, &mut terminal_input_buf, &mut last_terminal_hwnd);
 
+                            if outcome.receipt.code == "blocked_uipi" {
+                                external_failure_cause = ExternalFailureCause::UipiBlocked;
+                            }
+
+                            // M4.2/M4.4: record sanitized step & attribute genuine memory adoption
+                            let fg_after = uia::foreground_context();
+                            let step_app = fg_after
+                                .as_ref()
+                                .map(|f| normalize_app_label(&f.exe_name, &f.title))
+                                .unwrap_or_default();
+                            if !step_app.is_empty() && step_app != "Desktop" {
+                                involved_apps_set.insert(step_app.clone());
+                            }
+                            let (act_kind, act_summary) = sanitize_action(&call.action);
+                            let safe_reason = sanitize_step_reason(&call.action, &call.reason);
+                            if sanitized_steps.len() < 50 {
+                                sanitized_steps.push(SanitizedStep {
+                                    step: step_num,
+                                    app: step_app.clone(),
+                                    action_kind: act_kind,
+                                    action_summary: act_summary,
+                                    reason: safe_reason,
+                                    guard_verdict: outcome.guard_verdict.clone(),
+                                    receipt_code: outcome.receipt.code.clone(),
+                                    screen_changed: outcome.receipt.screen_changed,
+                                });
+                            }
+                            if outcome.receipt.ok && outcome.receipt.screen_changed {
+                                for (mid, rec) in memory_usage_map.iter_mut() {
+                                    if session_bypassed_ids.contains(mid) {
+                                        continue;
+                                    }
+                                    // P1-06: global preferences and Planner-surfaced unverified candidates MUST NOT
+                                    // be marked adopted merely on arbitrary screen_changed clicks — otherwise a global
+                                    // preference (e.g. "default Edge") falsely suppresses first-time Excel learning!
+                                    if rec.scope == "preference" || candidate_memory_ids.contains(mid) {
+                                        continue;
+                                    }
+                                    let app_matches = !rec.app_key.is_empty()
+                                        && !step_app.is_empty()
+                                        && (rec.app_key.eq_ignore_ascii_case(&step_app)
+                                            || step_app.to_lowercase().contains(&rec.app_key.to_lowercase()));
+                                    if app_matches {
+                                        rec.matched_steps.push(step_num);
+                                        rec.outcome = "adopted".to_string();
+                                        adopted_memory_ids.insert(mid.clone());
+                                        verified_app_memory_adopted = true;
+                                    }
+                                }
+                            }
+
                             if !matches!(call.action, Action::Wait { .. } | Action::RequestZoom { .. }) {
                                 last_action_screen_changed = outcome.receipt.screen_changed;
                                 last_action_settled = outcome.settled;
@@ -2870,6 +3164,7 @@ pub async fn run_task(
                                 if outcome.receipt.screen_changed { "画面已变" } else { "画面未变" }
                             );
                             append_scratchpad(&mut scratchpad, &summary_line);
+                            append_scratchpad(&mut factual_scratchpad, &summary_line);
                             push_recent_step(&mut recent_step_summaries, summary_line);
 
                             trace.record_step(
@@ -2940,9 +3235,114 @@ pub async fn run_task(
                             continue;
                         }
 
-                        // ---- Engineering-layer Stagnation Auto-Planner Rescue (P0-03 privacy-checked!) ----
+                        // ---- Two-level Session Bypass + Engineering-layer Stagnation Auto-Planner Rescue ----
                         let mut planner_rescue_note: Option<String> = None;
                         if let Some(stag_reason) = stagnation_reason {
+                            stagnation_events = stagnation_events.saturating_add(1);
+
+                            // M4.4 + P1-06: Two-level Session Bypass scoped strictly to the CURRENT foreground app
+                            // so unrelated apps' memories recalled earlier in the task are NEVER falsely bypassed/penalized!
+                            let cur_fg_app = uia::foreground_context()
+                                .map(|f| normalize_app_label(&f.exe_name, &f.title))
+                                .unwrap_or_default();
+                            let active_exp_ids: Vec<String> = memory_usage_map
+                                .values()
+                                .filter(|r| {
+                                    r.scope != "preference"
+                                        && !session_bypassed_ids.contains(&r.memory_id)
+                                        && !cur_fg_app.is_empty()
+                                        && !r.app_key.is_empty()
+                                        && (r.app_key.eq_ignore_ascii_case(&cur_fg_app)
+                                            || cur_fg_app.to_lowercase().contains(&r.app_key.to_lowercase()))
+                                })
+                                .map(|r| r.memory_id.clone())
+                                .collect();
+                            let mut bypass_note_prefix = String::new();
+                            if !bypass_level1_triggered && !active_exp_ids.is_empty() {
+                                bypass_level1_triggered = true;
+                                for id in active_exp_ids {
+                                    session_bypassed_ids.insert(id.clone());
+                                    if let Some(rec) = memory_usage_map.get_mut(&id) {
+                                        rec.outcome = "bypassed".to_string();
+                                    }
+                                }
+                                append_scratchpad(
+                                    &mut scratchpad,
+                                    "- 已屏蔽本局旧应用经验（Session Bypass L1），改按实时画面探索",
+                                );
+                                bypass_note_prefix = "【旧经验已停用（Session Bypass）】此前参考的历史经验可能已随软件界面变化失效，请忽略历史操作路径，完全以当前最新桌面画面重新探索。\n".to_string();
+                            } else if bypass_level1_triggered && !bypass_level2_rebuilt {
+                                // Level 2: flush stale memory context completely via clean session rebuild
+                                bypass_level2_rebuilt = true;
+                                if !tool_results.is_empty() {
+                                    let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
+                                }
+                                flush_unanswered_outputs!();
+                                stagnation.reset_counters();
+                                update_subtitle(&app, &cfg, "旧经验持续无效，正在清理会话上下文重新探索…");
+                                let turn = alloc_turn!();
+                                match rebuild_clean_session(
+                                    &cfg,
+                                    &agent,
+                                    task_id,
+                                    &goal,
+                                    &format!("{}\n{}", steer_history, scratchpad),
+                                    &session_bypassed_ids,
+                                    session.clone(),
+                                    &mut hot_stream,
+                                    &priv_tx,
+                                    &allow_privacy_once,
+                                    format!("此前历史经验已失效并彻底移出上下文。当前目标：{goal}。请完全基于最新桌面画面尝试全新路径。"),
+                                    turn,
+                                )
+                                .await
+                                {
+                                    Ok((s, ev, hs)) => {
+                                        session = s;
+                                        events_rx = ev;
+                                        hot_stream = hs;
+                                        awaiting_model = true;
+                                        timeout_retried = false;
+                                        continue;
+                                    }
+                                    Err(RebuildError::PrivacyBlacklist(m)) => {
+                                        disconnected_while_paused = true;
+                                        trigger_privacy_pause!(m);
+                                        continue;
+                                    }
+                                    Err(RebuildError::PrivacyShieldOrPaused) => {
+                                        disconnected_while_paused = true;
+                                        awaiting_model = false;
+                                        continue;
+                                    }
+                                    Err(RebuildError::Fatal(e)) => {
+                                        // P1-04: old session is already closed! NEVER fall through and write to it!
+                                        tracing::warn!("Session Bypass L2 重建失败，暂停等待用户重试: {e}");
+                                        external_failure_cause = ExternalFailureCause::NetworkError;
+                                        disconnected_while_paused = true;
+                                        awaiting_model = false;
+                                        let card_id = uuid::Uuid::new_v4().to_string();
+                                        set_active_prompt!(card_id.clone(), PendingInteraction::Timeout);
+                                        let card = UserPromptCard {
+                                            id: card_id,
+                                            kind: "ask_user".to_string(),
+                                            title: "清理旧上下文重连失败".to_string(),
+                                            detail: format!("{e} — 点击重试继续重新连接，或停止任务"),
+                                            risk_level: "medium".to_string(),
+                                            options: vec![
+                                                UserPromptOption { id: "stop".to_string(), label: "停止任务".to_string(), style: "secondary".to_string() },
+                                                UserPromptOption { id: "continue".to_string(), label: "重试继续".to_string(), style: "primary".to_string() },
+                                            ],
+                                        };
+                                        if let Some(rt) = agent.pause_with_prompt(task_id, "manual", card) {
+                                            show_pill_ext(&app, false);
+                                            broadcast_runtime_state_ext(&app, &rt);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+
                             if cfg.planner_enabled && stagnation.can_auto_invoke_planner(step_num) {
                                 // P0-03: check privacy BEFORE capturing or sending foreground_title to Planner!
                                 match check_privacy_gate(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id) {
@@ -3032,6 +3432,23 @@ pub async fn run_task(
                                     continue;
                                 }
 
+                                let rescue_mem_res = load_and_recall_tier2(
+                                    &goal,
+                                    &session_bypassed_ids,
+                                    PlannerRecallMode::StagnationRescue,
+                                );
+                                let now_ref = memory::now_ms();
+                                for r in rescue_mem_res.surfaced_refs {
+                                    candidate_memory_ids.insert(r.memory_id.clone());
+                                    memory_usage_map.entry(r.memory_id.clone()).or_insert_with(|| MemoryUsageRecord {
+                                        memory_id: r.memory_id,
+                                        scope: r.scope,
+                                        app_key: r.app_key,
+                                        injected_at: now_ref,
+                                        matched_steps: Vec::new(),
+                                        outcome: "injected".to_string(),
+                                    });
+                                }
                                 let pctx = build_planner_context(
                                     &goal,
                                     &steer_history,
@@ -3039,6 +3456,7 @@ pub async fn run_task(
                                     &recent_step_summaries,
                                     &format!("停滞自动救场：{stag_reason}"),
                                     rescue_jpg.as_deref().map(|j| BASE64.encode(j)),
+                                    rescue_mem_res.prompt_text,
                                 );
 
                                 let rescue_res = run_interruptible_future(
@@ -3066,6 +3484,7 @@ pub async fn run_task(
                                 if let Some(out) = rescue_res {
                                     if let Some(u) = out.usage {
                                         let today = record_usage_only!(
+                                            "planner",
                                             &cfg.planner_provider,
                                             &cfg.planner_model,
                                             u
@@ -3086,22 +3505,22 @@ pub async fn run_task(
                                             "停滞自动调用 Planner 破局成功"
                                         );
                                         planner_rescue_note = Some(format!(
-                                            "【停滞自动破局建议（来自规划模型）】\n{formatted}\n请立即采纳上述策略更换操作路径，切勿重复旧坐标。"
+                                            "{bypass_note_prefix}【停滞自动破局建议（来自规划模型）】\n{formatted}\n请立即采纳上述策略更换操作路径，切勿重复旧坐标。"
                                         ));
                                     } else {
                                         planner_rescue_note = Some(format!(
-                                            "【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
+                                            "{bypass_note_prefix}【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
                                         ));
                                     }
                                 } else {
                                     planner_rescue_note = Some(format!(
-                                        "【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
+                                        "{bypass_note_prefix}【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
                                     ));
                                 }
                             } else {
                                 stagnation.reset_counters();
                                 planner_rescue_note = Some(format!(
-                                    "【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
+                                    "{bypass_note_prefix}【停滞提醒】{stag_reason}。请勿继续重复同一坐标或无效动作，请尝试快捷键、滚动、局部放大或更换入口。"
                                 ));
                             }
                         }
@@ -3271,6 +3690,7 @@ pub async fn run_task(
 
                     Ok(Some(SessionEvent::Error(err_msg))) => {
                         tracing::warn!("ModelSession fatal error: {err_msg}");
+                        external_failure_cause = ExternalFailureCause::ModelError;
                         let rt = agent.fail_task(task_id, &format!("模型会话错误: {err_msg}"));
                         broadcast_runtime_state_ext(&app, &rt);
                         final_outcome = "failed";
@@ -3292,6 +3712,16 @@ pub async fn run_task(
     }
 
     let total_tokens = total_in_tokens.saturating_add(total_out_tokens);
+    let mut involved_apps_vec: Vec<String> = involved_apps_set.into_iter().collect();
+    involved_apps_vec.sort();
+    let memory_usage_vec: Vec<MemoryUsageRecord> = memory_usage_map.into_values().collect();
+    // P0-01: merge runner local flag with THIS task's dedicated immutable `task_privacy_latch`
+    // (unaffected even if a newer Task B has already started during session.close()!)
+    if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+        privacy_touched = true;
+        trace.mark_privacy_touched();
+    }
+    trace.set_memory_context(involved_apps_vec.clone(), memory_usage_vec.clone());
     trace.finalize(final_outcome, total_tokens, total_cost_cny);
     tracing::info!(
         task_id = task_id,
@@ -3300,8 +3730,96 @@ pub async fn run_task(
         turns = total_model_turns,
         tokens = total_tokens,
         cost_cny = total_cost_cny,
+        privacy_touched = privacy_touched,
         "任务结束"
     );
+
+    // M4.4: Deterministic attribution & health update (never penalizes on external failures)
+    let task_succeeded = final_outcome == "completed";
+    let any_demoted = memory::health::apply_attributed_outcomes(
+        &adopted_memory_ids,
+        &session_bypassed_ids,
+        task_succeeded,
+        external_failure_cause,
+    )
+    .unwrap_or(false);
+
+    // M4.5 + P1-06: smooth_adopted_repeat ONLY holds when verified app experience/workflow was adopted
+    // (NEVER triggered by an unrelated global preference!)
+    let smooth_adopted_repeat = task_succeeded
+        && verified_app_memory_adopted
+        && steer_count == 0
+        && stagnation_events == 0
+        && session_bypassed_ids.is_empty()
+        && !has_explicit_memory_intent;
+
+    let mut dirty_signals = Vec::new();
+    if steer_count > 0 {
+        dirty_signals.push("steer".to_string());
+    }
+    if stagnation_events > 0 {
+        dirty_signals.push("stagnation".to_string());
+    }
+    if !session_bypassed_ids.is_empty() {
+        dirty_signals.push("bypass".to_string());
+    }
+    if task_succeeded && step_num >= 3 && !smooth_adopted_repeat {
+        dirty_signals.push("explore".to_string());
+    }
+    if any_demoted {
+        dirty_signals.push("demoted".to_string());
+    }
+    let learning_eligible = !privacy_touched;
+    memory::record_task_end_and_dirty_signals(
+        &task_slug,
+        &involved_apps_vec,
+        &dirty_signals,
+        any_demoted || !session_bypassed_ids.is_empty(),
+        learning_eligible,
+    );
+
+    // M4.3 + P1-07: Non-blocking Track-A immediate Learner (0 LLM calls on smooth routine repeat;
+    // allow-listed in-memory LearningTrace never writes raw traces when trace_recording_enabled == false).
+    let bypass_succeeded = task_succeeded && !session_bypassed_ids.is_empty();
+    let daily_budget_exceeded =
+        cfg.max_daily_cost_cny > 0.0 && latest_today_cost_cny >= cfg.max_daily_cost_cny;
+    if should_run_immediate_learner(
+        cfg.auto_learning,
+        cfg.planner_enabled,
+        learning_eligible,
+        privacy_touched,
+        has_explicit_memory_intent,
+        smooth_adopted_repeat,
+        steer_count,
+        step_num,
+        stagnation_events,
+        bypass_succeeded,
+        !session_bypassed_ids.is_empty(),
+        final_outcome,
+        daily_budget_exceeded,
+    ) {
+        let learning_trace = LearningTrace {
+            task_id: task_slug,
+            finished_at: memory::now_ms(),
+            sanitized_goal: sanitize_free_text(&goal, 160),
+            involved_apps: involved_apps_vec,
+            sanitized_steers,
+            actions: sanitized_steps,
+            memory_usage: memory_usage_vec,
+            stagnation_events,
+            session_bypassed_ids: session_bypassed_ids.into_iter().collect(),
+            bypass_succeeded,
+            final_outcome: final_outcome.to_string(),
+            sanitized_summary: sanitize_free_text(&final_summary_text, 160),
+        };
+        spawn_post_task_learner(
+            app.clone(),
+            task_id,
+            cfg.clone(),
+            learning_trace,
+            has_explicit_memory_intent,
+        );
+    }
 
     if step_num > 0 || total_tokens > 0 {
         let snap = telemetry::record_task_summary(
@@ -3358,6 +3876,52 @@ fn push_recent_step(recent: &mut Vec<String>, line: String) {
     }
 }
 
+fn load_and_recall_tier1(
+    goal: &str,
+    bypassed_ids: &HashSet<String>,
+) -> memory::recall::RecalledMemoryBundle {
+    let books = memory::load_playbooks().unwrap_or_default();
+    let wfs = memory::load_workflows().unwrap_or_default();
+    let prefs = memory::load_preferences().unwrap_or_default();
+    let fg = uia::foreground_context();
+    let fg_exe = fg.as_ref().map(|f| f.exe_name.as_str()).unwrap_or("");
+    let fg_title = fg.as_ref().map(|f| f.title.as_str()).unwrap_or("");
+    recall_for_controller(
+        &books,
+        &wfs,
+        &prefs,
+        goal,
+        fg_exe,
+        fg_title,
+        bypassed_ids,
+        memory::now_ms(),
+    )
+}
+
+fn load_and_recall_tier2(
+    goal: &str,
+    bypassed_ids: &HashSet<String>,
+    mode: PlannerRecallMode,
+) -> PlannerRecallResult {
+    let books = memory::load_playbooks().unwrap_or_default();
+    let wfs = memory::load_workflows().unwrap_or_default();
+    let prefs = memory::load_preferences().unwrap_or_default();
+    let fg = uia::foreground_context();
+    let fg_exe = fg.as_ref().map(|f| f.exe_name.as_str()).unwrap_or("");
+    let fg_title = fg.as_ref().map(|f| f.title.as_str()).unwrap_or("");
+    recall_for_planner(
+        &books,
+        &wfs,
+        &prefs,
+        goal,
+        fg_exe,
+        fg_title,
+        bypassed_ids,
+        mode,
+        memory::now_ms(),
+    )
+}
+
 fn build_planner_context(
     goal: &str,
     steer_history: &str,
@@ -3365,6 +3929,7 @@ fn build_planner_context(
     recent_steps: &[String],
     question_or_reason: &str,
     screenshot_jpeg_b64: Option<String>,
+    memory_context: String,
 ) -> PlannerContext {
     let fg = uia::foreground_context();
     PlannerContext {
@@ -3376,6 +3941,7 @@ fn build_planner_context(
         foreground_exe: fg.as_ref().map(|f| f.exe_name.clone()).unwrap_or_default(),
         foreground_title: fg.as_ref().map(|f| f.title.clone()).unwrap_or_default(),
         screenshot_jpeg_b64,
+        memory_context,
     }
 }
 
@@ -3466,6 +4032,7 @@ fn show_high_risk_overlay(
         cursor_color: "#e11d48".to_string(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     show_overlay_ext(app, cfg, &directive).ok().map(|(_, gen)| gen)
@@ -3513,6 +4080,7 @@ async fn rebuild_clean_session(
     task_id: u64,
     goal: &str,
     progress_notes: &str,
+    bypassed_ids: &HashSet<String>,
     old_session: Arc<dyn ModelSession>,
     old_hot: &mut HotStreamHandle,
     priv_tx: &mpsc::UnboundedSender<String>,
@@ -3536,7 +4104,12 @@ async fn rebuild_clean_session(
         return Err(RebuildError::PrivacyShieldOrPaused);
     }
 
-    let fresh_prompt = build_controller_system_prompt(goal, progress_notes);
+    let recalled = load_and_recall_tier1(goal, bypassed_ids);
+    let fresh_prompt = build_controller_system_prompt_with_memory(
+        goal,
+        progress_notes,
+        &recalled.prompt_block,
+    );
     let new_conn = open_controller_session(cfg, fresh_prompt)
         .await
         .map_err(RebuildError::Fatal)?;
@@ -3642,9 +4215,11 @@ fn update_subtitle(app: &AppHandle, cfg: &AppConfig, text: &str) {
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     let _ = app.emit_to("overlay", "overlay-directive", &directive);
+    let _ = app.emit_to("pill", "overlay-directive", &directive);
 }
 
 #[cfg(test)]

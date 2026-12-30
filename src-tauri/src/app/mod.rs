@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
+};
 use tokio::sync::mpsc;
 
 use crate::agent::runner::{self, RunnerCommand};
@@ -11,7 +13,10 @@ use crate::agent::{
     AgentController, HighlightBox, OverlayDirective, PointerTrailPayload, RuntimeState,
 };
 use crate::config::{self, AppConfig};
-use crate::memory::{self, PlaybookEntry, PlaybookMap, WorkflowEntry};
+use crate::memory::{
+    self, dreaming::OrganizeResult, MemoryOverview, PlaybookEntry, PlaybookMap, UserPreference,
+    WorkflowEntry,
+};
 use crate::model::{self, ConnectionTestResult};
 use crate::platform::capture::{self, CaptureResult, MonitorInfo};
 use crate::platform::hook::{self, HookControl, HookEvent, HookStatusSnapshot};
@@ -26,6 +31,9 @@ pub struct AppState {
     pub hooks: Arc<HookControl>,
     pub overlay_generation: AtomicU64,
     pub overlay_lock: Mutex<()>,
+    /// Monotonic revision watermark preventing any delayed out-of-order broadcast from
+    /// overwriting newer `RuntimeState` or disarming hooks (P0-04).
+    pub last_broadcast_revision: AtomicU64,
     pub active_runner_tx: Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
     pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
@@ -91,6 +99,28 @@ fn sync_hook_arming(state: &AppState, rt: &RuntimeState) {
 }
 
 fn broadcast_runtime_state(app: &AppHandle, state: &AppState, rt: &RuntimeState) {
+    // P0-04: reject stale out-of-order snapshots so a delayed thread can never overwrite
+    // a newer revision's hook arming or UI state.
+    let mut prev = state.last_broadcast_revision.load(Ordering::Acquire);
+    loop {
+        if rt.revision < prev {
+            tracing::debug!(
+                snapshot_rev = rt.revision,
+                last_rev = prev,
+                "丢弃过期 RuntimeState 广播，保护最新 Hook 与 UI 状态"
+            );
+            return;
+        }
+        match state.last_broadcast_revision.compare_exchange(
+            prev,
+            rt.revision,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
     sync_hook_arming(state, rt);
     if let Ok(guard) = state.privacy_tray_item.lock() {
         if let Some(item) = guard.as_ref() {
@@ -132,7 +162,7 @@ fn position_pill_top_center(app: &AppHandle) {
         let pill_w = pill
             .outer_size()
             .map(|s| s.width as i32)
-            .unwrap_or(560);
+            .unwrap_or(460);
         let x = primary.x + ((primary.width - pill_w) / 2).max(0);
         let y = primary.y + 24;
         let _ = pill.set_position(PhysicalPosition::new(x, y));
@@ -190,6 +220,7 @@ fn show_overlay_internal(
         }
     }
     let _ = app.emit_to("overlay", "overlay-directive", directive);
+    let _ = app.emit_to("pill", "overlay-directive", directive);
 
     // Ensure Pill stays strictly above Overlay in z-order whenever Pill is open.
     if state.agent.snapshot().command_bar_open {
@@ -206,6 +237,7 @@ fn hide_overlay_locked(app: &AppHandle, state: &AppState, cfg: &AppConfig) {
     state.overlay_generation.fetch_add(1, Ordering::AcqRel);
     let directive = OverlayDirective::inactive_from_config(cfg);
     let _ = app.emit_to("overlay", "overlay-directive", &directive);
+    let _ = app.emit_to("pill", "overlay-directive", &directive);
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.hide();
     }
@@ -252,6 +284,18 @@ pub fn save_config(
     let _ = align_overlay_to_monitor(&app, &new_config.capture_monitor);
 
     *state.config.lock().unwrap() = new_config;
+    Ok(())
+}
+
+/// Lightweight field-level toggle for `auto_learning` (P1-09): updates ONLY `auto_learning`
+/// on the saved config without committing unrelated unsaved drafts from other settings tabs.
+#[tauri::command]
+pub fn set_auto_learning(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    let mut next = cfg.clone();
+    next.auto_learning = enabled;
+    config::save_config(&next)?;
+    *cfg = next;
     Ok(())
 }
 
@@ -309,6 +353,19 @@ pub fn start_pill_drag(app: AppHandle) -> Result<(), String> {
         .ok_or_else(|| "悬浮条窗口未就绪".to_string())?;
     let hwnd = hwnd_of(&pill).ok_or_else(|| "无法获取悬浮条窗口句柄".to_string())?;
     window::start_native_drag(hwnd)
+}
+
+/// Dynamically shrinks/expands the transparent Pill window to fit its exact visible content
+/// (pill only = 58px, pill + step subtitle = 96px, pill + prompt card = 196px) so transparent
+/// regions below the pill NEVER swallow desktop mouse clicks.
+#[tauri::command]
+pub fn set_pill_height(app: AppHandle, height: u32) -> Result<(), String> {
+    let clamped = height.clamp(54, 240);
+    if let Some(pill) = app.get_webview_window("pill") {
+        pill.set_size(LogicalSize::new(460.0, clamped as f64))
+            .map_err(|e| format!("调整悬浮条高度失败: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -475,6 +532,7 @@ pub async fn test_send_input(
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     let (monitor, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
@@ -566,6 +624,7 @@ pub async fn demo_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<
         cursor_color: cfg.cursor_color.clone(),
         show_edge_glow: cfg.show_edge_glow,
         show_subtitles: cfg.show_subtitles,
+        subtitle_position: cfg.subtitle_position.clone(),
         opacity: cfg.overlay_opacity,
     };
     let (_m, overlay_gen) = show_overlay_internal(&app, &state, &cfg, &directive)?;
@@ -611,6 +670,7 @@ pub fn trigger_demo_prompt(app: AppHandle, state: State<'_, AppState>) -> Runtim
             cursor_color: "#e11d48".to_string(),
             show_edge_glow: cfg.show_edge_glow,
             show_subtitles: cfg.show_subtitles,
+            subtitle_position: cfg.subtitle_position.clone(),
             opacity: cfg.overlay_opacity,
         };
         let _ = show_overlay_internal(&app, &state, &cfg, &directive);
@@ -681,6 +741,54 @@ pub fn save_workflow(workflow: WorkflowEntry) -> Result<Vec<WorkflowEntry>, Stri
 #[tauri::command]
 pub fn delete_workflow(id: String) -> Result<Vec<WorkflowEntry>, String> {
     memory::delete_workflow(&id)
+}
+
+#[tauri::command]
+pub fn list_preferences() -> Result<Vec<UserPreference>, String> {
+    memory::load_preferences()
+}
+
+#[tauri::command]
+pub fn save_preference(
+    id: Option<String>,
+    content: String,
+) -> Result<Vec<UserPreference>, String> {
+    memory::save_preference(id, content)
+}
+
+#[tauri::command]
+pub fn delete_preference(id: String) -> Result<Vec<UserPreference>, String> {
+    memory::delete_preference(&id)
+}
+
+#[tauri::command]
+pub fn save_experience_item(
+    app_key: String,
+    exp_id: Option<String>,
+    content: String,
+    precondition: Option<String>,
+) -> Result<PlaybookMap, String> {
+    memory::save_experience_item(&app_key, exp_id.as_deref(), content, precondition)
+}
+
+#[tauri::command]
+pub fn delete_experience_item(app_key: String, exp_id: String) -> Result<PlaybookMap, String> {
+    memory::delete_experience_item(&app_key, &exp_id)
+}
+
+#[tauri::command]
+pub fn restore_experience_version(app_key: String, exp_id: String) -> Result<PlaybookMap, String> {
+    memory::restore_experience_version(&app_key, &exp_id)
+}
+
+#[tauri::command]
+pub fn get_memory_overview() -> Result<MemoryOverview, String> {
+    memory::get_memory_overview()
+}
+
+#[tauri::command]
+pub async fn trigger_memory_organize(app: AppHandle) -> Result<OrganizeResult, String> {
+    memory::dreaming::run_manual_organize(&app).await
 }
 
 #[tauri::command]
@@ -782,6 +890,7 @@ pub fn run() {
         hooks: hooks.clone(),
         overlay_generation: AtomicU64::new(0),
         overlay_lock: Mutex::new(()),
+        last_broadcast_revision: AtomicU64::new(0),
         active_runner_tx: Mutex::new(None),
         privacy_tray_item: Mutex::new(None),
     };
@@ -981,6 +1090,9 @@ pub fn run() {
                 }
             });
 
+            // 6. Spawn lightweight background Dreaming scheduler (5-min check, 0 CPU/API when clean)
+            memory::dreaming::spawn_dreaming_scheduler(handle.clone());
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1017,11 +1129,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            set_auto_learning,
             test_provider_connection,
             get_runtime_state,
             show_command_bar,
             hide_command_bar,
             start_pill_drag,
+            set_pill_height,
             submit_task,
             set_user_typing_pause,
             resume_task,
@@ -1041,6 +1155,14 @@ pub fn run() {
             list_playbooks,
             update_playbook,
             reset_playbook_health,
+            save_experience_item,
+            delete_experience_item,
+            restore_experience_version,
+            list_preferences,
+            save_preference,
+            delete_preference,
+            get_memory_overview,
+            trigger_memory_organize,
             list_workflows,
             save_workflow,
             delete_workflow,
