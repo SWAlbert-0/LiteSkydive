@@ -53,7 +53,7 @@
 ### 2. 实时视觉双通道执行与按需多模型协同
 
 - **持续热流感知 + 受控单行道执行**：基于 DXGI（含 GDI 自动回退）的多屏硬件采屏，原生开启 `WDA_EXCLUDEFROMCAPTURE` 排除自身窗口；支持动态帧率、静帧跳过、切窗补高清帧与 `request_zoom` 局部高清特写；物理动作经硬件 `ScanCode` 串行落地并自动避让悬浮条。
-- **协议无关的 `ModelSession` 抽象**：已完整打通 **阿里百炼 Qwen-Omni Realtime（WebSocket）** 实时闭环，统一封装 10 个通用桌面正交动作原语与按需规划咨询工具（`consult_planner`）。
+- **协议无关的 `ModelSession` 抽象**：已完整打通 **阿里百炼 Qwen-Omni Realtime（WebSocket）**、**面壁 MiniCPM-o（`fc_duplex` 全双工 WebSocket）** 与 **通用 OpenAI 兼容 HTTP VLM**（MiniCPM-V / 豆包 UI-TARS / GLM-4.6V / Ollama 等）三套协议，统一封装 10 个通用桌面正交动作原语与按需规划咨询工具（`consult_planner`）。
 - **按需 Planner 与条件式完成核验**：简单任务由视觉主控独立完成（Planner 零调用）；遇到复杂拆解、连续停滞或终态存疑时低延迟唤醒 OpenAI 兼容 Planner（自动适配多模态与纯文本模型，内置硬超时与防死循环上限）。
 
 ### 3. 确定性安全边界与无缝人机协同
@@ -73,10 +73,10 @@
 - **自然语言主动管理 + 双轨学习**：支持直接在悬浮条用自然语言记住、修改、遗忘或查询偏好与经验；任务后异步 `Learner` 即时提炼高价值经验，空闲或手动触发 `Dreaming` 离线整理冲突与冗余（新任务启动或隐私遮蔽开启立即中止让路）。
 - **合理归因与隐私防污染**：区分召回与真实采纳，仅对可归因失败计数（连败 2 次降权、3 次隔离），网络/急停/接管/隐私/未登录等外部原因绝不惩罚经验；命中隐私的任务永久禁学，仅向学习模型发送白名单脱敏 `LearningTrace`，用户编辑/删除后历史旧轨迹与在途任务绝不复活覆盖。
 
-### 5. 后续规划（已预留扩展接口）
+### 5. 后续规划（V2 扩展接口已预留）
 
-- **全双工实时流扩展（M5）**：接入 **MiniCPM-o（`fc_duplex`）** 等全双工实时模型并基于本地轨迹做延迟与精度对比调优，完善单安装包开箱体验。
-- **后置扩展能力**：引导模式（Guide Mode，仅高亮指引不触发实际输入）、实时语音对话（麦克风采集 / VAD / TTS）。
+- **V2 引导模式（Guide Mode）**：已预留 `ExecutionMode::Guide` 与 `GuidePresenter` 接口，未来支持仅高亮控件引导用户操作而不触发 `SendInput`。
+- **V2 实时语音对话**：已预留 `VoiceChannelConfig` / `VoiceInputStream` / `AudioOutputSink` 接口与会话动态 ASR 开关，未来可直接挂载麦克风采集、VAD 与低延迟 TTS。
 
 ---
 
@@ -88,7 +88,7 @@
 | **M2：Qwen-Omni 闭环跑通** (`milestone-m2`) | ✅ 已完成 | `ModelSession` 抽象、阿里百炼 Qwen-Omni Realtime 适配器、双通道热流与单行道执行、双模式光标轨迹与本地轨迹导出 |
 | **M3：安全协同与按需 Planner** (`milestone-m3`) | ✅ 已完成 | 按需 Planner（多模态自动降级与硬超时）、条件式完成核验、审核拒绝换会话续跑、隐私断流、双信号高危确认与费用护栏 |
 | **M4：应用记忆、用户偏好与用量闭环** (`milestone-m4`) | ✅ 已完成 | V1.1 三层记忆与跨应用偏好、三级分层召回、自然语言主动管理、双轨学习（Learner + Dreaming）、归因自愈、脱敏与防复活、紧凑磨砂玻璃悬浮条与分角色用量明细 |
-| **M5：全双工攻坚与收口** | 🚧 规划中 | MiniCPM-o (`fc_duplex`) 全双工接入、基于本地轨迹的延迟/精度评测、安装包体积与开箱体验收口 |
+| **M5：全双工攻坚与收口** (`milestone-m5`) | ✅ 已完成 | MiniCPM-o (`fc_duplex`) 全双工接入、通用 OpenAI HTTP VLM 适配器、本地 Trace 延迟/费用基准工具、V2 引导/语音扩展接口与 Windows NSIS 中文单安装包配置 |
 
 ---
 

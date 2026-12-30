@@ -1,3 +1,6 @@
+pub mod extensions;
+pub mod http_vlm;
+pub mod minicpm_duplex;
 pub mod planner;
 pub mod qwen_realtime;
 pub mod session;
@@ -185,6 +188,11 @@ pub enum SessionEvent {
         summary: String,
         turn: Option<TurnContext>,
         usage: Option<TokenUsage>,
+    },
+    /// Real server-side progress for an in-flight turn (e.g. MiniCPM `response.unit.started`),
+    /// allowing Runner to transition from first-event timeout to absolute turn hard deadline.
+    TurnProgress {
+        turn: Option<TurnContext>,
     },
     Usage(TokenUsage),
     ContentFiltered {

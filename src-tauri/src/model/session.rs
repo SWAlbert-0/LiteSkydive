@@ -4,6 +4,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::config::{AppConfig, ProviderProfile};
+use crate::model::http_vlm::HttpVlmSession;
+use crate::model::minicpm_duplex::MiniCpmDuplexSession;
 use crate::model::qwen_realtime::QwenRealtimeSession;
 use crate::model::{SessionEvent, TurnContext};
 
@@ -78,9 +80,23 @@ pub struct ConnectedSession {
 }
 
 /// Automatically selects and connects the right `ModelSession` adapter based on `(provider, model)`.
+pub fn resolve_protocol_kind(provider_id: &str, model: &str) -> &'static str {
+    let model_lower = model.trim().to_ascii_lowercase();
+    if provider_id == "modelbest" && model_lower.contains("minicpm-o") {
+        return "minicpm-o-fc-duplex";
+    }
+    if (provider_id == "bailian" || provider_id == "openai")
+        && (model_lower.contains("realtime") || model_lower.contains("omni"))
+    {
+        return "qwen-omni-realtime-ws";
+    }
+    "openai-http-vlm"
+}
+
 pub async fn open_controller_session(
     cfg: &AppConfig,
     system_prompt: String,
+    privacy_flag: Option<Arc<AtomicBool>>,
 ) -> Result<ConnectedSession, String> {
     let provider: &ProviderProfile = cfg
         .providers
@@ -88,37 +104,88 @@ pub async fn open_controller_session(
         .find(|p| p.id == cfg.controller_provider)
         .ok_or_else(|| format!("未找到主控服务商配置: {}", cfg.controller_provider))?;
 
-    let model_lower = cfg.controller_model.trim().to_ascii_lowercase();
-    if cfg.controller_model.trim().is_empty() {
+    let model = cfg.controller_model.trim();
+    if model.is_empty() {
         return Err("请先在「模型与接口」中配置视觉主控模型 ID".to_string());
     }
 
-    // M5 target: MiniCPM-o fc_duplex
-    if provider.id == "modelbest" && model_lower.contains("minicpm-o") {
-        return Err(
-            "MiniCPM-o 全双工实时流适配器计划在 M5 接入；当前 M2 请先选择阿里云百炼 Qwen-Omni Realtime 预设".to_string(),
+    match resolve_protocol_kind(&provider.id, model) {
+        "minicpm-o-fc-duplex" => {
+            let (session, events) = MiniCpmDuplexSession::connect_with_privacy(
+                provider,
+                model,
+                system_prompt,
+                privacy_flag,
+            )
+            .await?;
+            Ok(ConnectedSession {
+                session: Arc::new(session),
+                events,
+            })
+        }
+        "qwen-omni-realtime-ws" => {
+            if privacy_flag
+                .as_ref()
+                .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                .unwrap_or(false)
+            {
+                return Err("隐私遮蔽已开启，中止 Qwen-Omni 建连".to_string());
+            }
+            let (session, events) =
+                QwenRealtimeSession::connect(provider, model, system_prompt).await?;
+            if let Some(flag) = privacy_flag {
+                session.bind_privacy_shield_flag(flag);
+            }
+            Ok(ConnectedSession {
+                session: Arc::new(session),
+                events,
+            })
+        }
+        _ => {
+            let (session, events) = HttpVlmSession::connect_with_privacy(
+                provider,
+                model,
+                system_prompt,
+                privacy_flag,
+            )
+            .await?;
+            Ok(ConnectedSession {
+                session: Arc::new(session),
+                events,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_three_supported_protocols_accurately() {
+        assert_eq!(
+            resolve_protocol_kind("modelbest", "MiniCPM-o-5.5"),
+            "minicpm-o-fc-duplex"
+        );
+        assert_eq!(
+            resolve_protocol_kind("modelbest", "MiniCPM-V-4.7-35B-A3B"),
+            "openai-http-vlm"
+        );
+        assert_eq!(
+            resolve_protocol_kind("bailian", "qwen3.8-omni-flash-realtime"),
+            "qwen-omni-realtime-ws"
+        );
+        assert_eq!(
+            resolve_protocol_kind("openai", "gpt-realtime"),
+            "qwen-omni-realtime-ws"
+        );
+        assert_eq!(
+            resolve_protocol_kind("volcengine", "doubao-1-5-ui-tars-250428"),
+            "openai-http-vlm"
+        );
+        assert_eq!(
+            resolve_protocol_kind("ollama", "qwen2.5vl:7b"),
+            "openai-http-vlm"
         );
     }
-
-    // M2 primary: Bailian Qwen-Omni Realtime / OpenAI Realtime WebSocket
-    let is_realtime_ws = (provider.id == "bailian" || provider.id == "openai")
-        && (model_lower.contains("realtime") || model_lower.contains("omni"));
-
-    if is_realtime_ws || !provider.ws_host.trim().is_empty() {
-        let (session, events) = QwenRealtimeSession::connect(
-            provider,
-            cfg.controller_model.trim(),
-            system_prompt,
-        )
-        .await?;
-        return Ok(ConnectedSession {
-            session: Arc::new(session),
-            events,
-        });
-    }
-
-    Err(format!(
-        "当前服务商 {} 未配置 Realtime WebSocket 地址；M2 主力支持阿里云百炼 Qwen-Omni Realtime（WebSocket 实时视频流）",
-        provider.name
-    ))
 }
