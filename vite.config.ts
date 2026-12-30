@@ -19,6 +19,7 @@ export default defineConfig({
         settings: resolve(__dirname, "index.html"),
         overlay: resolve(__dirname, "overlay.html"),
         pill: resolve(__dirname, "pill.html"),
+        answer: resolve(__dirname, "answer.html"),
       },
     },
   },

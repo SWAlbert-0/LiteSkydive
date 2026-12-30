@@ -59,6 +59,19 @@ pub struct AppConfig {
     #[serde(default = "default_cursor_preview_mode")]
     pub cursor_preview_mode: String,
 
+    // Floating input pill adaptive expansion (with strict upper/lower bounds)
+    #[serde(default = "default_pill_max_width")]
+    pub pill_max_width: u32,
+    #[serde(default = "default_pill_max_lines")]
+    pub pill_max_lines: u32,
+
+    // On-screen inquiry answer card appearance
+    #[serde(default = "default_answer_font_color")]
+    pub answer_font_color: String,
+    /// `"glass"` (frosted glass synced with light/dark theme) or `"transparent"` (minimal floating text).
+    #[serde(default = "default_answer_bg_mode")]
+    pub answer_bg_mode: String,
+
     // Safety, privacy & budget guardrails
     pub confirm_send_message: bool,
     pub confirm_delete_file: bool,
@@ -80,6 +93,94 @@ fn default_cursor_preview_mode() -> String {
 
 fn default_subtitle_position() -> String {
     "below_pill".to_string()
+}
+
+pub const PILL_MIN_WIDTH: u32 = 460;
+pub const PILL_DEFAULT_MAX_WIDTH: u32 = 680;
+pub const PILL_HARD_MAX_WIDTH: u32 = 840;
+pub const PILL_MIN_LINES: u32 = 1;
+pub const PILL_DEFAULT_MAX_LINES: u32 = 2;
+pub const PILL_HARD_MAX_LINES: u32 = 4;
+pub const DEFAULT_ANSWER_FONT_COLOR: &str = "#0f172a";
+
+fn default_pill_max_width() -> u32 {
+    PILL_DEFAULT_MAX_WIDTH
+}
+
+fn default_pill_max_lines() -> u32 {
+    PILL_DEFAULT_MAX_LINES
+}
+
+fn default_answer_font_color() -> String {
+    DEFAULT_ANSWER_FONT_COLOR.to_string()
+}
+
+fn default_answer_bg_mode() -> String {
+    "glass".to_string()
+}
+
+/// Validates and normalizes a CSS hex color (`#rgb` / `#rrggbb`) or common color name
+/// (Chinese/English) into a safe lowercase `#rrggbb` string. Rejects arbitrary CSS injection.
+pub fn sanitize_answer_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(format!("#{}", hex.to_ascii_lowercase()));
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for ch in hex.chars() {
+                let lc = ch.to_ascii_lowercase();
+                out.push(lc);
+                out.push(lc);
+            }
+            return Some(out);
+        }
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "black" | "ink" | "default" | "墨黑" | "黑色" | "黑" | "默认" | "默认色" => "#0f172a",
+        "white" | "白色" | "白" | "纯白" => "#ffffff",
+        "blue" | "蓝色" | "蓝" | "深蓝" | "天蓝" | "科技蓝" => "#2563eb",
+        "red" | "红色" | "红" | "深红" | "珊瑚红" => "#dc2626",
+        "green" | "绿色" | "绿" | "翠绿" | "翡翠绿" => "#16a34a",
+        "yellow" | "amber" | "gold" | "黄色" | "黄" | "琥珀" | "琥珀黄" | "金色" => "#d97706",
+        "orange" | "橙色" | "橙" | "橘色" => "#ea580c",
+        "purple" | "violet" | "紫色" | "紫" | "紫罗兰" => "#7c3aed",
+        "pink" | "rose" | "粉色" | "粉" | "玫瑰红" => "#db2777",
+        "cyan" | "teal" | "青色" | "青" | "蓝绿" => "#0891b2",
+        "gray" | "grey" | "slate" | "灰色" | "灰" => "#475569",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+pub fn normalize_answer_bg_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("transparent") {
+        "transparent".to_string()
+    } else {
+        "glass".to_string()
+    }
+}
+
+/// Clamps configurable UI limits and normalizes appearance enums so malformed config
+/// values can never break native window geometry or inject unsafe CSS.
+pub fn normalize_ui_fields(cfg: &mut AppConfig) {
+    cfg.pill_max_width = cfg
+        .pill_max_width
+        .clamp(PILL_MIN_WIDTH, PILL_HARD_MAX_WIDTH);
+    cfg.pill_max_lines = cfg
+        .pill_max_lines
+        .clamp(PILL_MIN_LINES, PILL_HARD_MAX_LINES);
+    cfg.answer_font_color = sanitize_answer_color(&cfg.answer_font_color)
+        .unwrap_or_else(|| DEFAULT_ANSWER_FONT_COLOR.to_string());
+    cfg.answer_bg_mode = normalize_answer_bg_mode(&cfg.answer_bg_mode);
 }
 
 impl Default for AppConfig {
@@ -110,6 +211,10 @@ impl Default for AppConfig {
             subtitle_position: default_subtitle_position(),
             overlay_opacity: 0.92,
             cursor_preview_mode: default_cursor_preview_mode(),
+            pill_max_width: default_pill_max_width(),
+            pill_max_lines: default_pill_max_lines(),
+            answer_font_color: default_answer_font_color(),
+            answer_bg_mode: default_answer_bg_mode(),
 
             confirm_send_message: true,
             confirm_delete_file: true,
@@ -248,6 +353,7 @@ pub fn load_config() -> AppConfig {
     };
     let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_default();
     merge_default_providers(&mut cfg);
+    normalize_ui_fields(&mut cfg);
     for p in &mut cfg.providers {
         if !p.api_key.is_empty() {
             match dpapi::decrypt_secret(&p.api_key) {
@@ -265,6 +371,7 @@ pub fn load_config() -> AppConfig {
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let mut to_store = cfg.clone();
     merge_default_providers(&mut to_store);
+    normalize_ui_fields(&mut to_store);
 
     for p in &mut to_store.providers {
         if !p.api_key.is_empty() {
@@ -276,4 +383,38 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
         .map_err(|e| format!("序列化配置失败: {e}"))?;
     let path = config_path()?;
     storage::write_atomic(&path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_config_normalization_clamps_bounds_and_rejects_bad_colors() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.pill_max_width, 680);
+        assert_eq!(cfg.pill_max_lines, 2);
+        assert_eq!(cfg.answer_font_color, "#0f172a");
+        assert_eq!(cfg.answer_bg_mode, "glass");
+
+        cfg.pill_max_width = 9999;
+        cfg.pill_max_lines = 99;
+        cfg.answer_font_color = "red; position:fixed".to_string();
+        cfg.answer_bg_mode = "weird".to_string();
+        normalize_ui_fields(&mut cfg);
+        assert_eq!(cfg.pill_max_width, PILL_HARD_MAX_WIDTH);
+        assert_eq!(cfg.pill_max_lines, PILL_HARD_MAX_LINES);
+        assert_eq!(cfg.answer_font_color, DEFAULT_ANSWER_FONT_COLOR);
+        assert_eq!(cfg.answer_bg_mode, "glass");
+
+        cfg.pill_max_width = 100;
+        cfg.pill_max_lines = 0;
+        cfg.answer_font_color = "#ABC".to_string();
+        cfg.answer_bg_mode = "TRANSPARENT".to_string();
+        normalize_ui_fields(&mut cfg);
+        assert_eq!(cfg.pill_max_width, PILL_MIN_WIDTH);
+        assert_eq!(cfg.pill_max_lines, PILL_MIN_LINES);
+        assert_eq!(cfg.answer_font_color, "#aabbcc");
+        assert_eq!(cfg.answer_bg_mode, "transparent");
+    }
 }

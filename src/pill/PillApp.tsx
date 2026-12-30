@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -9,25 +9,67 @@ import {
   GripVertical,
   ShieldAlert,
 } from "lucide-react";
-import type { OverlayDirective, RuntimeState } from "../types";
+import type { AppConfig, OverlayDirective, RuntimeState } from "../types";
 import { useWindowEscape } from "../useWindowEscape";
+
+const BASE_PILL_WIDTH = 460;
+const HARD_MAX_PILL_WIDTH = 840;
+const DEFAULT_MAX_PILL_WIDTH = 680;
+const HARD_MAX_PILL_LINES = 4;
+const DEFAULT_MAX_PILL_LINES = 2;
+const TEXTAREA_LINE_HEIGHT = 20;
+const PILL_BASE_HEIGHT = 42;
+const INPUT_FONT =
+  '450 12.5px "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif';
+
+function clampInt(val: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+function measureTextPx(text: string): number {
+  if (!text) return 0;
+  if (!measureCtx && typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    measureCtx = canvas.getContext("2d");
+  }
+  if (!measureCtx) return text.length * 10;
+  measureCtx.font = INPUT_FONT;
+  return measureCtx.measureText(text).width;
+}
 
 export default function PillApp() {
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
   const [stepDirective, setStepDirective] = useState<OverlayDirective | null>(null);
+  const [pillMaxWidth, setPillMaxWidth] = useState<number>(DEFAULT_MAX_PILL_WIDTH);
+  const [pillMaxLines, setPillMaxLines] = useState<number>(DEFAULT_MAX_PILL_LINES);
   useWindowEscape(runtime);
   const [input, setInput] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
   const [errMsg, setErrMsg] = useState("");
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [visibleLines, setVisibleLines] = useState(1);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastBoundsRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const prevTypingRef = useRef<{ taskId: number | null; paused: boolean }>({
     taskId: null,
     paused: false,
   });
   const suppressNextTypingEffect = useRef(false);
 
+  function applyPillConfig(cfg: AppConfig) {
+    setPillMaxWidth(
+      clampInt(cfg.pillMaxWidth, DEFAULT_MAX_PILL_WIDTH, BASE_PILL_WIDTH, HARD_MAX_PILL_WIDTH)
+    );
+    setPillMaxLines(
+      clampInt(cfg.pillMaxLines, DEFAULT_MAX_PILL_LINES, 1, HARD_MAX_PILL_LINES)
+    );
+  }
+
   useEffect(() => {
     invoke<RuntimeState>("get_runtime_state").then(setRuntime).catch(console.error);
+    invoke<AppConfig>("get_config").then(applyPillConfig).catch(console.error);
+
     const u1 = listen<RuntimeState>("runtime-state", (e) => {
       setRuntime(e.payload);
       if (!e.payload.active) {
@@ -61,11 +103,15 @@ export default function PillApp() {
         setStepDirective(e.payload);
       }
     });
+    const u5 = listen<AppConfig>("config-updated", (e) => {
+      applyPillConfig(e.payload);
+    });
     return () => {
       u1.then((f) => f());
       u2.then((f) => f());
       u3.then((f) => f());
       u4.then((f) => f());
+      u5.then((f) => f());
     };
   }, []);
 
@@ -103,6 +149,7 @@ export default function PillApp() {
       suppressNextTypingEffect.current = true;
       await invoke("submit_task", { task });
       setInput("");
+      setVisibleLines(1);
       setInputFocused(false);
       inputRef.current?.blur();
     } catch (err) {
@@ -122,20 +169,69 @@ export default function PillApp() {
         stepDirective.subtitlePosition !== "screen_bottom"
     );
 
-  // Dynamically shrink/expand the native Pill window to fit visible content so transparent
-  // space below the pill never blocks mouse clicks on underlying desktop apps.
-  const targetPillHeight = prompt ? 196 : showStepBelowPill ? 94 : 58;
+  const busy = Boolean(runtime?.active);
+  const manual =
+    runtime?.pauseReason === "mouse" ||
+    runtime?.pauseReason === "manual" ||
+    runtime?.pauseReason === "content_filter";
+
+  // Step 1: Horizontal-first adaptive width (460px -> pillMaxWidth, default 680px).
+  const targetWindowWidth = useMemo(() => {
+    if (!input) return BASE_PILL_WIDTH;
+    // Outer horizontal padding (20) + pill chrome (grip + buttons + gaps + textarea padding)
+    const chromeOverhead = busy || manual ? 156 : 118;
+    const rawLines = input.split(/\r?\n/);
+    let widest = 0;
+    for (const line of rawLines) {
+      const w = measureTextPx(line);
+      if (w > widest) widest = w;
+    }
+    const needed = Math.ceil(widest + chromeOverhead);
+    return Math.max(BASE_PILL_WIDTH, Math.min(pillMaxWidth, needed));
+  }, [input, pillMaxWidth, busy, manual]);
+
+  // Step 2: Vertical expansion ONLY after hitting pillMaxWidth (or explicit Shift+Enter newline),
+  // clamped cleanly to pillMaxLines (default 2, hard max 4).
+  useLayoutEffect(() => {
+    if (!input || pillMaxLines <= 1) {
+      setVisibleLines(1);
+      return;
+    }
+    const el = inputRef.current;
+    if (!el) return;
+    // Compute exact line count: if width is still below pillMaxWidth and there are no manual
+    // newlines, stay strictly single-line so horizontal expansion always completes first!
+    const hasExplicitNewline = input.includes("\n");
+    if (!hasExplicitNewline && targetWindowWidth < pillMaxWidth) {
+      setVisibleLines(1);
+      return;
+    }
+    const prevHeight = el.style.height;
+    el.style.height = `${TEXTAREA_LINE_HEIGHT}px`;
+    const scrollH = el.scrollHeight;
+    el.style.height = prevHeight;
+    const measured = Math.max(1, Math.round(scrollH / TEXTAREA_LINE_HEIGHT));
+    setVisibleLines(Math.min(pillMaxLines, measured));
+  }, [input, pillMaxLines, targetWindowWidth, pillMaxWidth]);
+
+  const effectiveLines = Math.max(1, Math.min(pillMaxLines, visibleLines));
+  const pillBoxHeight = PILL_BASE_HEIGHT + (effectiveLines - 1) * TEXTAREA_LINE_HEIGHT;
+  // Tightly wrap the native window around visible content so transparent space never blocks clicks.
+  const targetWindowHeight =
+    pillBoxHeight + 16 + (prompt ? 138 : showStepBelowPill ? 36 : 0);
+
   useEffect(() => {
-    invoke("set_pill_height", { height: targetPillHeight }).catch(() => {});
-  }, [targetPillHeight]);
+    const prev = lastBoundsRef.current;
+    if (prev.width === targetWindowWidth && prev.height === targetWindowHeight) return;
+    lastBoundsRef.current = { width: targetWindowWidth, height: targetWindowHeight };
+    invoke("set_pill_bounds", {
+      width: targetWindowWidth,
+      height: targetWindowHeight,
+    }).catch(() => {});
+  }, [targetWindowWidth, targetWindowHeight]);
 
   if (!runtime) return null;
 
-  const busy = runtime.active;
-  const manual =
-    runtime.pauseReason === "mouse" ||
-    runtime.pauseReason === "manual" ||
-    runtime.pauseReason === "content_filter";
   const paused = typingPaused || Boolean(runtime.pauseReason);
   const pauseText =
     runtime.pauseReason === "mouse"
@@ -163,7 +259,7 @@ export default function PillApp() {
     ? runtime.statusMessage
     : runtime.restrictedInput
     ? "输入任务，回车执行（权限受限）"
-    : "输入桌面任务，回车执行...";
+    : "输入桌面任务或直接提问，回车执行...";
 
   const accent = stepDirective?.cursorColor || "#2563eb";
   const borderColor = runtime.privacyShield
@@ -197,20 +293,27 @@ export default function PillApp() {
           0%, 100% { transform: scale(1); opacity: 0.95; }
           50% { transform: scale(0.76); opacity: 0.5; }
         }
+        .sd-pill-textarea::-webkit-scrollbar { width: 4px; }
+        .sd-pill-textarea::-webkit-scrollbar-track { background: transparent; }
+        .sd-pill-textarea::-webkit-scrollbar-thumb {
+          background: rgba(100, 116, 139, 0.35);
+          border-radius: 999px;
+        }
       `}</style>
 
-      {/* Compact Skydive-style Translucent Frosted-Glass Pill */}
+      {/* Compact Skydive-style Translucent Frosted-Glass Pill (Adaptive Width + Multi-line) */}
       <form
         onSubmit={handleSubmit}
         style={{
-          height: 42,
+          minHeight: PILL_BASE_HEIGHT,
+          height: pillBoxHeight,
           width: "100%",
           boxSizing: "border-box",
           display: "flex",
-          alignItems: "center",
+          alignItems: effectiveLines > 1 ? "flex-end" : "center",
           gap: 4,
-          padding: "0 5px 0 4px",
-          borderRadius: 21,
+          padding: effectiveLines > 1 ? "6px 5px 6px 4px" : "0 5px 0 4px",
+          borderRadius: effectiveLines > 1 ? 16 : 21,
           background:
             "linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(244, 247, 252, 0.62) 100%)",
           backdropFilter: "blur(22px) saturate(185%)",
@@ -220,6 +323,7 @@ export default function PillApp() {
             "0 8px 24px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.88)",
           color: "#0f172a",
           flexShrink: 0,
+          transition: "border-radius 140ms ease",
         }}
       >
         <div
@@ -228,10 +332,11 @@ export default function PillApp() {
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
+            alignSelf: "center",
             gap: 4,
             paddingLeft: 4,
             paddingRight: 2,
-            height: 36,
+            height: 30,
             cursor: "grab",
             color: "rgba(71, 85, 105, 0.68)",
             flexShrink: 0,
@@ -257,24 +362,40 @@ export default function PillApp() {
           />
         </div>
 
-        <input
+        <textarea
           ref={inputRef}
+          className="sd-pill-textarea"
+          rows={1}
           value={input}
           onFocus={() => setInputFocused(true)}
           onBlur={() => setInputFocused(false)}
           onChange={(e) => {
             setErrMsg("");
-            setInput(e.target.value);
+            const val = pillMaxLines <= 1 ? e.target.value.replace(/\r?\n/g, " ") : e.target.value;
+            setInput(val);
           }}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               if (busy) {
                 setInput("");
+                setVisibleLines(1);
                 setInputFocused(false);
                 inputRef.current?.blur();
               } else {
                 invoke("hide_command_bar").catch(console.error);
               }
+              return;
+            }
+            if (e.key === "Enter") {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.shiftKey) {
+                if (pillMaxLines <= 1) {
+                  e.preventDefault();
+                }
+                return;
+              }
+              e.preventDefault();
+              handleSubmit();
             }
           }}
           placeholder={placeholder}
@@ -283,14 +404,23 @@ export default function PillApp() {
           style={{
             flex: 1,
             minWidth: 0,
-            height: 30,
+            height: effectiveLines * TEXTAREA_LINE_HEIGHT,
+            maxHeight: pillMaxLines * TEXTAREA_LINE_HEIGHT,
             border: "none",
             background: "transparent",
             color: "#0f172a",
+            fontFamily: "inherit",
             fontSize: 12.5,
             fontWeight: 450,
+            lineHeight: `${TEXTAREA_LINE_HEIGHT}px`,
             outline: "none",
             padding: "0 4px",
+            margin: effectiveLines > 1 ? "4px 0" : 0,
+            resize: "none",
+            overflowX: pillMaxLines <= 1 ? "auto" : "hidden",
+            overflowY: effectiveLines >= pillMaxLines && pillMaxLines > 1 ? "auto" : "hidden",
+            whiteSpace: pillMaxLines <= 1 ? "nowrap" : "pre-wrap",
+            wordBreak: "break-word",
             userSelect: "text",
           }}
         />

@@ -54,6 +54,24 @@
         "skipTaskbar": true,
         "focus": false,
         "visible": false
+      },
+      {
+        "label": "answer",
+        "title": "LiteSkydive Answer",
+        "url": "answer.html",
+        "width": 440,
+        "height": 220,
+        "minWidth": 260,
+        "minHeight": 96,
+        "maxWidth": 960,
+        "maxHeight": 720,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
       }
     ],
     "security": {

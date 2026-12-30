@@ -20,7 +20,9 @@ use crate::agent::{
     UserPromptCard, UserPromptOption,
 };
 use crate::app::{
-    broadcast_runtime_state_ext, hide_overlay_if_gen_ext, show_overlay_ext, show_pill_ext, AppState,
+    broadcast_runtime_state_ext, hide_answer_card_for_action_ext, hide_overlay_if_gen_ext,
+    is_answer_card_visible_ext, persist_answer_font_color_ext, show_answer_card_ext,
+    show_overlay_ext, show_pill_ext, AppState,
 };
 use crate::config::AppConfig;
 use crate::memory;
@@ -38,7 +40,9 @@ use crate::memory::recall::{
 };
 use crate::model::planner::{self, PlannerContext};
 use crate::model::session::{open_controller_session, ModelSession, ToolResultPayload};
-use crate::model::tools::build_controller_system_prompt_with_memory;
+use crate::model::tools::{
+    build_controller_system_prompt_full, format_runtime_model_identity,
+};
 use crate::model::{Action, SessionEvent, TokenUsage, ToolReceipt, TurnContext};
 use crate::platform::capture::{self, MonitorInfo};
 use crate::platform::hook;
@@ -170,6 +174,9 @@ enum PendingInteraction {
     ContentFilter,
     Timeout,
     ManualPause,
+    /// Dedicated variant for Windows UIPI elevation pauses (P1-01): ONLY this variant is
+    /// permitted to handle `choice == "restart_admin"`, never model-supplied `AskUser` options.
+    UipiBlocked,
 }
 
 struct ActivePrompt {
@@ -473,12 +480,598 @@ fn pill_hwnd_of(app: &AppHandle) -> Option<isize> {
     })
 }
 
+/// Parses an EXACT color token (with zero trailing characters) into `(hex, zh_label)`.
+fn parse_exact_color_token(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(&['的', '色'][..])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        if let Some(hex) = crate::config::sanitize_answer_color(trimmed) {
+            return Some((hex.clone(), hex));
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let table: &[(&[&str], &str, &str)] = &[
+        (&["墨黑", "默认黑", "默认色", "默认", "纯黑", "黑", "black", "ink", "default"], "#0f172a", "墨黑色"),
+        (&["纯白", "白", "white"], "#ffffff", "白色"),
+        (&["天蓝", "深蓝", "科技蓝", "蓝", "blue"], "#2563eb", "蓝色"),
+        (&["珊瑚红", "深红", "红", "red"], "#dc2626", "红色"),
+        (&["翡翠绿", "翠绿", "绿", "green"], "#16a34a", "绿色"),
+        (&["琥珀黄", "琥珀", "金", "黄", "yellow", "amber", "gold"], "#d97706", "琥珀黄"),
+        (&["橘", "橙", "orange"], "#ea580c", "橙色"),
+        (&["紫罗兰", "紫", "purple", "violet"], "#7c3aed", "紫色"),
+        (&["玫瑰红", "粉", "pink", "rose"], "#db2777", "粉色"),
+        (&["蓝绿", "青", "cyan", "teal"], "#0891b2", "青色"),
+        (&["灰", "gray", "grey", "slate"], "#475569", "灰色"),
+    ];
+    for (keys, hex, label) in table {
+        if keys.iter().any(|k| lower == *k) {
+            return Some(((*hex).to_string(), (*label).to_string()));
+        }
+    }
+    None
+}
+
+/// Strictly matches ONLY complete, bounded short phrases requesting a font-color change on
+/// LiteSkydive's Answer Card (P1-A / P1-04). Strips ONLY outer boundary quotes/brackets/paste
+/// punctuation (never deleting inner characters or relaxing grammar), rejecting any extra target
+/// objects ("第一行", "第二页", "当前", "选中的", "WPS 里的") or compound actions ("再加粗", "并保存").
+fn parse_pure_answer_color_command(input: &str, answer_visible: bool) -> Option<(String, String)> {
+    const BOUNDARY_PUNCT: &[char] = &[
+        '「', '」', '『', '』', '“', '”', '‘', '’', '"', '\'', '《', '》', '【', '】', '（', '）',
+        '(', ')', '[', ']', '`', '。', '！', '!', '.', '，', ',', '：', ':', '；', ';', ' ',
+    ];
+    let mut s = input.trim().trim_matches(BOUNDARY_PUNCT).trim();
+    if s.is_empty() || s.chars().count() > 24 || s.contains('?') || s.contains('？') {
+        return None;
+    }
+
+    // Strip optional short polite prefixes (at most 2 passes)
+    let polite_prefixes = ["请帮我", "麻烦帮我", "请把", "帮我把", "麻烦把", "帮我", "麻烦", "请", "把", "将"];
+    for _ in 0..2 {
+        let mut stripped = false;
+        for p in polite_prefixes {
+            if let Some(rest) = s.strip_prefix(p) {
+                s = rest.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let explicit_subjects = [
+        "回答框的字体颜色",
+        "回答框字体颜色",
+        "回答框文字颜色",
+        "回答框的字体",
+        "回答框字体",
+        "回答框字色",
+        "回答框颜色",
+        "回答框的字",
+        "显示框字体颜色",
+        "显示框的字体",
+        "显示框字体",
+        "回答字体的颜色",
+        "回答字体颜色",
+        "回答的字体颜色",
+        "回答的字体",
+        "回答字体",
+        "回答颜色",
+        "回答的字",
+    ];
+    let generic_subjects = [
+        "字体的颜色",
+        "字体颜色",
+        "文字颜色",
+        "字颜色",
+        "字体",
+        "字色",
+        "字",
+        "颜色",
+    ];
+    let verbs = [
+        "切换成", "切换为", "修改为", "修改成", "更改为", "更改成", "恢复为", "恢复成",
+        "改成", "改为", "改回", "换成", "换为", "换回", "变成", "变为", "设为", "设成",
+        "调成", "调为", "修改", "更改", "调整", "恢复", "改", "换", "变", "用",
+    ];
+    let preps = ["为", "成", "到"];
+
+    fn match_subject<'a>(
+        text: &'a str,
+        explicit_subjects: &[&str],
+        generic_subjects: &[&str],
+        answer_visible: bool,
+    ) -> Option<(&'a str, bool)> {
+        for subj in explicit_subjects {
+            if let Some(rest) = text.strip_prefix(subj) {
+                return Some((rest.trim(), true));
+            }
+        }
+        if answer_visible {
+            for subj in generic_subjects {
+                if let Some(rest) = text.strip_prefix(subj) {
+                    return Some((rest.trim(), false));
+                }
+            }
+        }
+        None
+    }
+
+    fn strip_trailing_subject<'a>(
+        text: &'a str,
+        explicit_subjects: &[&str],
+        generic_subjects: &[&str],
+    ) -> (&'a str, bool) {
+        for subj in explicit_subjects {
+            if let Some(head) = text.strip_suffix(subj) {
+                return (head.trim(), true);
+            }
+        }
+        for subj in generic_subjects {
+            if let Some(head) = text.strip_suffix(subj) {
+                return (head.trim(), false);
+            }
+        }
+        (text, false)
+    }
+
+    // Pattern 1: <subject> + <verb> + <color> [optional trailing subject]
+    // e.g. "字体改成白色", "回答框字体改回默认", "字色改成 #10B981"
+    if let Some((after_subj, _is_explicit)) =
+        match_subject(s, &explicit_subjects, &generic_subjects, answer_visible)
+    {
+        for v in verbs {
+            if let Some(after_verb) = after_subj.strip_prefix(v) {
+                let tail = after_verb.trim();
+                if let Some(c) = parse_exact_color_token(tail) {
+                    return Some(c);
+                }
+                let (color_part, _) =
+                    strip_trailing_subject(tail, &explicit_subjects, &generic_subjects);
+                if let Some(c) = parse_exact_color_token(color_part) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    // Pattern 2: <verb> + <subject> + <prep> + <color>
+    // e.g. "修改回答字体的颜色为绿色", "调整字体颜色成红色"
+    for v in verbs {
+        if let Some(after_verb) = s.strip_prefix(v) {
+            let after_verb = after_verb.trim();
+            if let Some((after_subj, _is_explicit)) =
+                match_subject(after_verb, &explicit_subjects, &generic_subjects, answer_visible)
+            {
+                for p in preps {
+                    if let Some(color_str) = after_subj.strip_prefix(p) {
+                        if let Some(c) = parse_exact_color_token(color_str) {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+            // Pattern 3: <verb> + <color> + <subject>
+            // e.g. "换成蓝色字体", "改回默认颜色", "用白色回答字体"
+            let (color_part, explicit_tail) =
+                strip_trailing_subject(after_verb, &explicit_subjects, &generic_subjects);
+            if color_part != after_verb && (answer_visible || explicit_tail) {
+                if let Some(c) = parse_exact_color_token(color_part) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+const CHAINED_ACTION_CONNECTORS: &[&str] = &[
+    "并", "然后", "之后", "翻译后", "接着", "顺便", "and then", "then ", "after that",
+];
+
+const DIRECT_DESKTOP_ACTION_VERBS: &[&str] = &[
+    "打开", "启动", "点击", "点一下", "关闭", "关掉", "退出", "保存", "新建", "创建",
+    "删除", "清空", "卸载", "勾选", "取消勾选", "替换", "发送", "发给", "搜索", "搜一下",
+    "查找", "输入", "写入", "写一篇", "写一封", "下载", "上传", "复制", "粘贴", "拖拽",
+    "拖动", "滚动", "切换", "最小化", "最大化", "登录", "安装", "重装", "运行", "执行",
+    "算一下", "计算", "加粗", "居中", "导出", "打印", "整理文件", "重命名", "移动到", "放到",
+    "open ", "launch ", "click ", "close ", "save ", "delete ", "send ", "search ",
+    "type ", "run ", "install ", "download ", "uninstall ", "check ", "replace ",
+];
+
+fn has_chained_action_connector(lower: &str) -> bool {
+    CHAINED_ACTION_CONNECTORS.iter().any(|c| lower.contains(c))
+}
+
+/// Detects explicit imperative prefixes combined with a desktop verb (e.g. `"帮我打开"`,
+/// `"请关闭"`, `"把..."`), which ALWAYS indicate an execution request even inside a question.
+fn has_prefixed_imperative_action(lower: &str) -> bool {
+    let s = lower.trim();
+    if s.starts_with("把") || s.starts_with("将") {
+        return true;
+    }
+    const IMPERATIVE_PREFIXES: &[&str] = &[
+        "帮我", "请", "麻烦", "给我", "替我", "去", "立刻", "马上", "现在", "先",
+    ];
+    for pref in IMPERATIVE_PREFIXES {
+        for verb in DIRECT_DESKTOP_ACTION_VERBS {
+            let pat = format!("{pref}{verb}");
+            if s.contains(&pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detects direct imperative execution commands (either prefixed like `"帮我打开..."` / `"把..."`,
+/// or bare leading desktop verb like `"打开浏览器..."`).
+fn has_direct_imperative_action(lower: &str) -> bool {
+    let s = lower.trim();
+    has_prefixed_imperative_action(s) || DIRECT_DESKTOP_ACTION_VERBS.iter().any(|v| s.starts_with(v))
+}
+
+/// Detects explicit hypothetical / procedural / how-to / answer-only questions (e.g.
+/// `"如果让你启动游戏，流程是什么"`, `"回答一下，如果让你启动一款游戏，流程是什么"`,
+/// `"使用回答框回答刚刚的问题"`, `"如何关闭 Windows 自动更新？"`, `"启动游戏一般是什么步骤？"`),
+/// while strictly rejecting any chained action or imperative desktop execution command.
+fn looks_like_hypothetical_or_howto_inquiry(lower: &str) -> bool {
+    if has_chained_action_connector(lower) || has_prefixed_imperative_action(lower) {
+        return false;
+    }
+    // Conceptual procedural questions (even if topic starts with a gerund like "启动游戏一般是什么步骤？")
+    let procedural_question_cues = [
+        "流程是什么",
+        "步骤是什么",
+        "是什么流程",
+        "是什么步骤",
+        "一般流程",
+        "一般步骤",
+        "原理是什么",
+    ];
+    if procedural_question_cues.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    if has_direct_imperative_action(lower) {
+        return false;
+    }
+    let explicit_answer_cues = [
+        "回答一下",
+        "回答刚才",
+        "回答刚刚",
+        "回答上面",
+        "回答这个问题",
+        "回答我的问题",
+        "用回答框回答",
+        "使用回答框回答",
+        "在回答框里回答",
+        "在回答框中回答",
+    ];
+    if explicit_answer_cues.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    let howto_question_cues = ["怎么操作", "如何操作", "怎么实现", "如何实现"];
+    if howto_question_cues.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    let hypothetical_or_howto_prefix = [
+        "如果让你", "假如让你", "假设让你", "如果要你", "怎么", "如何", "请问怎么", "请问如何",
+        "how to ", "how do ", "what is the process", "if you were to ",
+    ];
+    let question_tail = ["什么", "怎么", "如何", "流程", "步骤", "方法", "原理", "?", "？"];
+    if hypothetical_or_howto_prefix
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!("，{p}")) || lower.contains(&format!(",{p}")))
+        && question_tail.iter().any(|q| lower.contains(q))
+    {
+        return true;
+    }
+    false
+}
+
+/// Detects explicit desktop manipulation intent OR multi-step chained-action clauses (P0-B, P1-02)
+/// so action goals like "帮我打开计算器好吗？", "帮我看看并勾选这个选项", or "把这段文字翻译后替换原文"
+/// are NEVER misclassified as read-only inquiries eligible to skip Completion Verification.
+fn looks_like_desktop_action_goal(goal: &str) -> bool {
+    let lower = goal.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    has_chained_action_connector(&lower)
+        || DIRECT_DESKTOP_ACTION_VERBS.iter().any(|c| lower.contains(c))
+}
+
+/// Pure classifier for whether a goal looks like a genuine read-only question / screen explanation /
+/// hypothetical procedural question / translation / summarization (P0-B). Direct imperative desktop
+/// actions and chained-action clauses ALWAYS disqualify it, and a bare trailing `?` alone never
+/// grants Verifier exemption.
+fn looks_like_inquiry_goal(goal: &str) -> bool {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if has_chained_action_connector(&lower) {
+        return false;
+    }
+    if looks_like_hypothetical_or_howto_inquiry(&lower) {
+        return true;
+    }
+    if looks_like_desktop_action_goal(trimmed) {
+        return false;
+    }
+    let inquiry_cues = [
+        "什么", "为什么", "怎么回事", "解释", "翻译", "总结", "概括", "含义", "意思", "是谁",
+        "多少", "哪里错了", "报错", "错误原因", "介绍一下", "讲一下", "说明一下", "分析一下",
+        "你是谁", "什么模型", "用的模型", "看看这个", "帮我看", "怎么样", "如何",
+        "what is", "what does", "what model", "why ", "explain", "translate", "summarize",
+    ];
+    inquiry_cues.iter().any(|c| lower.contains(c))
+}
+
+/// Pure, decoupled policy deciding Answer Card display vs Completion Verification bypass (P0-01, P0-B):
+/// - Multi-step desktop tasks (`executed_physical_steps > 0`), previously rejected tasks
+///   (`verify_reject_count > 0`), and tasks with mid-flight steering (`has_steer_history`)
+///   NEVER bypass Completion Verification.
+/// - Zero-step fast-path requires genuine read-only inquiry intent OR exact answer-card recolor intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FinishDisplayPolicy {
+    open_answer_card: bool,
+    skip_verify: bool,
+    preserve_existing_content: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_finish_policy(
+    status: &str,
+    executed_physical_steps: u32,
+    verify_reject_count: u32,
+    has_steer_history: bool,
+    display_mode: Option<&str>,
+    font_color: Option<&str>,
+    keep_content: bool,
+    goal: &str,
+    answer_visible: bool,
+) -> FinishDisplayPolicy {
+    if status != "completed"
+        || executed_physical_steps > 0
+        || verify_reject_count > 0
+        || has_steer_history
+    {
+        return FinishDisplayPolicy {
+            open_answer_card: false,
+            skip_verify: false,
+            preserve_existing_content: false,
+        };
+    }
+
+    let trusted_inquiry = looks_like_inquiry_goal(goal);
+    // P1-02: bind recolor Verifier exemption strictly to the exact-template parser — zero substring fallback!
+    let trusted_recolor =
+        font_color.is_some() && parse_pure_answer_color_command(goal, answer_visible).is_some();
+
+    let model_requested_toast = display_mode == Some("toast");
+    let open_answer_card = (!model_requested_toast && trusted_inquiry) || trusted_recolor;
+    let preserve_existing_content =
+        open_answer_card && answer_visible && (keep_content || (trusted_recolor && !trusted_inquiry));
+
+    FinishDisplayPolicy {
+        open_answer_card,
+        skip_verify: open_answer_card,
+        preserve_existing_content,
+    }
+}
+
+/// Distinguishes whether a goal explicitly targets LiteSkydive's Answer Card for an unparsed
+/// pure recolor attempt (P1-03): requires an explicit Answer-Card subject (`回答框` / `显示框` /
+/// `回答字体` / `回答的字`) so desktop formatting goals like `"把 Word 第一段字体改成绿色"` are
+/// NEVER mistaken for an Answer Card recolor failure!
+fn looks_like_unparsed_recolor_attempt(goal: &str) -> bool {
+    let s = goal.trim();
+    if s.is_empty() || looks_like_desktop_action_goal(s) || looks_like_inquiry_goal(s) {
+        return false;
+    }
+    let has_explicit_answer_card_subject = [
+        "回答框",
+        "显示框",
+        "回答字体",
+        "回答的字",
+        "回答字色",
+        "回答颜色",
+    ]
+    .iter()
+    .any(|k| s.contains(k));
+    let has_change_cue = ["改", "换", "变", "设", "调", "恢复", "切换", "弄", "成", "用", "#"]
+        .iter()
+        .any(|k| s.contains(k));
+    has_explicit_answer_card_subject && has_change_cue
+}
+
+/// Guards against false "color changed" completions when a model returns `font_color` in `finish`
+/// but engineering did not apply it (P1-04 / P1-03):
+/// - `status == "blocked"` ALWAYS preserves `base_summary` verbatim (never hides login/handoff prompt).
+/// - ONLY explicit Answer-Card unparsed recolor goals replace false "已改色" with honest guidance.
+/// - Normal desktop tasks (including `"把 Word 第一段字体改成绿色"`) preserve `base_summary` and
+///   only append `"（未应用附加字体颜色变更）"`.
+/// - When `verified == false`, the unverified warning is ALWAYS appended AFTER recolor guarding so
+///   it can NEVER be overwritten!
+fn guard_unapplied_font_color_summary(
+    status: &str,
+    goal: &str,
+    base_summary: &str,
+    applied_color: bool,
+    proposed_font_color: Option<&str>,
+    verified: bool,
+) -> String {
+    let core = if applied_color || proposed_font_color.is_none() || status == "blocked" {
+        base_summary.to_string()
+    } else if looks_like_unparsed_recolor_attempt(goal) {
+        "未能确认改色指令，未修改回答框字体颜色；请输入如「把回答框字体改成绿色」".to_string()
+    } else {
+        format!("{base_summary}（未应用附加字体颜色变更）")
+    };
+
+    if !verified && status == "completed" {
+        format!("{core}（复核服务暂不可用，按主控结果结束，请核对）")
+    } else {
+        core
+    }
+}
+
+/// Decision produced by draining all currently queued commands during the fast color path (P1-01):
+/// distinguishes unrecoverable `Stop` from recoverable typing-pause `Interrupt` so an `Interrupt`
+/// queued alongside a `Steer` (in either order) NEVER drops the user's steer!
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FastColorCmdDecision {
+    Proceed,
+    Stopped,
+    Interrupted,
+    Steered(String),
+}
+
+fn drain_fast_color_commands(
+    cmd_rx: &mut mpsc::UnboundedReceiver<RunnerCommand>,
+) -> FastColorCmdDecision {
+    let mut stopped = false;
+    let mut interrupted = false;
+    let mut latest_steer: Option<String> = None;
+
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            RunnerCommand::Stop => {
+                stopped = true;
+            }
+            RunnerCommand::Steer(new_text) => {
+                latest_steer = Some(new_text);
+                interrupted = false;
+            }
+            RunnerCommand::Interrupt => {
+                interrupted = true;
+            }
+            RunnerCommand::Resume => {
+                interrupted = false;
+            }
+            _ => {}
+        }
+    }
+
+    if stopped {
+        FastColorCmdDecision::Stopped
+    } else if let Some(text) = latest_steer {
+        FastColorCmdDecision::Steered(text)
+    } else if interrupted {
+        FastColorCmdDecision::Interrupted
+    } else {
+        FastColorCmdDecision::Proceed
+    }
+}
+
+/// Settles a fast-path color task cleanly so a Revision change during disk save can NEVER
+/// leave an orphan `active=true` task without a Runner (P0-A).
+fn settle_fast_color_task(
+    agent: &AgentController,
+    task_id: u64,
+    start_rev: u64,
+    msg: &str,
+) -> Option<crate::agent::RuntimeState> {
+    if !agent.is_active_task(task_id) {
+        return None;
+    }
+    if agent.current_revision() == start_rev {
+        Some(agent.finish_task(task_id, "completed", msg))
+    } else {
+        Some(agent.finish_task(
+            task_id,
+            "stopped",
+            &format!("{msg}（期间收到打断，已结束快捷改色）"),
+        ))
+    }
+}
+
+/// Outcome of atomic fast-color settlement under `active_runner_tx` (P1-01).
+#[derive(Debug)]
+enum FastColorExit {
+    ContinueSteer(String),
+    Settled(Option<crate::agent::RuntimeState>),
+}
+
+/// Atomically drains pending commands, settles the fast-color task, and clears `active_runner_tx`
+/// under the SAME `active_runner_tx` mutex used by `app::submit_or_steer_atomic` (P1-01).
+/// Used uniformly by `Stopped`, `Interrupted`, and post-save final exit paths so NO early exit
+/// can ever race with and discard a newly submitted `Steer`.
+fn try_settle_fast_color_atomic(
+    agent: &AgentController,
+    runner_slot: &Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<RunnerCommand>,
+    task_id: u64,
+    start_rev: Option<u64>,
+    msg: &str,
+    allow_steer_rescue: bool,
+) -> FastColorExit {
+    let mut slot = runner_slot.lock().unwrap();
+    if allow_steer_rescue {
+        if let FastColorCmdDecision::Steered(new_text) = drain_fast_color_commands(cmd_rx) {
+            if agent.is_active_task(task_id) {
+                return FastColorExit::ContinueSteer(new_text);
+            }
+        }
+    }
+    let rt = match start_rev {
+        Some(rev) => settle_fast_color_task(agent, task_id, rev, msg),
+        None if agent.is_active_task(task_id) => Some(agent.finish_task(task_id, "stopped", msg)),
+        None => None,
+    };
+    if let Some((tid, _)) = slot.as_ref() {
+        if *tid == task_id {
+            *slot = None;
+        }
+    }
+    FastColorExit::Settled(rt)
+}
+
+/// Authorizes `"restart_admin"` prompt choice strictly for `PendingInteraction::UipiBlocked` (P1-01).
+fn is_authorized_admin_restart_choice(interaction: &PendingInteraction, choice: &str) -> bool {
+    choice == "restart_admin" && matches!(interaction, PendingInteraction::UipiBlocked)
+}
+
+/// Distinguishes read-only NL memory questions ("你记得我用什么浏览器吗") from memory mutations
+/// ("记住...", "忘掉...") so queries display cleanly in the Answer Card while mutations stay toasts.
+fn is_nl_memory_query(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.contains("记住")
+        || trimmed.contains("忘掉")
+        || trimmed.contains("忘记")
+        || trimmed.contains("删除")
+        || trimmed.contains("改成")
+        || trimmed.contains("改为")
+        || trimmed.contains("修改")
+        || trimmed.contains("不要默认")
+    {
+        return false;
+    }
+    trimmed.ends_with('?')
+        || trimmed.ends_with('？')
+        || trimmed.contains("记得")
+        || trimmed.contains("哪些偏好")
+        || trimmed.contains("什么偏好")
+        || trimmed.contains("什么习惯")
+}
+
 /// Runs the complete Dual-Channel execution loop with M3 on-demand Planner, conditional verification,
 /// dual-signal high-risk confirmation, cost/step budget guardrails, and full P0/P1 safety fences.
 pub async fn run_task(
     app: AppHandle,
     task_id: u64,
-    goal: String,
+    mut goal: String,
     cfg: AppConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<RunnerCommand>,
 ) {
@@ -487,6 +1080,111 @@ pub async fn run_task(
     // P0-01: capture THIS task's dedicated irreversible Arc<AtomicBool> latch once at start
     // so starting a later task can NEVER reset or race with this task's final privacy check!
     let task_privacy_latch = agent.task_privacy_latch(task_id);
+
+    // Zero-latency local fast path when the Answer Card is already open (or user explicitly
+    // references the answer box) and asks purely to change its font color (P0-A, P1-A, P2-03).
+    // - Never discards a queued `Steer` (either handles consecutive color steer or falls through
+    //   into the normal Runner loop with `goal = new_text`).
+    // - Always settles `agent` before exiting so no orphan `active=true` task can ever remain!
+    loop {
+        let answer_open_now = is_answer_card_visible_ext(&app);
+        let Some((hex, label)) = parse_pure_answer_color_command(&goal, answer_open_now) else {
+            break;
+        };
+
+        // P1-01: drain the entire queued batch distinguishing Stop vs recoverable Interrupt so
+        // `Interrupt -> Steer` and `Steer -> Interrupt` NEVER drop a queued Steer!
+        // Every exit path uses `try_settle_fast_color_atomic` under the shared `active_runner_tx` lock.
+        match drain_fast_color_commands(&mut cmd_rx) {
+            FastColorCmdDecision::Stopped => {
+                if let FastColorExit::Settled(Some(rt)) = try_settle_fast_color_atomic(
+                    &agent,
+                    &state.active_runner_tx,
+                    &mut cmd_rx,
+                    task_id,
+                    None,
+                    "已取消字体颜色修改",
+                    false,
+                ) {
+                    broadcast_runtime_state_ext(&app, &rt);
+                }
+                return;
+            }
+            FastColorCmdDecision::Steered(new_text) => {
+                goal = new_text;
+                continue;
+            }
+            FastColorCmdDecision::Interrupted => {
+                match try_settle_fast_color_atomic(
+                    &agent,
+                    &state.active_runner_tx,
+                    &mut cmd_rx,
+                    task_id,
+                    None,
+                    "已取消字体颜色修改",
+                    true,
+                ) {
+                    FastColorExit::ContinueSteer(new_text) => {
+                        goal = new_text;
+                        continue;
+                    }
+                    FastColorExit::Settled(rt) => {
+                        if let Some(rt) = rt {
+                            broadcast_runtime_state_ext(&app, &rt);
+                        }
+                        return;
+                    }
+                }
+            }
+            FastColorCmdDecision::Proceed => {}
+        }
+
+        let start_rev = agent.current_revision();
+        if !agent.is_active_task(task_id) {
+            let mut slot = state.active_runner_tx.lock().unwrap();
+            if let Some((tid, _)) = slot.as_ref() {
+                if *tid == task_id {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+
+        let msg = if is_answer_card_visible_ext(&app) {
+            match show_answer_card_ext(&app, &goal, "", Some(&hex), true) {
+                Ok(()) => format!("已将回答框字体颜色改为{label}"),
+                Err(e) => format!("回答框本次已改为{label}，但配置保存失败：{e}"),
+            }
+        } else {
+            match persist_answer_font_color_ext(&app, &hex) {
+                Ok(_) => format!("已将默认回答字体颜色改为{label}"),
+                Err(e) => format!("保存回答字体颜色失败：{e}"),
+            }
+        };
+
+        // P0-A + P1-01: Hold `active_runner_tx` across final command drain, task settlement, and
+        // slot cleanup so no concurrent `submit_task` Steer can slip in between drain and settle!
+        match try_settle_fast_color_atomic(
+            &agent,
+            &state.active_runner_tx,
+            &mut cmd_rx,
+            task_id,
+            Some(start_rev),
+            &msg,
+            true,
+        ) {
+            FastColorExit::ContinueSteer(new_text) => {
+                goal = new_text;
+                continue;
+            }
+            FastColorExit::Settled(rt) => {
+                if let Some(rt) = rt {
+                    broadcast_runtime_state_ext(&app, &rt);
+                }
+                return;
+            }
+        }
+    }
 
     // M4.3 + P1-01: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
     // Runs synchronously with zero WebSocket / screen overhead, handles mid-flight Steer/Interrupt/Stop,
@@ -497,6 +1195,14 @@ pub async fn run_task(
 
         loop {
             let expected_rev = agent.current_revision();
+            let wait_label = if is_nl_memory_query(&current_goal) {
+                "正在查找记忆…"
+            } else {
+                "正在梳理记忆…"
+            };
+            if let Some(rt) = agent.set_planner_wait(task_id, Some(wait_label.to_string())) {
+                broadcast_runtime_state_ext(&app, &rt);
+            }
             enum NlWaitOutcome {
                 Done(Option<Result<String, String>>),
                 Steered(String),
@@ -565,6 +1271,9 @@ pub async fn run_task(
                     if agent.is_active_task(task_id) && agent.current_revision() == expected_rev {
                         match outcome {
                             Some(Ok(msg)) => {
+                                if is_nl_memory_query(&current_goal) {
+                                    let _ = show_answer_card_ext(&app, &current_goal, &msg, None, false);
+                                }
                                 let rt = agent.finish_task(task_id, "completed", &msg);
                                 broadcast_runtime_state_ext(&app, &rt);
                             }
@@ -617,6 +1326,10 @@ pub async fn run_task(
     let mut steer_history = String::new();
     let mut recent_step_summaries: Vec<String> = Vec::new();
     let mut step_num: u32 = 0;
+    // Counts actual physical desktop interactions (Click/Move/Drag/Scroll/TypeText/PressKey),
+    // excluding observation-only primitives (`Wait` / `RequestZoom` / `ConsultPlanner`).
+    // Used to strictly gate the on-screen Answer Card to inquiry/Q&A requests only.
+    let mut executed_physical_steps: u32 = 0;
     let mut total_model_turns: u32 = 0;
     let mut planner_consult_count: u32 = 0;
     let mut max_steps: u32 = cfg.max_steps_per_task.max(5);
@@ -702,10 +1415,12 @@ pub async fn run_task(
         );
     }
 
-    let sys_prompt = build_controller_system_prompt_with_memory(
+    let model_identity_block = format_runtime_model_identity(&cfg);
+    let sys_prompt = build_controller_system_prompt_full(
         &goal,
         &steer_history,
         &initial_memory_bundle.prompt_block,
+        &model_identity_block,
     );
     let connected = match open_controller_session(
         &cfg,
@@ -971,6 +1686,48 @@ pub async fn run_task(
                 ],
             };
             if let Some(rt) = agent.pause_with_prompt(task_id, "budget", card) {
+                show_pill_ext(&app, false);
+                broadcast_runtime_state_ext(&app, &rt);
+            }
+        }};
+    }
+
+    // Helper macro: pause with actionable UIPI elevation card (shared by normal + High-Risk paths, P1-01/P1-02)
+    macro_rules! pause_for_uipi_blocked {
+        ($detail:expr) => {{
+            let _ = session.interrupt().await;
+            awaiting_model = false;
+            let card_id = uuid::Uuid::new_v4().to_string();
+            set_active_prompt!(card_id.clone(), PendingInteraction::UipiBlocked);
+            let card = UserPromptCard {
+                id: card_id,
+                kind: "manual".to_string(),
+                title: "目标窗口为管理员权限，普通权限无法点击".to_string(),
+                detail: format!(
+                    "{}。你可以先手动点击后点「已手动操作，继续」，或点击「以管理员重启」后重新执行。",
+                    $detail
+                ),
+                risk_level: "medium".to_string(),
+                options: vec![
+                    UserPromptOption {
+                        id: "stop".to_string(),
+                        label: "停止任务".to_string(),
+                        style: "secondary".to_string(),
+                    },
+                    UserPromptOption {
+                        id: "restart_admin".to_string(),
+                        label: "以管理员重启".to_string(),
+                        style: "secondary".to_string(),
+                    },
+                    UserPromptOption {
+                        id: "continue".to_string(),
+                        label: "已手动操作，继续".to_string(),
+                        style: "primary".to_string(),
+                    },
+                ],
+            };
+            update_subtitle(&app, &cfg, "目标窗口处于管理员权限，等待手动操作或提权重启…");
+            if let Some(rt) = agent.pause_with_prompt(task_id, "manual", card) {
                 show_pill_ext(&app, false);
                 broadcast_runtime_state_ext(&app, &rt);
             }
@@ -1389,6 +2146,32 @@ pub async fn run_task(
                             final_outcome = "stopped";
                             break 'main_loop;
                         }
+                        // P1-01: ONLY PendingInteraction::UipiBlocked + active task + matching revision
+                        // may trigger `restart_admin`; model-supplied `AskUser` options NEVER enter here!
+                        if is_authorized_admin_restart_choice(&interaction, &choice) {
+                            if !agent.is_active_task(task_id)
+                                || agent.current_revision() != resolved_revision
+                            {
+                                continue;
+                            }
+                            match privilege::restart_as_admin() {
+                                Ok(()) => {
+                                    let rt = agent.emergency_stop("正在以管理员身份重启 LiteSkydive");
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                    app.exit(0);
+                                    external_failure_cause = ExternalFailureCause::UipiBlocked;
+                                    final_outcome = "stopped";
+                                    break 'main_loop;
+                                }
+                                Err(e) => {
+                                    let rt = agent.fail_task(task_id, &format!("请求管理员重启失败: {e}"));
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                    external_failure_cause = ExternalFailureCause::UipiBlocked;
+                                    final_outcome = "failed";
+                                    break 'main_loop;
+                                }
+                            }
+                        }
 
                         // P1-01: if WS disconnected while paused, handle approval/grant then rebuild cleanly once
                         if disconnected_while_paused {
@@ -1628,6 +2411,13 @@ pub async fn run_task(
                                                 );
                                             });
 
+                                        // P1-03: hide any open Answer Card before physical desktop input so it can never
+                                        // physically intercept clicks or block WindowFromPoint underneath.
+                                        if is_answer_card_visible_ext(&app) {
+                                            hide_answer_card_for_action_ext(&app);
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                        }
+
                                         let outcome = execute_primitive(
                                             &hr.action,
                                             resolved_revision,
@@ -1650,8 +2440,26 @@ pub async fn run_task(
                                             continue;
                                         }
 
+                                        // P1-02: if High-Risk approved execution hit Windows UIPI, pair the
+                                        // blocked_uipi receipt cleanly and pause with the elevation card instead
+                                        // of sending a contradictory "approved & executed" note!
+                                        if outcome.receipt.code == "blocked_uipi" {
+                                            external_failure_cause = ExternalFailureCause::UipiBlocked;
+                                            flush_unanswered_outputs!();
+                                            let _ = session
+                                                .deliver_tool_outputs_only(vec![ToolResultPayload {
+                                                    call_id: hr.call_id,
+                                                    receipt_json: serde_json::to_string(&outcome.receipt)
+                                                        .unwrap_or_default(),
+                                                }])
+                                                .await;
+                                            pause_for_uipi_blocked!(outcome.receipt.detail);
+                                            continue;
+                                        }
+
                                         hot_stream.mark_action_burst();
                                         update_terminal_buffer(&hr.action, &mut terminal_input_buf, &mut last_terminal_hwnd);
+                                        executed_physical_steps += 1;
                                         last_action_screen_changed = outcome.receipt.screen_changed;
                                         last_action_settled = outcome.settled;
                                         last_action_ok = outcome.receipt.ok;
@@ -1883,16 +2691,21 @@ pub async fn run_task(
                                     }
                                 }
                             }
-                            PendingInteraction::ManualPause => {
+                            PendingInteraction::ManualPause | PendingInteraction::UipiBlocked => {
                                 flush_unanswered_outputs!();
                                 tokio::time::sleep(Duration::from_millis(80)).await;
+                                let resume_prompt = if matches!(interaction, PendingInteraction::UipiBlocked) {
+                                    "用户已手动操作管理员窗口并选择继续：请观察最新桌面画面，判断目标是否已达成或继续下一步。".to_string()
+                                } else {
+                                    "继续执行原任务：请观察最新桌面画面，调用下一个工具。".to_string()
+                                };
                                 match capture_safe_jpeg_bytes(&cfg, &agent, allow_privacy_once.load(Ordering::Acquire), task_id).await {
                                     Ok(jpg) => {
                                         let b64 = BASE64.encode(&jpg);
                                         let _ = session.push_frame(b64, true).await;
                                         let turn = alloc_turn!();
                                         let _ = session.send_user_text(
-                                            "继续执行原任务：请观察最新桌面画面，调用下一个工具。".to_string(),
+                                            resume_prompt,
                                             true,
                                             turn,
                                         ).await;
@@ -2369,12 +3182,40 @@ pub async fn run_task(
                             }
 
                             // ---- Action::Finish (with Conditional Completion Verification, P0-05) ----
-                            if let Action::Finish { status, summary } = &call.action {
+                            if let Action::Finish {
+                                status,
+                                summary,
+                                display_mode,
+                                font_color,
+                                keep_content,
+                            } = &call.action
+                            {
                                 let status = status.clone();
                                 let summary = summary.clone();
+                                let display_mode = display_mode.clone();
+                                let font_color = font_color.clone();
+                                let keep_content = *keep_content;
+
+                                // P0-01: strictly decouple Answer Card display from Completion Verification.
+                                // Multi-step tasks (`executed_physical_steps > 0`) and previously rejected
+                                // tasks (`verify_reject_count > 0`) NEVER bypass Verifier via `keep_content`
+                                // or `display_mode="card"`.
+                                let answer_visible_now = is_answer_card_visible_ext(&app);
+                                let finish_policy = classify_finish_policy(
+                                    &status,
+                                    executed_physical_steps,
+                                    verify_reject_count,
+                                    !steer_history.trim().is_empty(),
+                                    display_mode.as_deref(),
+                                    font_color.as_deref(),
+                                    keep_content,
+                                    &goal,
+                                    answer_visible_now,
+                                );
 
                                 // P0-05 (DESIGN.md §4.2): after 2 failed verifications, 3rd finish claim MUST ask user!
                                 if status == "completed"
+                                    && !finish_policy.skip_verify
                                     && cfg.planner_enabled
                                     && verify_reject_count >= MAX_VERIFY_REJECTS
                                 {
@@ -2393,19 +3234,33 @@ pub async fn run_task(
                                     break;
                                 }
 
-                                let need_verify = should_verify_completion(
-                                    &status,
-                                    step_num,
-                                    privacy_touched,
-                                    last_action_screen_changed,
-                                    last_action_settled,
-                                    last_action_ok,
-                                    cfg.planner_enabled,
-                                    verify_reject_count,
-                                );
+                                let need_verify = if finish_policy.skip_verify {
+                                    // Pure zero-step inquiry or trusted recolor never mutates the desktop,
+                                    // so skip the 7s desktop-diff Verifier for instant display.
+                                    false
+                                } else {
+                                    should_verify_completion(
+                                        &status,
+                                        step_num,
+                                        privacy_touched,
+                                        last_action_screen_changed,
+                                        last_action_settled,
+                                        last_action_ok,
+                                        cfg.planner_enabled,
+                                        verify_reject_count,
+                                    )
+                                };
 
                                 if !need_verify {
                                     final_outcome = if status == "blocked" { "blocked" } else { "completed" };
+                                    let guarded_summary = guard_unapplied_font_color_summary(
+                                        final_outcome,
+                                        &goal,
+                                        &summary,
+                                        finish_policy.open_answer_card,
+                                        font_color.as_deref(),
+                                        true,
+                                    );
                                     trace.record_step(
                                         step_num + 1,
                                         expected_rev,
@@ -2415,7 +3270,7 @@ pub async fn run_task(
                                         ToolReceipt {
                                             ok: true,
                                             code: final_outcome.to_string(),
-                                            detail: summary.clone(),
+                                            detail: guarded_summary.clone(),
                                             latency_ms: 0,
                                             screen_changed: false,
                                         },
@@ -2428,8 +3283,29 @@ pub async fn run_task(
                                     if !tool_results.is_empty() {
                                         let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                     }
-                                    let rt = agent.finish_task(task_id, final_outcome, &summary);
-                                    final_summary_text = summary.clone();
+                                    let mut persist_warn: Option<String> = None;
+                                    if finish_policy.open_answer_card {
+                                        if let Err(e) = show_answer_card_ext(
+                                            &app,
+                                            &goal,
+                                            &summary,
+                                            font_color.as_deref(),
+                                            finish_policy.preserve_existing_content,
+                                        ) {
+                                            persist_warn = Some(e);
+                                        }
+                                    }
+                                    let pill_status = if let Some(w) = persist_warn {
+                                        format!("已更新显示（但颜色配置保存失败：{w}）")
+                                    } else if finish_policy.open_answer_card
+                                        && !finish_policy.preserve_existing_content
+                                    {
+                                        "已在屏幕显示回答".to_string()
+                                    } else {
+                                        guarded_summary.clone()
+                                    };
+                                    let rt = agent.finish_task(task_id, final_outcome, &pill_status);
+                                    final_summary_text = guarded_summary;
                                     broadcast_runtime_state_ext(&app, &rt);
                                     break 'main_loop;
                                 }
@@ -2591,11 +3467,14 @@ pub async fn run_task(
                                     last_verify_reject_reason.as_deref(),
                                 ) {
                                     VerifyDecision::Accept { verified } => {
-                                        let final_summary = if verified {
-                                            summary.clone()
-                                        } else {
-                                            format!("{summary}（复核服务暂不可用，按主控结果结束，请核对）")
-                                        };
+                                        let final_summary = guard_unapplied_font_color_summary(
+                                            "completed",
+                                            &goal,
+                                            &summary,
+                                            false,
+                                            font_color.as_deref(),
+                                            verified,
+                                        );
                                         final_outcome = "completed";
                                         trace.record_step(
                                             step_num + 1,
@@ -2619,7 +3498,27 @@ pub async fn run_task(
                                         if !tool_results.is_empty() {
                                             let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                         }
-                                        let rt = agent.finish_task(task_id, final_outcome, &final_summary);
+                                        // If a zero-step verified Q&A returned display_mode="card" after verification,
+                                        // still display it on the Answer Card (never applying untrusted font_color here).
+                                        let show_verified_card = executed_physical_steps == 0
+                                            && verified
+                                            && display_mode.as_deref() == Some("card")
+                                            && !looks_like_unparsed_recolor_attempt(&goal);
+                                        if show_verified_card {
+                                            let _ = show_answer_card_ext(
+                                                &app,
+                                                &goal,
+                                                &final_summary,
+                                                None,
+                                                false,
+                                            );
+                                        }
+                                        let pill_status = if show_verified_card {
+                                            "已在屏幕显示回答".to_string()
+                                        } else {
+                                            final_summary.clone()
+                                        };
+                                        let rt = agent.finish_task(task_id, final_outcome, &pill_status);
                                         final_summary_text = final_summary.clone();
                                         broadcast_runtime_state_ext(&app, &rt);
                                         break 'main_loop;
@@ -3108,6 +4007,22 @@ pub async fn run_task(
                                     );
                                 });
 
+                            // P1-03: before physical desktop manipulation, hide any open Answer Card
+                            // (preserving its content in memory) so it never intercepts clicks or WindowFromPoint.
+                            if matches!(
+                                call.action,
+                                Action::Click { .. }
+                                    | Action::Move { .. }
+                                    | Action::Drag { .. }
+                                    | Action::Scroll { .. }
+                                    | Action::TypeText { .. }
+                                    | Action::PressKey { .. }
+                            ) && is_answer_card_visible_ext(&app)
+                            {
+                                hide_answer_card_for_action_ext(&app);
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+
                             let outcome = execute_primitive(
                                 &call.action,
                                 expected_rev,
@@ -3137,7 +4052,8 @@ pub async fn run_task(
                             hot_stream.mark_action_burst();
                             update_terminal_buffer(&call.action, &mut terminal_input_buf, &mut last_terminal_hwnd);
 
-                            if outcome.receipt.code == "blocked_uipi" {
+                            let is_uipi_blocked = outcome.receipt.code == "blocked_uipi";
+                            if is_uipi_blocked {
                                 external_failure_cause = ExternalFailureCause::UipiBlocked;
                             }
 
@@ -3189,6 +4105,7 @@ pub async fn run_task(
                             }
 
                             if !matches!(call.action, Action::Wait { .. } | Action::RequestZoom { .. }) {
+                                executed_physical_steps += 1;
                                 last_action_screen_changed = outcome.receipt.screen_changed;
                                 last_action_settled = outcome.settled;
                                 last_action_ok = outcome.receipt.ok;
@@ -3244,6 +4161,22 @@ pub async fn run_task(
                                 call_id: call.call_id,
                                 receipt_json: serde_json::to_string(&outcome.receipt).unwrap_or_default(),
                             });
+
+                            if is_uipi_blocked {
+                                // Deliver the blocked_uipi tool receipt cleanly so function-call
+                                // history stays paired, then pause with the dedicated UipiBlocked card.
+                                for rem in calls_iter {
+                                    unanswered_call_ids.push(rem.call_id);
+                                }
+                                if !tool_results.is_empty() {
+                                    let _ = session
+                                        .deliver_tool_outputs_only(std::mem::take(&mut tool_results))
+                                        .await;
+                                }
+                                pause_for_uipi_blocked!(outcome.receipt.detail);
+                                aborted_batch = true;
+                                break;
+                            }
 
                             last_roi_b64 = outcome.roi_image_b64;
                             last_post_action_jpg = outcome.frame_after_jpeg;
@@ -3881,8 +4814,15 @@ pub async fn run_task(
         dirty_signals.push("demoted".to_string());
     }
     let learning_eligible = !privacy_touched;
+    // P1-01: only attach trace_slug to dirty_apps when trace recording is enabled on disk,
+    // so non-persisted runs never plant phantom trace IDs that block dirty-app cleanup.
+    let persisted_trace_id = if cfg.trace_recording_enabled {
+        task_slug.as_str()
+    } else {
+        ""
+    };
     memory::record_task_end_and_dirty_signals(
-        &task_slug,
+        persisted_trace_id,
         &involved_apps_vec,
         &dirty_signals,
         any_demoted || !session_bypassed_ids.is_empty(),
@@ -4216,10 +5156,12 @@ async fn rebuild_clean_session(
     }
 
     let recalled = load_and_recall_tier1(goal, bypassed_ids);
-    let fresh_prompt = build_controller_system_prompt_with_memory(
+    let model_identity_block = format_runtime_model_identity(cfg);
+    let fresh_prompt = build_controller_system_prompt_full(
         goal,
         progress_notes,
         &recalled.prompt_block,
+        &model_identity_block,
     );
     let new_conn = open_controller_session(cfg, fresh_prompt, Some(agent.privacy_shield_flag()))
         .await
@@ -4454,5 +5396,414 @@ mod tests {
         });
         settle_replaced_prompt(replaced, &mut unanswered);
         assert_eq!(unanswered, vec!["call_ask_1".to_string()]);
+    }
+
+    #[test]
+    fn pure_answer_color_command_matches_only_safe_color_changes() {
+        assert_eq!(
+            parse_pure_answer_color_command("把字体改成白色", true).map(|(h, _)| h),
+            Some("#ffffff".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("换成蓝色字体", true).map(|(h, _)| h),
+            Some("#2563eb".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("回答框字体改回默认", false).map(|(h, _)| h),
+            Some("#0f172a".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("把字色改成 #10B981", true).map(|(h, _)| h),
+            Some("#10b981".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("把字改成红色", true).map(|(h, _)| h),
+            Some("#dc2626".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("修改回答字体的颜色为绿色", false).map(|(h, _)| h),
+            Some("#16a34a".to_string())
+        );
+        // Outer boundary quote/bracket typo tolerance (without relaxing inner grammar!)
+        assert_eq!(
+            parse_pure_answer_color_command("「把字色改成 #10B981", true).map(|(h, _)| h),
+            Some("#10b981".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("「把字色改成 #10B981」", true).map(|(h, _)| h),
+            Some("#10b981".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("“把字体改成白色”", true).map(|(h, _)| h),
+            Some("#ffffff".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("把字体改成蓝色。", true).map(|(h, _)| h),
+            Some("#2563eb".to_string())
+        );
+        // Guard against false "color changed" summary when engineering did not apply font_color
+        assert!(guard_unapplied_font_color_summary(
+            "completed",
+            "把回答框字色弄成薄荷绿",
+            "已把回答框字体改成绿色",
+            false,
+            Some("#10b981"),
+            true,
+        )
+        .contains("未能确认改色指令"));
+        assert_eq!(
+            guard_unapplied_font_color_summary(
+                "completed",
+                "把字体改成绿色",
+                "已改为绿色",
+                true,
+                Some("#10b981"),
+                true,
+            ),
+            "已改为绿色"
+        );
+        assert_eq!(
+            guard_unapplied_font_color_summary("completed", "随便问问", "回答内容", false, None, true),
+            "回答内容"
+        );
+        // When card is closed, generic "把字体改成白色" must NOT fire (could be Word/PPT!)
+        assert!(parse_pure_answer_color_command("把字体改成白色", false).is_none());
+
+        // P1-04 / P1-A: real desktop formatting / selection / positional / compound actions MUST NOT hit fast-path
+        assert!(parse_pure_answer_color_command("把第一行字体改成红色", true).is_none());
+        assert!(parse_pure_answer_color_command("把第二页字体改成蓝色", true).is_none());
+        assert!(parse_pure_answer_color_command("把当前字体改成绿色", true).is_none());
+        assert!(parse_pure_answer_color_command("把字体改成红色再加粗", true).is_none());
+        assert!(parse_pure_answer_color_command("把选中的文字改成红色", true).is_none());
+        assert!(parse_pure_answer_color_command("把这一段字体改成蓝色", true).is_none());
+        assert!(parse_pure_answer_color_command("把幻灯片文字设为白色", true).is_none());
+        assert!(parse_pure_answer_color_command("把 WPS 里的字体改成绿色", true).is_none());
+        assert!(parse_pure_answer_color_command("用红色字体解释一下这个报错是什么", true).is_none());
+        assert!(parse_pure_answer_color_command("在 Word 里把标题字体改成蓝色", true).is_none());
+        assert!(parse_pure_answer_color_command("打开计算器算 128 乘以 36", true).is_none());
+    }
+
+    #[test]
+    fn finish_policy_never_bypasses_verifier_for_multistep_or_rejected_tasks() {
+        // P0-01 case 1: multi-step task with keep_content=true MUST NOT skip verification or open card
+        let p_multi = classify_finish_policy(
+            "completed",
+            3,
+            0,
+            false,
+            Some("card"),
+            None,
+            true,
+            "打开记事本写一段介绍",
+            true,
+        );
+        assert!(!p_multi.skip_verify);
+        assert!(!p_multi.open_answer_card);
+
+        // P0-01 case 2: after 2 verification rejects, display_mode="card" / keep_content=true MUST NOT bypass human confirmation
+        let p_rejected = classify_finish_policy(
+            "completed",
+            0,
+            2,
+            false,
+            Some("card"),
+            None,
+            true,
+            "解释这个报错是什么意思？",
+            false,
+        );
+        assert!(!p_rejected.skip_verify);
+        assert!(!p_rejected.open_answer_card);
+
+        // P0-B + P1-02 cases: zero-step desktop action / chained-action commands MUST NOT skip Verifier
+        for action_goal in [
+            "打开记事本并保存文件",
+            "帮我打开计算器好吗？",
+            "帮我看一下并关闭这个报错窗口",
+            "打开浏览器搜索什么是 Rust",
+            "把这段文字翻译后保存到记事本",
+            "帮我看看并勾选这个选项",
+            "帮我看看并清空回收站",
+            "帮我看看并卸载这个软件",
+            "把这段文字翻译后替换原文",
+            "帮我启动桌面上的游戏",
+            "如果看到弹窗就帮我关闭它",
+            "请帮我启动游戏然后回答一下流程是什么",
+        ] {
+            let p = classify_finish_policy(
+                "completed",
+                0,
+                0,
+                false,
+                Some("card"),
+                None,
+                false,
+                action_goal,
+                false,
+            );
+            assert!(!p.skip_verify, "goal `{action_goal}` must NOT skip Verifier");
+            assert!(!p.open_answer_card, "goal `{action_goal}` must NOT open card");
+        }
+
+        // Genuine hypothetical / procedural / explicit-answer questions DO open Answer Card!
+        for inquiry_goal in [
+            "屏幕上这个报错是什么意思？",
+            "如果让你启动游戏，流程是什么",
+            "回答一下，如果让你启动一款游戏，流程是什么",
+            "使用回答框回答刚刚的问题",
+            "如何关闭 Windows 自动更新？",
+            "启动游戏一般是什么步骤？",
+        ] {
+            let p = classify_finish_policy(
+                "completed",
+                0,
+                0,
+                false,
+                Some("card"),
+                None,
+                false,
+                inquiry_goal,
+                false,
+            );
+            assert!(p.open_answer_card, "goal `{inquiry_goal}` should open Answer Card");
+            assert!(p.skip_verify, "goal `{inquiry_goal}` should skip desktop-diff Verifier");
+        }
+
+        // P0-B case: initial inquiry steered mid-flight into another command MUST NOT keep Verifier exemption
+        let p_steered = classify_finish_policy(
+            "completed",
+            0,
+            0,
+            true,
+            Some("card"),
+            None,
+            false,
+            "屏幕上这个报错是什么意思？",
+            false,
+        );
+        assert!(!p_steered.skip_verify);
+        assert!(!p_steered.open_answer_card);
+
+        // Genuine zero-step inquiry DOES open Answer Card & skip desktop-diff Verifier
+        let p_inquiry = classify_finish_policy(
+            "completed",
+            0,
+            0,
+            false,
+            Some("card"),
+            None,
+            false,
+            "屏幕上这个报错是什么意思？",
+            false,
+        );
+        assert!(p_inquiry.open_answer_card);
+        assert!(p_inquiry.skip_verify);
+        assert!(!p_inquiry.preserve_existing_content);
+    }
+
+    #[test]
+    fn fast_color_revision_change_never_leaves_orphan_active_task() {
+        // P0-A: if Revision bumps during disk save, settle_fast_color_task MUST still finish
+        // the active task so no orphan `active=true` state without a Runner can ever remain!
+        let agent = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == cfg.controller_provider) {
+            p.api_key = "sk-test-dummy".to_string();
+        }
+        let (rt_start, is_new) = agent
+            .submit_or_steer("把字体改成白色".to_string(), &cfg)
+            .unwrap();
+        assert!(is_new);
+        let tid = rt_start.task_id.unwrap();
+        let start_rev = rt_start.revision;
+
+        // Simulate mid-save typing pause / takeover bumping Revision
+        let _ = agent.bump_revision_on_typing(tid, true);
+        assert_ne!(agent.current_revision(), start_rev);
+        assert!(agent.is_active_task(tid));
+
+        let settled = settle_fast_color_task(&agent, tid, start_rev, "已将回答框字体颜色改为白色")
+            .expect("must settle active task even after Revision bump");
+        assert!(!settled.active);
+        assert!(!agent.is_active_task(tid));
+    }
+
+    #[test]
+    fn fast_color_command_drain_preserves_steer_across_interrupt_orderings() {
+        // P1-01: `Interrupt -> Steer` MUST preserve Steer (never break early on Interrupt)
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        tx1.send(RunnerCommand::Interrupt).unwrap();
+        tx1.send(RunnerCommand::Steer("打开计算器".to_string())).unwrap();
+        assert_eq!(
+            drain_fast_color_commands(&mut rx1),
+            FastColorCmdDecision::Steered("打开计算器".to_string())
+        );
+
+        // `Steer -> Interrupt` MUST also preserve Steer
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        tx2.send(RunnerCommand::Steer("换成蓝色字体".to_string())).unwrap();
+        tx2.send(RunnerCommand::Interrupt).unwrap();
+        assert_eq!(
+            drain_fast_color_commands(&mut rx2),
+            FastColorCmdDecision::Steered("换成蓝色字体".to_string())
+        );
+
+        // Unrecoverable `Stop` always wins over Steer / Interrupt
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        tx3.send(RunnerCommand::Steer("打开记事本".to_string())).unwrap();
+        tx3.send(RunnerCommand::Stop).unwrap();
+        assert_eq!(drain_fast_color_commands(&mut rx3), FastColorCmdDecision::Stopped);
+    }
+
+    #[test]
+    fn fast_color_interrupted_atomic_settle_rescues_late_steer() {
+        // P1-01: directly exercises the production `try_settle_fast_color_atomic` used by
+        // `FastColorCmdDecision::Interrupted`: if a Steer arrives after initial Interrupt drain
+        // and before acquiring `active_runner_tx`, it MUST be rescued instead of dropped!
+        let agent = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == cfg.controller_provider)
+        {
+            p.api_key = "sk-test-dummy".to_string();
+        }
+        let (rt, _) = agent
+            .submit_or_steer("把字体改成白色".to_string(), &cfg)
+            .unwrap();
+        let tid = rt.task_id.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let slot = Mutex::new(Some((tid, tx.clone())));
+
+        // 1. Initial drain sees only Interrupt -> enters Interrupted exit branch
+        tx.send(RunnerCommand::Interrupt).unwrap();
+        assert_eq!(
+            drain_fast_color_commands(&mut rx),
+            FastColorCmdDecision::Interrupted
+        );
+
+        // 2. Before Runner acquires `active_runner_tx`, submit thread sends Steer!
+        tx.send(RunnerCommand::Steer("打开计算器".to_string())).unwrap();
+
+        // 3. Interrupted branch's `try_settle_fast_color_atomic(..., allow_steer_rescue=true)`
+        // MUST rescue the Steer and keep the task & runner slot alive!
+        match try_settle_fast_color_atomic(
+            &agent,
+            &slot,
+            &mut rx,
+            tid,
+            None,
+            "已取消字体颜色修改",
+            true,
+        ) {
+            FastColorExit::ContinueSteer(text) => assert_eq!(text, "打开计算器"),
+            FastColorExit::Settled(_) => panic!("late Steer arrived before lock must be rescued"),
+        }
+        assert!(agent.is_active_task(tid));
+        assert!(slot.lock().unwrap().is_some());
+
+        // 4. When no Steer is queued, Interrupted settles task & clears slot atomically!
+        match try_settle_fast_color_atomic(
+            &agent,
+            &slot,
+            &mut rx,
+            tid,
+            None,
+            "已取消字体颜色修改",
+            true,
+        ) {
+            FastColorExit::Settled(Some(final_rt)) => assert!(!final_rt.active),
+            other => panic!("expected atomic settlement when queue empty, got {other:?}"),
+        }
+        assert!(!agent.is_active_task(tid));
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn only_uipi_blocked_interaction_authorizes_restart_admin_choice() {
+        // P1-01: model-supplied AskUser option named "restart_admin" must NEVER trigger admin restart
+        let ask = PendingInteraction::AskUser {
+            call_id: "call_1".to_string(),
+        };
+        assert!(!is_authorized_admin_restart_choice(&ask, "restart_admin"));
+        assert!(!is_authorized_admin_restart_choice(
+            &PendingInteraction::ManualPause,
+            "restart_admin"
+        ));
+        assert!(is_authorized_admin_restart_choice(
+            &PendingInteraction::UipiBlocked,
+            "restart_admin"
+        ));
+        assert!(!is_authorized_admin_restart_choice(
+            &PendingInteraction::UipiBlocked,
+            "continue"
+        ));
+    }
+
+    #[test]
+    fn inquiry_and_memory_query_classifiers_distinguish_questions_from_actions() {
+        assert!(looks_like_inquiry_goal("这个报错是什么意思？"));
+        assert!(looks_like_inquiry_goal("帮我解释一下屏幕上的这段代码"));
+        assert!(!looks_like_inquiry_goal("打开计算器算 128 乘以 36"));
+
+        assert!(is_nl_memory_query("你记得我平时用什么浏览器吗？"));
+        assert!(is_nl_memory_query("我有哪些偏好"));
+        assert!(!is_nl_memory_query("记住，以后默认使用 Chrome"));
+        assert!(!is_nl_memory_query("忘掉我之前说的默认保存位置"));
+    }
+
+    #[test]
+    fn guard_unapplied_font_color_preserves_blocked_and_unverified_feedback() {
+        // R08-1: status == "blocked" MUST preserve login/handoff prompt verbatim
+        let blocked = guard_unapplied_font_color_summary(
+            "blocked",
+            "帮我登录公司邮箱",
+            "需要你亲自输入账号密码完成登录",
+            false,
+            Some("#ffffff"),
+            true,
+        );
+        assert_eq!(blocked, "需要你亲自输入账号密码完成登录");
+
+        // R08-2: desktop formatting task (like Word font color) + unverified warning MUST keep
+        // BOTH original summary AND unverified warning (never overwritten by Answer Card guidance!)
+        let word_task = guard_unapplied_font_color_summary(
+            "completed",
+            "把 Word 第一段字体改成绿色",
+            "已将第一段字体修改为绿色",
+            false,
+            Some("#10b981"),
+            false,
+        );
+        assert!(word_task.contains("已将第一段字体修改为绿色"));
+        assert!(word_task.contains("复核服务暂不可用"));
+        assert!(word_task.contains("未应用附加字体颜色变更"));
+        assert!(!word_task.contains("未能确认改色指令"));
+
+        // R08-3: explicit Answer-Card unparsed recolor attempt replaces false "已改色" with honest
+        // guidance AND STILL preserves unverified warning when verified == false!
+        let unparsed_recolor = guard_unapplied_font_color_summary(
+            "completed",
+            "把那个回答框的字色弄绿一点",
+            "已把回答框字体改成绿色",
+            false,
+            Some("#10b981"),
+            false,
+        );
+        assert!(unparsed_recolor.contains("未能确认改色指令"));
+        assert!(unparsed_recolor.contains("复核服务暂不可用"));
+        assert!(!unparsed_recolor.contains("已把回答框字体改成绿色"));
+
+        // R08-4: when color WAS actually applied, base summary stays untouched
+        let applied = guard_unapplied_font_color_summary(
+            "completed",
+            "把字体改成白色",
+            "已将回答框字体改成白色",
+            true,
+            Some("#ffffff"),
+            true,
+        );
+        assert_eq!(applied, "已将回答框字体改成白色");
     }
 }

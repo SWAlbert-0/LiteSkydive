@@ -377,18 +377,22 @@ where
 }
 
 /// Smoothly drags from `(from_px, from_py)` to `(to_px, to_py)` using multi-step interpolation.
+/// Invokes `before_mouse_down` AFTER reaching `(from_px, from_py)` and BEFORE sending `LEFTDOWN`
+/// so any privacy/UIPI window appearing during origin approach aborts with zero mouse press (P0-C).
 /// Always releases left mouse button even if cancelled mid-drag so mouse state never gets stuck.
 #[cfg(windows)]
-pub fn drag_mouse_smooth<F>(
+pub fn drag_mouse_smooth<F, G>(
     monitor: &MonitorInfo,
     from_px: i32,
     from_py: i32,
     to_px: i32,
     to_py: i32,
     is_cancelled: F,
+    before_mouse_down: G,
 ) -> Result<CursorTrail, String>
 where
     F: Fn() -> bool,
+    G: Fn() -> Result<(), String>,
 {
     use std::mem::size_of;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -398,6 +402,12 @@ where
 
     // 1. Move smoothly to drag origin
     move_mouse_smooth(monitor, from_px, from_py, Some(130), &is_cancelled)?;
+    if is_cancelled() {
+        return Err("动作已取消".to_string());
+    }
+    // P0-C: Re-verify target windows right before MouseDown (after 130ms move to origin)
+    before_mouse_down()?;
+    // P0-01: Re-check cancellation AFTER safety callback right before MouseDown injection!
     if is_cancelled() {
         return Err("动作已取消".to_string());
     }
@@ -486,17 +496,20 @@ where
 }
 
 #[cfg(not(windows))]
-pub fn drag_mouse_smooth<F>(
+pub fn drag_mouse_smooth<F, G>(
     monitor: &MonitorInfo,
     from_px: i32,
     from_py: i32,
     to_px: i32,
     to_py: i32,
     _is_cancelled: F,
+    before_mouse_down: G,
 ) -> Result<CursorTrail, String>
 where
     F: Fn() -> bool,
+    G: Fn() -> Result<(), String>,
 {
+    before_mouse_down()?;
     Ok(CursorTrail {
         id: TRAIL_ID_SEQ.fetch_add(1, Ordering::Relaxed),
         from_x: (from_px - monitor.x) as f64,
@@ -939,6 +952,65 @@ mod tests {
     #[test]
     fn click_mouse_aborts_immediately_before_mousedown_when_cancelled() {
         let err = click_mouse("left", 3, None, || true).unwrap_err();
+        assert_eq!(err, "动作已取消");
+    }
+
+    #[test]
+    fn drag_mouse_smooth_aborts_before_mousedown_on_privacy_recheck() {
+        // P0-C: if target becomes a privacy window during approach to drag origin,
+        // `before_mouse_down` MUST abort with the privacy error BEFORE sending LEFTDOWN.
+        let m = crate::platform::capture::resolve_monitor("primary").unwrap_or(MonitorInfo {
+            index: 0,
+            name: "PRIMARY".to_string(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let (cx, cy) = get_cursor_pos();
+        let err = drag_mouse_smooth(
+            &m,
+            cx,
+            cy,
+            cx + 40,
+            cy + 40,
+            || false,
+            || Err("PRIVACY_HIT:1password".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "PRIVACY_HIT:1password");
+    }
+
+    #[test]
+    fn drag_mouse_smooth_aborts_if_cancelled_during_safety_callback() {
+        // P0-01: if emergency stop / takeover occurs while `before_mouse_down` is querying
+        // windows and the callback returns `Ok(())`, drag MUST still abort before LEFTDOWN.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let m = crate::platform::capture::resolve_monitor("primary").unwrap_or(MonitorInfo {
+            index: 0,
+            name: "PRIMARY".to_string(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let (cx, cy) = get_cursor_pos();
+        let cancelled = AtomicBool::new(false);
+        let err = drag_mouse_smooth(
+            &m,
+            cx,
+            cy,
+            cx + 40,
+            cy + 40,
+            || cancelled.load(Ordering::Acquire),
+            || {
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap_err();
         assert_eq!(err, "动作已取消");
     }
 

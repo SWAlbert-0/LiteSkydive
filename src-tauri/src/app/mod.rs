@@ -1,6 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -25,6 +26,30 @@ use crate::platform::privilege;
 use crate::platform::window;
 use crate::telemetry::{self, UsageStatsSnapshot};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerCardPayload {
+    pub visible: bool,
+    pub title: String,
+    pub content: String,
+    pub font_color: String,
+    pub bg_mode: String,
+    pub updated_at: u64,
+}
+
+impl AnswerCardPayload {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            visible: false,
+            title: String::new(),
+            content: String::new(),
+            font_color: cfg.answer_font_color.clone(),
+            bg_mode: cfg.answer_bg_mode.clone(),
+            updated_at: 0,
+        }
+    }
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub agent: Arc<AgentController>,
@@ -36,6 +61,8 @@ pub struct AppState {
     pub last_broadcast_revision: AtomicU64,
     pub active_runner_tx: Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
     pub privacy_tray_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    pub answer_card: Mutex<AnswerCardPayload>,
+    pub answer_positioned: AtomicBool,
 }
 
 fn send_runner_cmd(state: &AppState, cmd: RunnerCommand) {
@@ -73,6 +100,178 @@ pub fn hide_overlay_ext(app: &AppHandle, cfg: &AppConfig) {
 pub fn hide_overlay_if_gen_ext(app: &AppHandle, cfg: &AppConfig, expected_gen: u64) {
     let state = app.state::<AppState>();
     hide_overlay_if_generation(app, &state, cfg, expected_gen);
+}
+
+pub fn is_answer_card_visible_ext(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let visible = state.answer_card.lock().unwrap().visible;
+    visible
+}
+
+/// Temporarily hides the Answer Card window right before executing physical desktop actions
+/// (P1-03) so a capture-excluded Answer Card can never physically intercept mouse clicks or
+/// `WindowFromPoint`, while preserving its last displayed text & settings in memory.
+pub fn hide_answer_card_for_action_ext(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        if !card.visible {
+            return;
+        }
+        card.visible = false;
+        card.clone()
+    };
+    if let Some(ans) = app.get_webview_window("answer") {
+        if let Some(hwnd) = hwnd_of(&ans) {
+            window::hide_window_native(hwnd);
+        }
+        let _ = ans.hide();
+    }
+    let _ = app.emit_to("answer", "answer-card", &payload);
+}
+
+/// Persists `answer_font_color` to disk FIRST before committing memory state & emitting
+/// `"config-updated"` (P2-03). Returns `Ok(normalized_hex)` on disk commit success.
+pub fn persist_answer_font_color_ext(app: &AppHandle, color_hex: &str) -> Result<String, String> {
+    let sanitized = config::sanitize_answer_color(color_hex)
+        .ok_or_else(|| format!("不支持的颜色格式: {color_hex}"))?;
+    let state = app.state::<AppState>();
+    let updated_cfg = {
+        let mut cfg = state.config.lock().unwrap();
+        if cfg.answer_font_color == sanitized {
+            return Ok(sanitized);
+        }
+        let mut next = cfg.clone();
+        next.answer_font_color = sanitized.clone();
+        config::save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let _ = app.emit("config-updated", &updated_cfg);
+    Ok(sanitized)
+}
+
+/// Shows or updates the ultra-minimal on-screen Answer Card (strictly for inquiry/Q&A
+/// responses or AI-driven font color changes).
+/// - When `font_color_override` is valid, persists it to disk BEFORE committing memory state (P2-03).
+/// - Returns `Err(msg)` ONLY if persistence of a new font color failed (card still renders the color
+///   for this session while caller can surface a non-fatal persistence warning).
+pub fn show_answer_card_ext(
+    app: &AppHandle,
+    title: &str,
+    content: &str,
+    font_color_override: Option<&str>,
+    keep_content: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let sanitized_override = font_color_override.and_then(config::sanitize_answer_color);
+    let mut persist_err: Option<String> = None;
+
+    if let Some(ref color) = sanitized_override {
+        if let Err(e) = persist_answer_font_color_ext(app, color) {
+            tracing::warn!("持久化回答框字体颜色失败: {e}");
+            persist_err = Some(e);
+        }
+    }
+
+    let cfg_snapshot = state.config.lock().unwrap().clone();
+    let effective_color = sanitized_override.unwrap_or_else(|| cfg_snapshot.answer_font_color.clone());
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        let preserve = keep_content && !card.content.trim().is_empty();
+        if !preserve {
+            card.title = title.trim().to_string();
+            card.content = content.trim().to_string();
+        }
+        card.visible = true;
+        card.font_color = effective_color;
+        card.bg_mode = cfg_snapshot.answer_bg_mode.clone();
+        card.updated_at = now_ms;
+        card.clone()
+    };
+
+    if let Some(ans) = app.get_webview_window("answer") {
+        // Position neatly below the floating pill on first show; preserve user's custom drag/resize afterwards.
+        if !state.answer_positioned.swap(true, Ordering::AcqRel) {
+            position_answer_below_pill(app, &ans);
+        }
+        if let Some(hwnd) = hwnd_of(&ans) {
+            let _ = window::set_exclude_from_capture(hwnd, cfg_snapshot.exclude_overlay_from_capture);
+            window::show_window_topmost_no_activate(hwnd);
+        } else {
+            let _ = ans.show();
+        }
+    }
+    tracing::info!(
+        keep_content = keep_content,
+        font_color = %payload.font_color,
+        bg_mode = %payload.bg_mode,
+        content_chars = payload.content.chars().count(),
+        "显示或更新屏幕回答框"
+    );
+    let _ = app.emit_to("answer", "answer-card", &payload);
+    match persist_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn monitor_containing_point(x: i32, y: i32) -> Option<MonitorInfo> {
+    let monitors = capture::list_monitors();
+    monitors
+        .iter()
+        .find(|m| x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height)
+        .cloned()
+        .or_else(|| capture::resolve_monitor("primary").ok())
+}
+
+fn position_answer_below_pill(app: &AppHandle, ans: &tauri::WebviewWindow) {
+    let ans_size = ans
+        .outer_size()
+        .unwrap_or(PhysicalSize::new(440, 220));
+    let ans_w = ans_size.width as i32;
+    let ans_h = ans_size.height as i32;
+
+    let (mut x, mut y, monitor) = if let Some(pill) = app.get_webview_window("pill") {
+        if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+            let cx = pos.x + (size.width as i32) / 2;
+            let cy = pos.y + (size.height as i32) / 2;
+            let m = monitor_containing_point(cx, cy);
+            (cx - ans_w / 2, pos.y + (size.height as i32) + 10, m)
+        } else {
+            let m = capture::resolve_monitor("primary").ok();
+            let (dx, dy) = m
+                .as_ref()
+                .map(|m| (m.x + (m.width - ans_w) / 2, m.y + 96))
+                .unwrap_or((200, 96));
+            (dx, dy, m)
+        }
+    } else {
+        let m = capture::resolve_monitor("primary").ok();
+        let (dx, dy) = m
+            .as_ref()
+            .map(|m| (m.x + (m.width - ans_w) / 2, m.y + 96))
+            .unwrap_or((200, 96));
+        (dx, dy, m)
+    };
+
+    if let Some(work) = capture::work_area_containing_point(x + ans_w / 2, y + ans_h / 2)
+        .or_else(|| monitor.map(|m| m.as_rect()))
+    {
+        let min_x = work.x + 12;
+        let max_x = (work.x + work.width - ans_w - 12).max(min_x);
+        let min_y = work.y + 12;
+        let max_y = (work.y + work.height - ans_h - 12).max(min_y);
+        x = x.clamp(min_x, max_x);
+        y = y.clamp(min_y, max_y);
+    }
+    let _ = ans.set_position(PhysicalPosition::new(x, y));
 }
 
 #[cfg(windows)]
@@ -131,7 +330,7 @@ fn broadcast_runtime_state(app: &AppHandle, state: &AppState, rt: &RuntimeState)
 }
 
 fn apply_window_capture_exclusion(app: &AppHandle, exclude: bool) {
-    for label in ["pill", "overlay"] {
+    for label in ["pill", "overlay", "answer"] {
         if let Some(win) = app.get_webview_window(label) {
             if let Some(hwnd) = hwnd_of(&win) {
                 if let Err(e) = window::set_exclude_from_capture(hwnd, exclude) {
@@ -268,8 +467,9 @@ pub fn get_config(state: State<'_, AppState>) -> AppConfig {
 pub fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    new_config: AppConfig,
+    mut new_config: AppConfig,
 ) -> Result<(), String> {
+    config::normalize_ui_fields(&mut new_config);
     config::save_config(&new_config)?;
     state
         .hooks
@@ -283,7 +483,23 @@ pub fn save_config(
     apply_window_capture_exclusion(&app, new_config.exclude_overlay_from_capture);
     let _ = align_overlay_to_monitor(&app, &new_config.capture_monitor);
 
-    *state.config.lock().unwrap() = new_config;
+    // Sync live Answer Card font color / background mode immediately if open
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let updated_card = {
+        let mut card = state.answer_card.lock().unwrap();
+        card.font_color = new_config.answer_font_color.clone();
+        card.bg_mode = new_config.answer_bg_mode.clone();
+        card.updated_at = now_ms;
+        card.clone()
+    };
+    *state.config.lock().unwrap() = new_config.clone();
+    let _ = app.emit("config-updated", &new_config);
+    if updated_card.visible {
+        let _ = app.emit_to("answer", "answer-card", &updated_card);
+    }
     Ok(())
 }
 
@@ -355,17 +571,182 @@ pub fn start_pill_drag(app: AppHandle) -> Result<(), String> {
     window::start_native_drag(hwnd)
 }
 
-/// Dynamically shrinks/expands the transparent Pill window to fit its exact visible content
-/// (pill only = 58px, pill + step subtitle = 96px, pill + prompt card = 196px) so transparent
-/// regions below the pill NEVER swallow desktop mouse clicks.
+/// Dynamically shrinks/expands the transparent Pill window in both width and height to fit
+/// its exact visible content while preserving horizontal center anchor (clamped inside monitor bounds)
+/// so transparent regions never swallow desktop mouse clicks.
 #[tauri::command]
-pub fn set_pill_height(app: AppHandle, height: u32) -> Result<(), String> {
-    let clamped = height.clamp(54, 240);
+pub fn set_pill_bounds(app: AppHandle, width: u32, height: u32) -> Result<(), String> {
+    let clamped_w = width.clamp(config::PILL_MIN_WIDTH, config::PILL_HARD_MAX_WIDTH + 20);
+    let clamped_h = height.clamp(54, 340);
     if let Some(pill) = app.get_webview_window("pill") {
-        pill.set_size(LogicalSize::new(460.0, clamped as f64))
-            .map_err(|e| format!("调整悬浮条高度失败: {e}"))?;
+        let scale = pill.scale_factor().unwrap_or(1.0);
+        let old_pos = pill.outer_position().ok();
+        let old_size = pill.outer_size().ok();
+        let new_phys_w = (clamped_w as f64 * scale).round() as i32;
+        let new_phys_h = (clamped_h as f64 * scale).round() as i32;
+
+        if let Some(sz) = old_size {
+            if (sz.width as i32 - new_phys_w).abs() <= 1
+                && (sz.height as i32 - new_phys_h).abs() <= 1
+            {
+                return Ok(());
+            }
+        }
+
+        pill.set_size(LogicalSize::new(clamped_w as f64, clamped_h as f64))
+            .map_err(|e| format!("调整悬浮条尺寸失败: {e}"))?;
+
+        if let (Some(pos), Some(sz)) = (old_pos, old_size) {
+            let width_changed = (sz.width as i32 - new_phys_w).abs() > 1;
+            let height_changed = (sz.height as i32 - new_phys_h).abs() > 1;
+            if width_changed || height_changed {
+                let center_x = pos.x + (sz.width as i32) / 2;
+                let center_y = pos.y + (sz.height as i32) / 2;
+                let mut new_x = if width_changed {
+                    center_x - new_phys_w / 2
+                } else {
+                    pos.x
+                };
+                let mut new_y = pos.y;
+                // P2-02: clamp BOTH X and Y against the true Windows `rcWork` work area of the
+                // containing monitor (respecting bottom, top, side, and multi-row taskbars at any DPI)
+                // so expanding to 4 lines or a prompt card shifts into view instead of clipping off-screen.
+                if let Some(work) = capture::work_area_containing_point(center_x, center_y)
+                    .or_else(|| monitor_containing_point(center_x, center_y).map(|m| m.as_rect()))
+                {
+                    let margin = (8.0 * scale).round() as i32;
+                    let min_x = work.x + margin;
+                    let max_x = (work.x + work.width - new_phys_w - margin).max(min_x);
+                    let min_y = work.y + margin;
+                    let max_y = (work.y + work.height - new_phys_h - margin).max(min_y);
+                    new_x = new_x.clamp(min_x, max_x);
+                    new_y = new_y.clamp(min_y, max_y);
+                }
+                if new_x != pos.x || new_y != pos.y {
+                    let _ = pill.set_position(PhysicalPosition::new(new_x, new_y));
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Legacy single-axis height helper (kept for compatibility; preserves current pill width).
+#[tauri::command]
+pub fn set_pill_height(app: AppHandle, height: u32) -> Result<(), String> {
+    let cur_w = app
+        .get_webview_window("pill")
+        .and_then(|p| {
+            let scale = p.scale_factor().ok()?;
+            let sz = p.outer_size().ok()?;
+            Some((sz.width as f64 / scale).round() as u32)
+        })
+        .unwrap_or(config::PILL_MIN_WIDTH);
+    set_pill_bounds(app, cur_w, height)
+}
+
+#[tauri::command]
+pub fn get_answer_card(state: State<'_, AppState>) -> AnswerCardPayload {
+    state.answer_card.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn hide_answer_card(app: AppHandle, state: State<'_, AppState>) {
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        card.visible = false;
+        card.clone()
+    };
+    if let Some(ans) = app.get_webview_window("answer") {
+        if let Some(hwnd) = hwnd_of(&ans) {
+            window::hide_window_native(hwnd);
+        }
+        let _ = ans.hide();
+    }
+    tracing::info!("已关闭屏幕回答框");
+    let _ = app.emit_to("answer", "answer-card", &payload);
+}
+
+#[tauri::command]
+pub fn set_answer_bg_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<AnswerCardPayload, String> {
+    let normalized = config::normalize_answer_bg_mode(&mode);
+    let updated_cfg = {
+        let mut cfg = state.config.lock().unwrap();
+        let mut next = cfg.clone();
+        next.answer_bg_mode = normalized.clone();
+        config::save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let payload = {
+        let mut card = state.answer_card.lock().unwrap();
+        card.bg_mode = normalized;
+        card.clone()
+    };
+    let _ = app.emit("config-updated", &updated_cfg);
+    let _ = app.emit_to("answer", "answer-card", &payload);
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn start_answer_drag(app: AppHandle) -> Result<(), String> {
+    let ans = app
+        .get_webview_window("answer")
+        .ok_or_else(|| "回答框窗口未就绪".to_string())?;
+    let hwnd = hwnd_of(&ans).ok_or_else(|| "无法获取回答框窗口句柄".to_string())?;
+    window::start_native_drag(hwnd)
+}
+
+#[tauri::command]
+pub fn start_answer_resize(app: AppHandle, direction: String) -> Result<(), String> {
+    let ans = app
+        .get_webview_window("answer")
+        .ok_or_else(|| "回答框窗口未就绪".to_string())?;
+    let hwnd = hwnd_of(&ans).ok_or_else(|| "无法获取回答框窗口句柄".to_string())?;
+    window::start_native_resize(hwnd, &direction)
+}
+
+#[tauri::command]
+pub fn notify_theme_changed(app: AppHandle, dark: bool) {
+    let theme = if dark { "dark" } else { "light" };
+    let _ = app.emit_to("answer", "theme-changed", theme);
+    let _ = app.emit_to("pill", "theme-changed", theme);
+}
+
+/// Atomically performs `submit_or_steer` plus channel registration or `Steer` delivery under a
+/// single `active_runner_tx` lock (P1-01) so a fast-path Runner settling its task under the same
+/// lock can NEVER race with and drop an accepted `Steer`.
+fn submit_or_steer_atomic(
+    agent: &AgentController,
+    runner_slot: &Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
+    trimmed: String,
+    cfg: &AppConfig,
+) -> Result<(RuntimeState, Option<(u64, mpsc::UnboundedReceiver<RunnerCommand>)>), String> {
+    let mut slot = runner_slot.lock().unwrap();
+    let (rt, is_new) = agent.submit_or_steer(trimmed.clone(), cfg)?;
+    let new_runner = if is_new {
+        if let Some(tid) = rt.task_id {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
+            if let Some((_, old_tx)) = slot.take() {
+                let _ = old_tx.send(RunnerCommand::Stop);
+            }
+            *slot = Some((tid, cmd_tx));
+            Some((tid, cmd_rx))
+        } else {
+            None
+        }
+    } else {
+        // Send Steer directly via the held lock (never call `send_runner_cmd` which would re-lock).
+        if let Some((_, tx)) = slot.as_ref() {
+            let _ = tx.send(RunnerCommand::Steer(trimmed));
+        }
+        None
+    };
+    Ok((rt, new_runner))
 }
 
 #[tauri::command]
@@ -376,28 +757,16 @@ pub fn submit_task(
 ) -> Result<RuntimeState, String> {
     let cfg = state.config.lock().unwrap().clone();
     let trimmed = task.trim().to_string();
-    let (rt, is_new) = state.agent.submit_or_steer(trimmed.clone(), &cfg)?;
+    let (rt, new_runner) =
+        submit_or_steer_atomic(&state.agent, &state.active_runner_tx, trimmed.clone(), &cfg)?;
     state.hooks.reset_mouse_anchor();
     broadcast_runtime_state(&app, &state, &rt);
 
-    if is_new {
-        if let Some(tid) = rt.task_id {
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
-            {
-                let mut slot = state.active_runner_tx.lock().unwrap();
-                if let Some((_, old_tx)) = slot.take() {
-                    let _ = old_tx.send(RunnerCommand::Stop);
-                }
-                *slot = Some((tid, cmd_tx));
-            }
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                runner::run_task(app_clone, tid, trimmed, cfg, cmd_rx).await;
-            });
-        }
-    } else {
-        // Mid-task steering into the active runner
-        send_runner_cmd(&state, RunnerCommand::Steer(trimmed));
+    if let Some((tid, cmd_rx)) = new_runner {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            runner::run_task(app_clone, tid, trimmed, cfg, cmd_rx).await;
+        });
     }
 
     Ok(rt)
@@ -792,6 +1161,11 @@ pub async fn trigger_memory_organize(app: AppHandle) -> Result<OrganizeResult, S
 }
 
 #[tauri::command]
+pub fn get_memory_organize_status() -> Option<memory::dreaming::OrganizeProgressEvent> {
+    memory::dreaming::current_organize_progress()
+}
+
+#[tauri::command]
 pub fn clear_all_memory() -> Result<(), String> {
     memory::clear_all_memory()
 }
@@ -893,6 +1267,8 @@ pub fn run() {
         last_broadcast_revision: AtomicU64::new(0),
         active_runner_tx: Mutex::new(None),
         privacy_tray_item: Mutex::new(None),
+        answer_card: Mutex::new(AnswerCardPayload::from_config(&cfg)),
+        answer_positioned: AtomicBool::new(false),
     };
 
     let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
@@ -924,6 +1300,11 @@ pub fn run() {
             }
             if let Some(pill) = app.get_webview_window("pill") {
                 if let Some(hwnd) = hwnd_of(&pill) {
+                    window::set_pill_tool_style(hwnd);
+                }
+            }
+            if let Some(ans) = app.get_webview_window("answer") {
+                if let Some(hwnd) = hwnd_of(&ans) {
                     window::set_pill_tool_style(hwnd);
                 }
             }
@@ -1122,6 +1503,10 @@ pub fn run() {
                         let cfg = state.config.lock().unwrap().clone();
                         hide_overlay_internal(app, &state, &cfg);
                     }
+                    "answer" => {
+                        let mut card = state.answer_card.lock().unwrap();
+                        card.visible = false;
+                    }
                     _ => {}
                 }
             }
@@ -1136,6 +1521,13 @@ pub fn run() {
             hide_command_bar,
             start_pill_drag,
             set_pill_height,
+            set_pill_bounds,
+            get_answer_card,
+            hide_answer_card,
+            set_answer_bg_mode,
+            start_answer_drag,
+            start_answer_resize,
+            notify_theme_changed,
             submit_task,
             set_user_typing_pause,
             resume_task,
@@ -1163,6 +1555,7 @@ pub fn run() {
             delete_preference,
             get_memory_overview,
             trigger_memory_organize,
+            get_memory_organize_status,
             list_workflows,
             save_workflow,
             delete_workflow,
@@ -1170,4 +1563,93 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiteSkydive");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_submit_and_fast_settle_never_drop_steer_or_task() {
+        // P1-01 concurrency proof: racing `submit_or_steer_atomic` against fast-path settlement
+        // under the shared `active_runner_tx` mutex must ALWAYS either deliver `Steer` to the
+        // existing runner OR spawn a fresh runner task — zero dropped submissions across 50 races.
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == cfg.controller_provider)
+        {
+            p.api_key = "sk-test-dummy".to_string();
+        }
+
+        for _ in 0..50 {
+            let agent = Arc::new(AgentController::new(false, false));
+            let slot: Arc<Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>> =
+                Arc::new(Mutex::new(None));
+
+            let (rt1, runner1) = submit_or_steer_atomic(
+                &agent,
+                &slot,
+                "把字体改成白色".to_string(),
+                &cfg,
+            )
+            .unwrap();
+            let (tid1, mut rx1) = runner1.expect("first submit must spawn runner 1");
+            assert_eq!(rt1.task_id, Some(tid1));
+
+            let barrier = Arc::new(Barrier::new(2));
+            let a_agent = agent.clone();
+            let a_slot = slot.clone();
+            let a_bar = barrier.clone();
+            let runner_thread = std::thread::spawn(move || -> bool {
+                a_bar.wait();
+                let mut guard = a_slot.lock().unwrap();
+                let mut got_steer = false;
+                while let Ok(cmd) = rx1.try_recv() {
+                    if let RunnerCommand::Steer(ref text) = cmd {
+                        if text == "打开计算器" {
+                            got_steer = true;
+                        }
+                    }
+                }
+                if !got_steer {
+                    if a_agent.is_active_task(tid1) {
+                        let _ = a_agent.finish_task(tid1, "completed", "done");
+                    }
+                    if let Some((tid, _)) = guard.as_ref() {
+                        if *tid == tid1 {
+                            *guard = None;
+                        }
+                    }
+                }
+                got_steer
+            });
+
+            let b_agent = agent.clone();
+            let b_slot = slot.clone();
+            let b_cfg = cfg.clone();
+            let b_bar = barrier.clone();
+            let submit_thread = std::thread::spawn(move || -> bool {
+                b_bar.wait();
+                let (_rt, maybe_new) = submit_or_steer_atomic(
+                    &b_agent,
+                    &b_slot,
+                    "打开计算器".to_string(),
+                    &b_cfg,
+                )
+                .unwrap();
+                maybe_new.is_some()
+            });
+
+            let handled_as_steer = runner_thread.join().unwrap();
+            let spawned_as_new_task = submit_thread.join().unwrap();
+            // Exactly one of the two valid outcomes must occur — NEVER dropped, NEVER duplicated!
+            assert_ne!(
+                handled_as_steer, spawned_as_new_task,
+                "expected exact handoff (steer={handled_as_steer}, new_task={spawned_as_new_task})"
+            );
+        }
+    }
 }

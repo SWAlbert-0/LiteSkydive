@@ -93,6 +93,22 @@ pub fn show_window_topmost_no_activate(hwnd_raw: isize) {
 #[cfg(not(windows))]
 pub fn show_window_topmost_no_activate(_hwnd_raw: isize) {}
 
+/// Hides a window directly via Win32 `ShowWindow(SW_HIDE)` so windows shown via
+/// `show_window_topmost_no_activate` always hide reliably regardless of framework cache.
+#[cfg(windows)]
+pub fn hide_window_native(hwnd_raw: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_window_native(_hwnd_raw: isize) {}
+
 /// Raises the floating Pill window above the Overlay in z-order without stealing focus.
 #[cfg(windows)]
 pub fn raise_pill_topmost(hwnd_raw: isize) {
@@ -152,6 +168,41 @@ pub fn start_native_drag(hwnd_raw: isize) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn start_native_drag(_hwnd_raw: isize) -> Result<(), String> {
+    Ok(())
+}
+
+/// Starts native Win32 edge/corner resizing for frameless transparent windows (e.g. Answer Card).
+#[cfg(windows)]
+pub fn start_native_resize(hwnd_raw: isize, direction: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT, WM_NCLBUTTONDOWN,
+    };
+
+    let hit = match direction.trim().to_ascii_lowercase().as_str() {
+        "n" | "north" | "top" => HTTOP,
+        "s" | "south" | "bottom" => HTBOTTOM,
+        "w" | "west" | "left" => HTLEFT,
+        "e" | "east" | "right" => HTRIGHT,
+        "nw" | "northwest" | "top-left" => HTTOPLEFT,
+        "ne" | "northeast" | "top-right" => HTTOPRIGHT,
+        "sw" | "southwest" | "bottom-left" => HTBOTTOMLEFT,
+        "se" | "southeast" | "bottom-right" => HTBOTTOMRIGHT,
+        other => return Err(format!("不支持的缩放方向: {other}")),
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(hit as usize), LPARAM(0));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn start_native_resize(_hwnd_raw: isize, _direction: &str) -> Result<(), String> {
     Ok(())
 }
 

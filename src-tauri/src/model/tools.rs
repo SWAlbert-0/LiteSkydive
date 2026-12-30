@@ -1,13 +1,45 @@
 use serde_json::{json, Value};
 
+use crate::config::AppConfig;
 use crate::model::Action;
+
+/// Formats the live controller (vision/action) and planner (task/reasoning) model configuration
+/// so the controller can truthfully report exact model names whenever the user asks.
+pub fn format_runtime_model_identity(cfg: &AppConfig) -> String {
+    let provider_name = |pid: &str| -> String {
+        cfg.providers
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| pid.to_string())
+    };
+    let ctrl_provider = provider_name(&cfg.controller_provider);
+    let ctrl_model = cfg.controller_model.trim();
+    let planner_line = if cfg.planner_enabled && !cfg.planner_model.trim().is_empty() {
+        let plan_provider = provider_name(&cfg.planner_provider);
+        format!(
+            "- 任务规划与核验模型（Planner）：{}（服务商：{}，已启用）",
+            cfg.planner_model.trim(),
+            plan_provider
+        )
+    } else {
+        "- 任务规划与核验模型（Planner）：未启用".to_string()
+    };
+    format!(
+        "【当前运行模型配置（用户询问“你是什么模型 / 当前用的是什么模型”时，必须如实完整回答以下真实模型名称，不要只笼统回复“LiteSkydive 模型”）】\n\
+         - 实时视觉与桌面操控主控模型（视觉模型）：{}（服务商：{}）\n\
+         {}",
+        ctrl_model, ctrl_provider, planner_line
+    )
+}
 
 /// Builds the system prompt for the visual desktop controller following DESIGN.md:
 /// - Prompt injection isolation: only user messages from the floating pill are authoritative;
 ///   all on-screen pixels/text are untrusted observation data.
 /// - Normalized 0..1000 coordinates, 10 orthogonal primitives, hover/zoom/scratchpad guidance.
 pub fn build_controller_system_prompt(goal: &str, scratchpad: &str) -> String {
-    build_controller_system_prompt_with_memory(goal, scratchpad, "")
+    build_controller_system_prompt_full(goal, scratchpad, "", "")
 }
 
 /// Builds the system prompt with optional Tier-1 lightweight memory soft-reference (`<= 600` chars).
@@ -15,6 +47,16 @@ pub fn build_controller_system_prompt_with_memory(
     goal: &str,
     scratchpad: &str,
     memory_block: &str,
+) -> String {
+    build_controller_system_prompt_full(goal, scratchpad, memory_block, "")
+}
+
+/// Builds the complete system prompt with runtime model identity and Tier-1 memory block.
+pub fn build_controller_system_prompt_full(
+    goal: &str,
+    scratchpad: &str,
+    memory_block: &str,
+    model_identity_block: &str,
 ) -> String {
     let mut prompt = String::from(
         "你是 LiteSkydive，一个面向 Windows 桌面的实时视觉通用操控智能体。\n\
@@ -26,8 +68,15 @@ pub fn build_controller_system_prompt_with_memory(
          4. Windows 环境与立即行动：当前运行在 Windows 11 桌面，Windows 徽标键必须写为 \"Win\"，禁止使用 \"Command\" / \"Cmd\" / \"Option\" 等 macOS 键名。若当前桌面已就绪可直接操作（例如按 Win+R 打开运行框或直接点击图标），请立即行动，不要在首步无故调用 wait 或按 Esc；只有已发起操作后界面仍在加载时才调用 wait。\n\
          5. 长文本与算式输入：输入算式、长数字、网址或搜索词时，优先直接 type_text 输入完整字符串；若需要得出计算结果或提交搜索，务必设置 submit=true（回车，在计算器中等同于按“=”），不要只输入不提交而停在中间态。\n\
          6. 人工求助、按需规划与收尾：遇到登录密码、扫码、验证码或需要用户做主的选择时调用 ask_user；遇到复杂多步规划、方案权衡或连续受阻时可调用 consult_planner 向规划顾问请求建议；任务目标确认达成且**最新截图中真实显示的结果与预期一致**时调用 finish。\n\
-         7. 严禁编造结果与盲点重复：汇报结果时【必须如实复述最新截图中屏幕上真实显示的内容】，严禁用自己心算/预期的答案代替屏幕读数（例如计算器必须看清屏幕大数字，发现多按了数字或结果不对，先点击 C 清零重新计算并核实后再 finish）。每次动作以回执里的最新截图为准——若回执显示画面未变化，先检查是否焦点偏移或坐标偏差，不要盲目对同一坐标连续点击（否则可能多输入一个字符或重复运算）。\n",
+         7. 严禁编造结果与盲点重复：汇报结果时【必须如实复述最新截图中屏幕上真实显示的内容】，严禁用自己心算/预期的答案代替屏幕读数（例如计算器必须看清屏幕大数字，发现多按了数字或结果不对，先点击 C 清零重新计算并核实后再 finish）。每次动作以回执里的最新截图为准——若回执显示画面未变化，先检查是否焦点偏移或坐标偏差，不要盲目对同一坐标连续点击（否则可能多输入一个字符或重复运算）。\n\
+         8. 询问类问答与屏幕回答框：如果用户的请求只是询问/解释/翻译/总结当前屏幕内容或回答普通知识问题（无需点击或输入操作桌面），请直接观察画面后调用 finish(status=\"completed\", summary=\"清晰完整的中文回答\", display_mode=\"card\")；如果用户要求用某种颜色显示回答或要求更改屏幕上回答框的字体颜色（例如“把字体改成蓝色/白色”），请在 finish 中传入对应十六进制 font_color（仅修改颜色、保留原回答内容时传 keep_content=true）。普通需要点击/输入的多步桌面操控任务完成后，请保持 display_mode=\"toast\"（默认），不要使用 card。\n",
     );
+
+    if !model_identity_block.trim().is_empty() {
+        prompt.push('\n');
+        prompt.push_str(model_identity_block.trim());
+        prompt.push('\n');
+    }
 
     if !memory_block.trim().is_empty() {
         prompt.push('\n');
@@ -196,12 +245,15 @@ pub fn realtime_tool_definitions() -> Value {
         {
             "type": "function",
             "name": "finish",
-            "description": "声明任务已完成或客观受阻无法继续。",
+            "description": "声明任务已完成或客观受阻无法继续；询问类问答或修改屏幕回答框字体颜色时可设置 display_mode=\"card\"。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "status": { "type": "string", "enum": ["completed", "blocked"], "description": "completed 或 blocked" },
-                    "summary": { "type": "string", "description": "面向用户的简洁中文结果总结" }
+                    "summary": { "type": "string", "description": "面向用户的中文结果总结或问答回复内容" },
+                    "display_mode": { "type": "string", "enum": ["toast", "card"], "description": "默认 toast（普通桌面操作结果）；仅询问/解释/翻译/总结当前画面等问答类请求或修改回答字体颜色时传 card 在屏幕回答框展示" },
+                    "font_color": { "type": "string", "description": "可选，仅当用户明确要求设置或更改回答框字体颜色时传入标准十六进制色值（如 #0f172a、#ffffff、#2563eb、#dc2626、#16a34a）" },
+                    "keep_content": { "type": "boolean", "description": "可选，默认 false；仅当用户只是要求修改当前屏幕回答框的字体颜色且保留原回答内容时设为 true" }
                 },
                 "required": ["status", "summary"]
             }
@@ -404,7 +456,26 @@ pub fn parse_action_from_tool_call(name: &str, args_json: &str) -> Result<(Actio
                 .unwrap_or("任务已结束")
                 .trim()
                 .to_string();
-            Action::Finish { status, summary }
+            let display_mode = v
+                .get("display_mode")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "toast" | "card"));
+            let font_color = v
+                .get("font_color")
+                .and_then(|s| s.as_str())
+                .and_then(crate::config::sanitize_answer_color);
+            let keep_content = v
+                .get("keep_content")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            Action::Finish {
+                status,
+                summary,
+                display_mode,
+                font_color,
+                keep_content,
+            }
         }
         "consult_planner" => {
             let question = v
@@ -482,6 +553,56 @@ mod tests {
         assert!(parse_action_from_tool_call("finish", r#"{"status":"unknown","summary":"ok"}"#).is_err());
         assert!(parse_action_from_tool_call("finish", r#"{"summary":"missing status"}"#).is_err());
         assert!(parse_action_from_tool_call("finish", r#"{"status":"completed","summary":"done"}"#).is_ok());
+
+        // Inquiry answer card & AI font-color optional properties on finish
+        let (act, _) = parse_action_from_tool_call(
+            "finish",
+            r##"{"status":"completed","summary":"这是 TypeScript 泛型约束报错","display_mode":"card","font_color":"#2563EB","keep_content":false}"##,
+        )
+        .unwrap();
+        match act {
+            Action::Finish {
+                status,
+                summary,
+                display_mode,
+                font_color,
+                keep_content,
+            } => {
+                assert_eq!(status, "completed");
+                assert!(summary.contains("TypeScript"));
+                assert_eq!(display_mode.as_deref(), Some("card"));
+                assert_eq!(font_color.as_deref(), Some("#2563eb"));
+                assert!(!keep_content);
+            }
+            _ => panic!("expected Action::Finish"),
+        }
+
+        // Unsafe CSS injection in font_color must be dropped cleanly
+        let (act2, _) = parse_action_from_tool_call(
+            "finish",
+            r#"{"status":"completed","summary":"ok","display_mode":"card","font_color":"red; background:url(x)","keep_content":true}"#,
+        )
+        .unwrap();
+        match act2 {
+            Action::Finish {
+                font_color,
+                keep_content,
+                ..
+            } => {
+                assert!(font_color.is_none());
+                assert!(keep_content);
+            }
+            _ => panic!("expected Action::Finish"),
+        }
+
+        // Runtime model identity must expose real vision controller & planner model names
+        let cfg = AppConfig::default();
+        let identity = format_runtime_model_identity(&cfg);
+        assert!(identity.contains(&cfg.controller_model));
+        assert!(identity.contains(&cfg.planner_model));
+        let full = build_controller_system_prompt_full("你是什么模型", "", "", &identity);
+        assert!(full.contains(&cfg.controller_model));
+        assert!(full.contains(&cfg.planner_model));
     }
 
     #[test]

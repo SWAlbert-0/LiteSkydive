@@ -35,6 +35,16 @@ type TabId = "memory" | "model" | "usage" | "capture" | "controls" | "overlay" |
 
 const ACCENT_COLORS = ["#2563eb", "#111113", "#059669", "#d97706", "#e11d48"];
 
+const ANSWER_FONT_SWATCHES: Array<{ color: string; label: string }> = [
+  { color: "#0f172a", label: "墨黑（默认）" },
+  { color: "#ffffff", label: "纯白" },
+  { color: "#2563eb", label: "科技蓝" },
+  { color: "#16a34a", label: "翡翠绿" },
+  { color: "#d97706", label: "琥珀黄" },
+  { color: "#dc2626", label: "珊瑚红" },
+  { color: "#7c3aed", label: "紫罗兰" },
+];
+
 const PROVIDER_MODEL_PRESETS: Record<string, { controller: string[]; planner: string[] }> = {
   bailian: {
     controller: [
@@ -314,6 +324,7 @@ export default function SettingsApp() {
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
   useWindowEscape(runtime);
   const [dirty, setDirty] = useState(false);
+  const dirtyFieldsRef = useRef<Set<keyof AppConfig>>(new Set());
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
 
@@ -346,6 +357,7 @@ export default function SettingsApp() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
     localStorage.setItem("sd-theme", dark ? "dark" : "light");
+    invoke("notify_theme_changed", { dark }).catch(() => {});
   }, [dark]);
 
   useEffect(() => {
@@ -360,10 +372,29 @@ export default function SettingsApp() {
       setHookLogs((prev) => [`${ts}  ${e.payload.kind} — ${e.payload.detail}`, ...prev].slice(0, 12));
     });
     const u3 = listen<UsageStatsSnapshot>("usage-updated", (e) => setUsage(e.payload));
+    const u4 = listen<AppConfig>("config-updated", (e) => {
+      // P2-01: Sync only non-dirty live appearance fields modified outside Settings (e.g. AI-driven
+      // font color or Answer Card background toggle) so unsaved drafts in Settings are NEVER clobbered.
+      const dirtyFields = dirtyFieldsRef.current;
+      setConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              answerFontColor: dirtyFields.has("answerFontColor")
+                ? prev.answerFontColor
+                : e.payload.answerFontColor ?? prev.answerFontColor,
+              answerBgMode: dirtyFields.has("answerBgMode")
+                ? prev.answerBgMode
+                : e.payload.answerBgMode ?? prev.answerBgMode,
+            }
+          : e.payload
+      );
+    });
     return () => {
       u1.then((f) => f());
       u2.then((f) => f());
       u3.then((f) => f());
+      u4.then((f) => f());
     };
   }, []);
 
@@ -373,6 +404,7 @@ export default function SettingsApp() {
   }
 
   function setField<K extends keyof AppConfig>(key: K, value: AppConfig[K]) {
+    dirtyFieldsRef.current.add(key);
     setConfig((prev) => (prev ? { ...prev, [key]: value } : prev));
     setDirty(true);
   }
@@ -407,6 +439,7 @@ export default function SettingsApp() {
     setSaving(true);
     try {
       await invoke("save_config", { newConfig: config });
+      dirtyFieldsRef.current.clear();
       setDirty(false);
       flash("更改已保存（API Key 已使用 DPAPI 加密）");
     } catch (e) {
@@ -422,6 +455,7 @@ export default function SettingsApp() {
     setConnResult(null);
     try {
       await invoke("save_config", { newConfig: config });
+      dirtyFieldsRef.current.clear();
       setDirty(false);
       const res = await invoke<ConnectionTestResult>("test_provider_connection", {
         providerId: pid,
@@ -1458,8 +1492,127 @@ export default function SettingsApp() {
                 <div className="page-header">
                   <h1 className="page-title">悬浮层外观</h1>
                   <p className="page-desc">
-                    自定义置顶鼠标穿透覆盖层的指针颜色、边缘状态光效与底部字幕。
+                    自定义悬浮输入框展开上限、屏幕回答框样式，以及置顶覆盖层的指针与步骤字幕。
                   </p>
+                </div>
+
+                <div className="group">
+                  <div className="group-label">悬浮输入框</div>
+                  <div className="group-box">
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">最大展开宽度</div>
+                        <div className="row-sub">
+                          输入较长指令时先横向变宽至该上限（默认 680px，上限 840px）
+                        </div>
+                      </div>
+                      <div className="range-wrap">
+                        <input
+                          type="range"
+                          min={460}
+                          max={840}
+                          step={20}
+                          value={config.pillMaxWidth ?? 680}
+                          onChange={(e) =>
+                            setField("pillMaxWidth", parseInt(e.target.value, 10))
+                          }
+                        />
+                        <span className="range-val">{config.pillMaxWidth ?? 680}px</span>
+                      </div>
+                    </div>
+
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">最大展开行数</div>
+                        <div className="row-sub">
+                          超过一行宽度后自动纵向增高，超出上限后内部滚动（Shift+Enter 换行）
+                        </div>
+                      </div>
+                      <select
+                        className="select compact"
+                        value={config.pillMaxLines ?? 2}
+                        onChange={(e) =>
+                          setField("pillMaxLines", parseInt(e.target.value, 10))
+                        }
+                      >
+                        <option value={1}>1 行（仅横向展开）</option>
+                        <option value={2}>2 行（默认）</option>
+                        <option value={3}>3 行</option>
+                        <option value={4}>4 行（上限）</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="group">
+                  <div className="group-label">屏幕回答框</div>
+                  <div className="group-box">
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">默认背景样式</div>
+                        <div className="row-sub">
+                          仅在询问类问答时弹出，回答框右上角也支持一键切换
+                        </div>
+                      </div>
+                      <select
+                        className="select compact"
+                        value={config.answerBgMode || "glass"}
+                        onChange={(e) => setField("answerBgMode", e.target.value)}
+                      >
+                        <option value="glass">磨砂玻璃（随浅/深色主题）</option>
+                        <option value="transparent">极简高透明悬浮字</option>
+                      </select>
+                    </div>
+
+                    <div className="row">
+                      <div className="row-info">
+                        <div className="row-title">回答字体颜色</div>
+                        <div className="row-sub">
+                          默认墨黑；使用中也可直接对悬浮输入框告诉 AI 更改颜色（如“把字体改成白色”）
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <div className="swatches">
+                          {ANSWER_FONT_SWATCHES.map((item) => {
+                            const active =
+                              (config.answerFontColor || "#0f172a").toLowerCase() ===
+                              item.color.toLowerCase();
+                            return (
+                              <button
+                                key={item.color}
+                                type="button"
+                                title={item.label}
+                                className={`swatch ${active ? "active" : ""}`}
+                                style={{
+                                  background: item.color,
+                                  border:
+                                    item.color === "#ffffff"
+                                      ? "1px solid rgba(148, 163, 184, 0.7)"
+                                      : undefined,
+                                }}
+                                onClick={() => setField("answerFontColor", item.color)}
+                              />
+                            );
+                          })}
+                        </div>
+                        <input
+                          type="color"
+                          title="自定义字体颜色"
+                          value={config.answerFontColor || "#0f172a"}
+                          onChange={(e) => setField("answerFontColor", e.target.value)}
+                          style={{
+                            width: 26,
+                            height: 26,
+                            padding: 0,
+                            border: "1px solid var(--border)",
+                            borderRadius: 6,
+                            background: "transparent",
+                            cursor: "pointer",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="group">

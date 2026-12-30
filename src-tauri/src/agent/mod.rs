@@ -533,7 +533,11 @@ impl AgentController {
         s.stop_generation = gen;
         s.pause_reason = None;
         s.pending_prompt = None;
-        s.planner_wait_message = None;
+        s.planner_wait_message = if is_nl_memory {
+            Some("正在梳理记忆…".to_string())
+        } else {
+            None
+        };
         s.current_task = Some(trimmed.to_string());
         s.last_outcome = None;
         s.last_steps.clear();

@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   BookOpen,
   ChevronRight,
@@ -119,6 +120,16 @@ function formatOriginText(item: {
   return parts.join(" · ");
 }
 
+interface OrganizeProgressEvent {
+  seq: number;
+  stage: string;
+  message: string;
+  ok?: boolean | null;
+}
+
+// Tracks dismissed terminal organize-event sequence across Settings tab switches (P2-02)
+let lastDismissedOrganizeSeq = 0;
+
 export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps) {
   const [section, setSection] = useState<"prefs" | "apps" | "workflows">("prefs");
   const [prefs, setPrefs] = useState<UserPreference[]>([]);
@@ -134,6 +145,9 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   }>({});
   const [busy, setBusy] = useState(true);
   const [organizing, setOrganizing] = useState(false);
+  const [organizeProgress, setOrganizeProgress] = useState("");
+  const [organizeError, setOrganizeError] = useState<{ seq: number; message: string } | null>(null);
+  const lastAppliedSeqRef = useRef(0);
 
   // Header "..." menu & clear confirmation
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
@@ -190,7 +204,9 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
         setOverview(ovRes.value);
       }
       setLoadErrors(nextErrs);
-      if (!silentStatus) setStatus("");
+      if (!silentStatus) {
+        setStatus("");
+      }
     } catch (error) {
       setStatus(String(error));
     } finally {
@@ -200,6 +216,67 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   useEffect(() => {
     void refreshAll();
+    let cancelled = false;
+    let unlistenFn: (() => void) | null = null;
+
+    const applyProgressEvent = (payload: OrganizeProgressEvent | null | undefined, fromSnapshot: boolean) => {
+      if (cancelled || !payload) return;
+      // P2-02: monotonically reject older snapshots/events so an in-flight snapshot arriving
+      // after a newer terminal `done` event can NEVER regress UI back to "整理中"
+      if (payload.seq < lastAppliedSeqRef.current) return;
+      if (fromSnapshot && payload.seq === lastAppliedSeqRef.current) return;
+      lastAppliedSeqRef.current = payload.seq;
+
+      if (payload.stage === "done") {
+        setOrganizing(false);
+        setOrganizeProgress("");
+        if (payload.seq > lastDismissedOrganizeSeq) {
+          if (payload.ok === false && payload.message) {
+            setOrganizeError({ seq: payload.seq, message: payload.message });
+            setStatus("");
+          } else if (payload.ok === true && payload.message && !fromSnapshot) {
+            setStatus(payload.message);
+            setOrganizeError(null);
+          }
+        }
+        if (!fromSnapshot) {
+          void refreshAll(true);
+        }
+      } else {
+        setOrganizing(true);
+        setOrganizeError(null);
+        setOrganizeProgress(payload.message || "正在整理记忆…");
+      }
+    };
+
+    // P2-02: register event listener FIRST, then query current snapshot so no terminal `done`
+    // event can slip through the window between snapshot fetch and listener attachment!
+    void (async () => {
+      try {
+        const unlisten = await listen<OrganizeProgressEvent>(
+          "memory-organize-progress",
+          (e) => applyProgressEvent(e.payload, false)
+        );
+        if (cancelled) {
+          unlisten();
+          return;
+        }
+        unlistenFn = unlisten;
+      } catch {
+        // ignore listener error
+      }
+      try {
+        const snap = await invoke<OrganizeProgressEvent | null>("get_memory_organize_status");
+        applyProgressEvent(snap, true);
+      } catch {
+        // ignore snapshot query error
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (unlistenFn) unlistenFn();
+    };
   }, []);
 
   useEffect(() => {
@@ -214,15 +291,31 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
   async function handleOrganizeNow() {
     setOrganizing(true);
-    setStatus("正在整理记忆…");
+    setOrganizeError(null);
+    setOrganizeProgress("正在准备整理记忆…");
+    setStatus("");
     try {
       const res = await invoke<OrganizeResult>("trigger_memory_organize");
-      setStatus(res.message);
+      if (res.ok) {
+        setStatus(res.message);
+        setOrganizeError(null);
+      } else {
+        setOrganizeError((prev) => ({
+          seq: Math.max(prev?.seq ?? 0, lastAppliedSeqRef.current),
+          message: res.message,
+        }));
+        setStatus("");
+      }
       await refreshAll(true);
     } catch (error) {
-      setStatus(`整理失败：${String(error)}`);
+      setOrganizeError((prev) => ({
+        seq: Math.max(prev?.seq ?? 0, lastAppliedSeqRef.current),
+        message: `整理失败：${String(error)}（已有记忆已保留，可重试）`,
+      }));
+      setStatus("");
     } finally {
       setOrganizing(false);
+      setOrganizeProgress("");
     }
   }
 
@@ -555,6 +648,50 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
           </button>
         )}
       </div>
+
+      {organizing && organizeProgress && (
+        <div className="memory-status-bar" role="status">
+          <span>{organizeProgress}</span>
+        </div>
+      )}
+
+      {organizeError && !organizing && (
+        <div
+          className="memory-status-bar"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+          }}
+        >
+          <span>{organizeError.message}</span>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 24, padding: "0 10px", fontSize: 12 }}
+              onClick={handleOrganizeNow}
+            >
+              重试
+            </button>
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 24, padding: "0 8px", fontSize: 12 }}
+              onClick={() => {
+                if (organizeError.seq > lastDismissedOrganizeSeq) {
+                  lastDismissedOrganizeSeq = organizeError.seq;
+                }
+                setOrganizeError(null);
+              }}
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
 
       {status && (
         <div className="memory-status-bar" role="status">

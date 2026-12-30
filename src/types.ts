@@ -36,6 +36,11 @@ export interface AppConfig {
   overlayOpacity: number;
   cursorPreviewMode: "sync_parallel" | "visual_lead" | string;
 
+  pillMaxWidth?: number;
+  pillMaxLines?: number;
+  answerFontColor?: string;
+  answerBgMode?: "glass" | "transparent" | string;
+
   confirmSendMessage: boolean;
   confirmDeleteFile: boolean;
   confirmPayment: boolean;
@@ -280,4 +285,13 @@ export interface OrganizeResult {
   ok: boolean;
   changes: number;
   message: string;
+}
+
+export interface AnswerCardPayload {
+  visible: boolean;
+  title: string;
+  content: string;
+  fontColor: string;
+  bgMode: "glass" | "transparent" | string;
+  updatedAt: number;
 }
