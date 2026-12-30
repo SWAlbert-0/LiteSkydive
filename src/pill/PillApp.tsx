@@ -111,9 +111,26 @@ export default function PillApp() {
     }
   }
 
+  const prompt = runtime?.pendingPrompt ?? null;
+  const showStepBelowPill =
+    !prompt &&
+    Boolean(
+      stepDirective &&
+        stepDirective.active &&
+        stepDirective.showSubtitles &&
+        stepDirective.subtitle &&
+        stepDirective.subtitlePosition !== "screen_bottom"
+    );
+
+  // Dynamically shrink/expand the native Pill window to fit visible content so transparent
+  // space below the pill never blocks mouse clicks on underlying desktop apps.
+  const targetPillHeight = prompt ? 196 : showStepBelowPill ? 94 : 58;
+  useEffect(() => {
+    invoke("set_pill_height", { height: targetPillHeight }).catch(() => {});
+  }, [targetPillHeight]);
+
   if (!runtime) return null;
 
-  const prompt = runtime.pendingPrompt;
   const busy = runtime.active;
   const manual =
     runtime.pauseReason === "mouse" ||
@@ -147,16 +164,6 @@ export default function PillApp() {
     : runtime.restrictedInput
     ? "输入任务，回车执行（权限受限）"
     : "输入桌面任务，回车执行...";
-
-  const showStepBelowPill =
-    !prompt &&
-    Boolean(
-      stepDirective &&
-        stepDirective.active &&
-        stepDirective.showSubtitles &&
-        stepDirective.subtitle &&
-        stepDirective.subtitlePosition !== "screen_bottom"
-    );
 
   const accent = stepDirective?.cursorColor || "#2563eb";
   const borderColor = runtime.privacyShield

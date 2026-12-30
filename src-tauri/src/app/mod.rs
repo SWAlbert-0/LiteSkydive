@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
+};
 use tokio::sync::mpsc;
 
 use crate::agent::runner::{self, RunnerCommand};
@@ -351,6 +353,19 @@ pub fn start_pill_drag(app: AppHandle) -> Result<(), String> {
         .ok_or_else(|| "悬浮条窗口未就绪".to_string())?;
     let hwnd = hwnd_of(&pill).ok_or_else(|| "无法获取悬浮条窗口句柄".to_string())?;
     window::start_native_drag(hwnd)
+}
+
+/// Dynamically shrinks/expands the transparent Pill window to fit its exact visible content
+/// (pill only = 58px, pill + step subtitle = 96px, pill + prompt card = 196px) so transparent
+/// regions below the pill NEVER swallow desktop mouse clicks.
+#[tauri::command]
+pub fn set_pill_height(app: AppHandle, height: u32) -> Result<(), String> {
+    let clamped = height.clamp(54, 240);
+    if let Some(pill) = app.get_webview_window("pill") {
+        pill.set_size(LogicalSize::new(460.0, clamped as f64))
+            .map_err(|e| format!("调整悬浮条高度失败: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1120,6 +1135,7 @@ pub fn run() {
             show_command_bar,
             hide_command_bar,
             start_pill_drag,
+            set_pill_height,
             submit_task,
             set_user_typing_pause,
             resume_task,
