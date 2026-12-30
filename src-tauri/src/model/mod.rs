@@ -1,3 +1,6 @@
+pub mod extensions;
+pub mod http_vlm;
+pub mod minicpm_duplex;
 pub mod planner;
 pub mod qwen_realtime;
 pub mod session;

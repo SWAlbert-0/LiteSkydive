@@ -24,7 +24,16 @@
   - Win32 UIA 单点查询（独立 MTA 线程 + 18ms 超时 + 三态结果）与双信号高危确认栅栏（支付/删文件/发消息/终端高危命令，审批绑定不可变 Revision + 目标窗口/标题/UIA + 外部物理活动检测）；
   - 单任务/单日费用预算熔断与回合/咨询次数上限；
   - 完整收口两轮 GPT 6.3 独立 Code Review 意见（严格 `Option<TurnContext>` + `response.id` 绑定、实时隐私断流、Hook 原子取消、统一 `ActivePrompt` 状态机、两段式 + 绝对截止超时、内部 JPEG `≤180KB` / WS 帧 `≤260KB` 硬限制），实机验收通过。
-- **M4 待启动**：计划从 `main` 切 `feat/m4-memory-usage`（实施前已在 `docs/DESIGN.md` V1.1 完成记忆体系设计升级，M4 能力目前为设计目标与待实施内容）。
+- **M4 已完成**：Git 标签 `milestone-m4`（commit `62067c3`），已合入 `main`。
+  - V1.1 轻量三层记忆 + 独立跨应用用户偏好（`preferences.json` / `playbooks.json` / `workflows.json` / `memory_state.json`），纯本地 JSON 零数据库；
+  - 三级分层召回（主控 `≤ 600` 字、Planner 深度上下文）、自然语言主动管理（记住/修改/遗忘/查询）、异步 `Learner` 即时学与空闲/手动 `Dreaming` 离线整理；
+  - 严格隐私禁学（每任务独立 `Arc<AtomicBool>` + 仅 `finalize` 后才允许 `learning_eligible`）、出站自由文本全量脱敏、Revision + ForgetEpoch 并发防复活；
+  - Skydive 紧凑磨砂玻璃悬浮条（`440×42px`，原生窗口动态伸缩 `58/94/196px` 消除点击遮挡）、可配置步骤字幕位置、三标签页极简记忆 UI 与分角色用量明细；两轮 GPT 6.3 复审收口通过（63 tests）。
+- **M5 开发中（当前分支 `feat/m5-duplex-polish`）**：
+  - 接入面壁 `MiniCPM-o` (`fc_duplex`) 全双工实时流适配器（`src-tauri/src/model/minicpm_duplex.rs`，实机连通 `MiniCPM-o-5.5`）；
+  - 接入通用 OpenAI 兼容 HTTP VLM 适配器（`src-tauri/src/model/http_vlm.rs`，支持 `MiniCPM-V` / `doubao` / `glm-4.6v` / `Ollama` 等）；
+  - 新增本地 Trace 基准对比工具（`src-tauri/examples/trace_bench.rs`）与 `MiniCPM-o` 端到端协议探针（`src-tauri/examples/minicpm_probe.rs`）；
+  - 预留 V2 引导模式与实时语音扩展接口（`src-tauri/src/model/extensions.rs`）；完善 Windows NSIS 简体中文单安装包配置。
 
 ---
 
@@ -43,7 +52,14 @@
    - 询问卡必须**原子写入状态并广播同一快照**（M2 曾因“先广播不含卡片的快照、再写入 `pendingPrompt`”导致前端看不到卡片却报“请先处理当前屏幕询问卡”）。`resolve_prompt` 必须同步清除对应的 `pauseReason`（含 `manual`/`confirmation`/`budget` 等）。
    - 前端 `PillApp.tsx` 提交任务时会抑制输入框失焦引起的多余 `set_user_typing_pause(paused:false)`，避免重复 `Resume` 导致模型并行吐两份响应（`modelMs = 2ms` 的错位根因）。
 
-3. **UI / 视觉边界**：
+3. **MiniCPM-o (`fc_duplex`) 全双工协议实测结论**（`wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5&mode=omni` 实测确认）：
+   - `session.init` 必须设 `fc_duplex: true`、`generate_audio: false`，且 `tools` **必须**放在 `payload.system.tools` 内（放在顶层 `payload.tools` 会直接触发 `session.closed: backend_error`）。
+   - 文字指令与纠偏走 `{"type":"input.standalone_event","content":"..."}`（`content` 在顶层，不要包在 `payload` 里）。
+   - `mode=omni` 下每次 `input.append` 必须携带 `1.0s` 16kHz PCM16 静音（32,000 字节）且 `video_frames` 至少含 1 帧 JPEG（空数组会直接触发 `input_mode_error` 关闭会话）。
+   - 默认单单元非语音 token 预算为 45；长参数工具调用会先返回 `response.non_spoken.end (reason: "budget_reached")`，必须继续发送后续 `input.append` 单元直到服务端返回 `response.tool_call.done`（**严禁在 `tool_call.done` 之前发送 `input.tool_result`**，否则触发 `tool_result_error` 断连）。
+   - `response.tool_call.done` 已经由服务端解析好 `call.name` 与 `call.arguments`（适配器同时保留 `full_text` XML 回退解析）。
+
+4. **UI / 视觉边界**：
    - Overlay 窗口：`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` + Tauri `set_ignore_cursor_events(true)` + `SetWindowPos(..., SWP_NOACTIVATE)`；`pill` 必须总在 `overlay` 之上（否则弹卡按钮点不到）。
    - 三窗口 `CloseRequested`（含 `Alt+F4`）全部拦截改为隐藏，防止窗口销毁后预览/弹卡无法再触发。
 
@@ -52,7 +68,7 @@
 ## 三、环境与运行注意事项
 
 - **Node / 包管理**：使用 `npm`（已生成并提交 `package-lock.json`）。构建命令：`npm run build`（`tsc && vite build`）。
-- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M3 合入基线为 **44 个测试全过，0 warning**）。
+- **Rust 测试与检查**：在 `src-tauri/` 下运行 `cargo test` 和 `cargo check --all-targets`（M5 基线为 **71 个测试全过，0 warning**）。
 - **开发启动**：推荐用户在**自己的 PowerShell 终端**运行 `npm run tauri dev`。在 Claude Code 后台任务里跑容易因系统内存不足被后台空闲回收机制杀掉。
 - **NTFS 权限坑（已清理但需防复发）**：父目录 `D:\Dev\Projects\Personal` 曾被 Codex Windows 沙箱写入 `Low Mandatory Level` 继承标签，导致编译出的 `liteskydive.exe` 被系统强制低完整性运行（WebView2 `os error 5` / `0x8000FFFF`、无法注入输入）。已用管理员 PowerShell `icacls /reset` 清理，当前项目为正常 `Medium` 完整性。**不要再用会改写 ACL 的沙箱跑该项目**；GPT 6.3 只以只读方式审查代码。
 - **代理网络**：本机运行 Clash Verge（TUN + fake-IP `198.18.x.x`，系统代理 `127.0.0.1:7897`），已做对照测试确认 `dashscope.aliyuncs.com` 经代理和直连都 ~1s/回合正常，无需绕过。
@@ -62,6 +78,8 @@
 - `cargo run --example qwen_stress`：12 次每 180ms 高频打断压测（验证队列溢出与冲突均为 0）。
 - `cargo run --example qwen_runner_sim`：连续 8 轮模拟工具回执（不动鼠标），观察模型延迟与回合衔接。
 - `cargo run --example qwen_net_diag`：域名代理连接 vs 直连 IP 对照延迟测试。
+- `cargo run --example minicpm_probe`：实机直连面壁 `MiniCPM-o-5.5` 验证 `MiniCpmDuplexSession` 建连、多单元续跑、工具调用与回执闭环（不移动鼠标）。
+- `cargo run --example trace_bench`：汇总 `%APPDATA%\LiteSkydive\traces\` 下各协议/模型的成功率、步数、采屏/推理/执行延迟与单任务估算费用。
 - 运行持久日志文件：`%APPDATA%\LiteSkydive\logs\liteskydive.log`（开发者本机查看时建议以 `FileShare.ReadWrite` 方式读取避免文件占用冲突）。
 
 ---
@@ -71,5 +89,4 @@
 - **原协作约定**：模式 A（主写 + GPT 6.3 独立审查官）。本会话原为主写，**现将会话主写职责整体移交给 Antigravity**。
 - **接下来推进节奏（单一写入者原则）**：
   1. 保持单一写入者（Antigravity 编码实现，GPT 6.3 只读审查 `git diff`）；
-  2. 从 `main`（`milestone-m3`）切 `feat/m4-memory-usage`，按 `docs/DESIGN.md`（V1.1）第六章与第七节分阶段推进 **M4**（M4.1 存储结构与并发保护 → M4.2 分层召回与采纳追踪 → M4.3 Learner 即时学、自然语言主动管理与偏好 → M4.4 失败归因与两级 Session Bypass 自愈 → M4.5 轻量 Dreaming 与防复活调度 → M4.6 极简三标签页记忆管理 UI 与完整用量面板）；
-  3. M4 审查收口并实机验收合入后，进入 **M5**（MiniCPM-o `fc_duplex` 全双工接入与对比调优、安装包体验收口）。
+  2. 已完成 M4 并合入 `main`（`milestone-m4`）；当前在 `feat/m5-duplex-polish` 分支完成 M5 全部代码实现与实机协议验证，待实机体验与（可选）GPT 6.3 审查后合入 `main` 并打 `milestone-m5` 标签。

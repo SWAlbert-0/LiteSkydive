@@ -713,10 +713,10 @@ export default function SettingsApp() {
                           className={`preset-card ${activePreset === "duplex_omni" ? "active" : ""}`}
                           onClick={() => applyPreset("duplex_omni")}
                         >
-                          <div className="preset-title">MiniCPM-o 全双工（二阶段）</div>
+                          <div className="preset-title">MiniCPM-o 全双工实时流</div>
                           <div className="preset-models mono">MiniCPM-o-5.5 + MiniMax-M4</div>
                           <div className="preset-desc">
-                            面壁原生 fc_duplex 全双工实时视觉流（M5 接入）
+                            面壁原生 fc_duplex 全双工，极速视觉推帧与工具调用
                           </div>
                         </button>
                         <div className={`preset-card muted ${activePreset === "custom" ? "active" : ""}`}>
