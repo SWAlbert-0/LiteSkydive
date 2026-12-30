@@ -94,13 +94,19 @@
 
 ## 五、快速开始（Windows）
 
-### 1. 环境准备
+### 方式 A：直接下载安装包（普通用户推荐）
+
+前往 [GitHub Releases](https://github.com/SWAlbert-0/LiteSkydive/releases) 下载最新 Windows x64 安装包（简体中文 NSIS 安装程序，约 2~3 MiB）或免安装便携单文件 `.exe`，双击即可运行（Windows 10/11 需内置 WebView2 Runtime）。
+
+### 方式 B：从源码运行与构建（开发者）
+
+#### 1. 环境准备
 
 - **操作系统**：Windows 10 / 11（64 位）
 - **前端工具链**：Node.js 18+（含 `npm`）
 - **Rust 工具链**：Rust stable + Visual Studio C++ Build Tools（MSVC）+ WebView2 Runtime（Windows 11 默认内置）
 
-### 2. 安装与开发运行
+#### 2. 安装与开发运行
 
 ```powershell
 # 克隆仓库
@@ -114,14 +120,16 @@ npm install
 npm run tauri dev
 ```
 
-### 3. 首次配置与自检
+#### 3. 首次配置与自检
 
-1. 启动后打开 **设置管理页 → 模型与服务商**，填入阿里百炼（或其他 OpenAI 兼容服务商）API Key（本地经 Windows DPAPI 加密保存，不落明文）；
-2. 选择 **视觉主控模型**（如 `qwen-omni-turbo-realtime` 等实时多模态模型）与可选的 **按需 Planner 模型**，点击「测试连接」验证；
+1. 启动后打开 **设置管理页 → 模型与服务商**，填入对应服务商 API Key（本地经 Windows DPAPI 加密保存，不落明文）：
+   - **实时全双工 / 实时流**：阿里百炼 `Qwen-Omni Realtime`、面壁 `MiniCPM-o`（`fc_duplex`）
+   - **通用 HTTP 视觉模型**：任意 OpenAI 兼容多模态接口（如 `MiniCPM-V`、`GLM-4.6V`、豆包 UI-TARS、本地 `Ollama` 等）
+2. 选择 **视觉主控模型**（按服务商与模型自动路由协议）与可选的 **按需 Planner 模型**，点击「测试连接」验证；
 3. 可在 **采屏与诊断** 页面一键运行「截屏测试 / 移动光标 / 钩子诊断」，确认本机权限与采集链路正常；
 4. 呼出悬浮条输入自然语言任务即可开始执行（任意时刻连续双击 `Esc` 急停，或直接移动鼠标/敲击键盘接管控制权）。
 
-### 4. 构建与测试
+#### 4. 构建、测试与多模型轨迹评测
 
 ```powershell
 # 前端类型检查与打包
@@ -129,13 +137,17 @@ npm run build
 
 # Rust 后端单元测试
 cd src-tauri
-cargo test
+cargo test --lib
 
-# 打包 Windows 安装包
+# 对比本地历史轨迹中各协议/模型的成功率、延迟与单任务估算费用
+cargo run --example trace_bench
+
+# 打包 Windows NSIS 简体中文安装包
+cd ..
 npm run tauri build
 ```
 
-### 5. 本地数据目录
+#### 5. 本地数据目录
 
 所有配置、记忆、用量与轨迹均保存在本机 `%APPDATA%\LiteSkydive\`，无云端账号依赖：
 
