@@ -75,21 +75,22 @@ fn score_playbook_match(
     }
 
     // 3. Foreground window title relevance:
-    //    P2-02: for generic hosts (browsers/explorer/terminal), title-only match stays BELOW
-    //    the Tier-1 threshold (40) so a browser tab titled "Excel 教程" does not falsely
-    //    inject Excel desktop app experience unless the user's goal also mentions Excel!
+    //    P2-02: for generic hosts (browsers/explorer/terminal), take the MAX of app_key/alias title
+    //    points (capped at 25, strictly below Tier-1 threshold 40) so app_key + alias cannot stack to 45!
     let generic_host = exe_trimmed.is_empty() || is_generic_host_exe(exe_trimmed);
     let (title_key_pts, title_alias_pts) = if generic_host { (25, 20) } else { (40, 35) };
     if !fg_title.trim().is_empty() {
+        let mut title_score: u32 = 0;
         if entry.app_key.chars().count() >= 3 && contains_ci(fg_title, &entry.app_key) {
-            score += title_key_pts;
+            title_score = title_score.max(title_key_pts);
         }
         for alias in &entry.aliases {
             if alias.chars().count() >= 3 && contains_ci(fg_title, alias) {
-                score += title_alias_pts;
+                title_score = title_score.max(title_alias_pts);
                 break;
             }
         }
+        score += title_score;
     }
 
     score
@@ -562,14 +563,15 @@ mod tests {
                 briefing_meta: None,
             },
         );
-        // P2-02: Chrome tab titled "Excel 教程" while task is unrelated must NOT inject Excel!
+        // P2-02: Chrome tab titled "Microsoft Excel 教程" (matching BOTH app_key AND alias)
+        // while task is unrelated must STILL NOT inject Excel!
         let res = recall_for_controller(
             &books,
             &[],
             &[],
             "在网页里查询今天天气",
             "chrome.exe",
-            "Excel 教程 - Google Chrome",
+            "Microsoft Excel 教程 - Google Chrome",
             &HashSet::new(),
             2000,
         );

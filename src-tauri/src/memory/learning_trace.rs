@@ -163,8 +163,14 @@ fn looks_like_path_continuation(chars: &[char], start: usize) -> bool {
     false
 }
 
-/// Scrubs multi-token credentials such as `Bearer abcdef...`, `密码是 AbcDef!xyz`, `password: secret`,
-/// `验证码 123456`, `api key: sk-...`.
+/// Dedicated stop predicate for secret/password values (P0-02):
+/// Does NOT stop at `!`, `@`, `#`, `$`, `%`, `(`, `)`, `"`, `'` which routinely appear inside passwords!
+fn is_secret_value_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '，' | '。' | '；' | '！' | '？' | '\n' | '\r' | '\t')
+}
+
+/// Scrubs multi-token credentials such as `Bearer abcdef...`, `密码是 AbcDef!xyz`, `密码是 !AbcDefXYZ`,
+/// `密码是 "AbcDefXYZ"`, `password: secret`, `验证码 123456`, `api key: sk-...`.
 fn scrub_multi_token_secrets(input: &str) -> String {
     let keywords = [
         "bearer",
@@ -196,7 +202,6 @@ fn scrub_multi_token_secrets(input: &str) -> String {
             let kw_chars: Vec<char> = kw.chars().collect();
             let klen = kw_chars.len();
             if i + klen <= n && lower_chars[i..i + klen] == kw_chars[..] {
-                // For ASCII keywords, ensure word boundary before keyword
                 let is_ascii_kw = kw.is_ascii();
                 let prev_ok = !is_ascii_kw
                     || i == 0
@@ -210,7 +215,6 @@ fn scrub_multi_token_secrets(input: &str) -> String {
 
         if let Some(klen) = matched_kw_len {
             let mut j = i + klen;
-            // Skip optional connector (`是`, `为`, `:`, `：`, `=`, spaces)
             let mut saw_sep = false;
             while j < n
                 && (chars[j].is_whitespace()
@@ -219,10 +223,21 @@ fn scrub_multi_token_secrets(input: &str) -> String {
                 saw_sep = true;
                 j += 1;
             }
-            if saw_sep && j < n && !is_hard_path_stop(chars[j]) {
-                // Consume the secret value token(s) until punctuation or whitespace
-                while j < n && !chars[j].is_whitespace() && !is_hard_path_stop(chars[j]) {
+            if saw_sep && j < n && !is_secret_value_stop(chars[j]) {
+                // Support quoted secrets like `密码是 "AbcDef!xyz"` or `password: 'my secret'`
+                if matches!(chars[j], '"' | '\'' | '“') {
+                    let close_quote = if chars[j] == '“' { '”' } else { chars[j] };
                     j += 1;
+                    while j < n && chars[j] != close_quote && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    if j < n && chars[j] == close_quote {
+                        j += 1;
+                    }
+                } else {
+                    while j < n && !is_secret_value_stop(chars[j]) {
+                        j += 1;
+                    }
                 }
                 out.push_str("<redacted_secret>");
                 i = j;
@@ -422,8 +437,16 @@ mod tests {
         assert!(s1.contains("<redacted_secret>"));
 
         let s2 = sanitize_free_text("密码是 AbcDef!xyz 请妥善保存", 200);
-        assert!(!s2.contains("AbcDef!xyz"));
+        assert!(!s2.contains("AbcDef"));
+        assert!(!s2.contains("!xyz"));
+        assert!(!s2.contains("xyz"));
         assert!(s2.contains("<redacted_secret>"));
+
+        let s2b = sanitize_free_text("密码是 !LeadingBang99 和 密码是 \"QuotedPass!88\"", 200);
+        assert!(!s2b.contains("LeadingBang"));
+        assert!(!s2b.contains("99"));
+        assert!(!s2b.contains("QuotedPass"));
+        assert!(!s2b.contains("88"));
 
         let s3 = sanitize_free_text("打开D:\\客户资料\\报价.xlsx 并导出 PDF", 200);
         assert!(!s3.contains("客户资料"));

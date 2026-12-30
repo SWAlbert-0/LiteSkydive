@@ -302,7 +302,7 @@ pub async fn handle_natural_language_memory(
         agent.is_active_task(task_id)
             && agent.current_revision() == expected_rev
             && !privacy_shield.load(Ordering::Acquire)
-            && !agent.is_task_privacy_touched()
+            && !agent.is_task_privacy_touched(task_id)
     };
 
     if !still_valid() {
@@ -1027,6 +1027,11 @@ pub(crate) fn commit_patch_in(
         st.mark_trace_consumed(tid);
     }
 
+    // P1-02: persist memory_state.json (forget watermark & revision) FIRST before business files!
+    if applied > 0 || opts.trace_id.is_some() {
+        st.memory_revision = st.memory_revision.saturating_add(1);
+        save_memory_state_in(dir, &st)?;
+    }
     if books_changed {
         save_playbooks_in(dir, &books)?;
     }
@@ -1035,10 +1040,6 @@ pub(crate) fn commit_patch_in(
     }
     if prefs_changed {
         save_preferences_in(dir, &prefs)?;
-    }
-    if applied > 0 || opts.trace_id.is_some() {
-        st.memory_revision = st.memory_revision.saturating_add(1);
-        save_memory_state_in(dir, &st)?;
     }
 
     Ok(CommitReport {

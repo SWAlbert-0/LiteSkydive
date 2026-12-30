@@ -168,6 +168,7 @@ async fn run_dreaming_pass(
 ) -> Result<OrganizeResult, String> {
     let privacy_shield: Arc<AtomicBool> = agent.privacy_shield_flag();
     let gen_before = agent.current_stop_generation();
+    let priv_epoch_before = agent.privacy_shield_epoch();
     let dir = storage::data_dir()?;
 
     let (
@@ -208,7 +209,8 @@ async fn run_dreaming_pass(
                 });
             }
             st.dream_runs_today = st.dream_runs_today.saturating_add(1);
-            let _ = save_memory_state_in(&dir, &st);
+            // P1-07: propagate quota reservation save error instead of ignoring it
+            save_memory_state_in(&dir, &st)?;
         }
 
         let focused: Vec<String> = match target_app {
@@ -291,12 +293,13 @@ async fn run_dreaming_pass(
         )
     };
 
-    // Abort immediately if a task started, stop_generation changed, or privacy shield turned on
+    // Abort immediately if a task started, stop_generation changed, or privacy shield toggled (even briefly, P1-07)
     let preempted = || {
         let rt = agent.snapshot();
         rt.active
             || rt.pending_prompt.is_some()
             || privacy_shield.load(Ordering::Acquire)
+            || agent.privacy_shield_epoch() != priv_epoch_before
             || agent.current_stop_generation() != gen_before
             || (!is_manual && !app.state::<AppState>().config.lock().unwrap().auto_learning)
     };

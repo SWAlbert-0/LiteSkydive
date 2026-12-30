@@ -138,10 +138,12 @@ pub struct AgentController {
     /// Tracks the most recently finished task ID so async post-task Learner hints ONLY update
     /// the pill if no newer task has started or stopped since (DESIGN.md §6.7).
     last_finished_task_id: AtomicU64,
-    /// Irreversible per-task privacy latch (P0-01): reset ONLY when starting a new task,
-    /// latched immediately in `set_privacy_shield(true)` and every blacklist hit so quick
-    /// ON->OFF toggles or transient hot-stream hits can NEVER leak into Learner/Dreaming.
-    task_privacy_touched: AtomicBool,
+    /// Per-task irreversible privacy latch (P0-01): every new task gets a fresh `Arc<AtomicBool>`
+    /// so starting Task B can NEVER reset or race with Task A's final privacy check!
+    current_task_privacy_latch: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+    /// Monotonic counter incremented every time `set_privacy_shield(true)` is called (P1-07),
+    /// allowing background Dreaming to detect even a brief ON->OFF toggle mid-flight.
+    privacy_shield_epoch: AtomicU64,
     state: Mutex<RuntimeState>,
 }
 
@@ -172,7 +174,8 @@ impl AgentController {
             interruption_seq: AtomicU64::new(1),
             privacy_shield_atomic: Arc::new(AtomicBool::new(false)),
             last_finished_task_id: AtomicU64::new(0),
-            task_privacy_touched: AtomicBool::new(false),
+            current_task_privacy_latch: Mutex::new(None),
+            privacy_shield_epoch: AtomicU64::new(0),
             state: Mutex::new(initial),
         }
     }
@@ -185,15 +188,39 @@ impl AgentController {
         self.stop_generation.load(Ordering::Acquire)
     }
 
-    pub fn is_task_privacy_touched(&self) -> bool {
-        self.task_privacy_touched.load(Ordering::Acquire)
+    pub fn privacy_shield_epoch(&self) -> u64 {
+        self.privacy_shield_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the dedicated immutable `Arc<AtomicBool>` privacy latch belonging to `task_id` (P0-01).
+    pub fn task_privacy_latch(&self, task_id: u64) -> Arc<AtomicBool> {
+        let guard = self.current_task_privacy_latch.lock().unwrap();
+        if let Some((tid, ref flag)) = *guard {
+            if tid == task_id {
+                return flag.clone();
+            }
+        }
+        // Fallback: if task already replaced, conservatively return false only for nonexistent callers
+        Arc::new(AtomicBool::new(false))
+    }
+
+    pub fn is_task_privacy_touched(&self, task_id: u64) -> bool {
+        let guard = self.current_task_privacy_latch.lock().unwrap();
+        if let Some((tid, ref flag)) = *guard {
+            if tid == task_id {
+                return flag.load(Ordering::Acquire);
+            }
+        }
+        false
     }
 
     /// Irreversibly latches privacy-touched for `task_id` at the detection source (P0-01).
     pub fn mark_task_privacy_touched(&self, task_id: u64) {
-        let s = self.state.lock().unwrap();
-        if s.active && s.task_id == Some(task_id) {
-            self.task_privacy_touched.store(true, Ordering::Release);
+        let guard = self.current_task_privacy_latch.lock().unwrap();
+        if let Some((tid, ref flag)) = *guard {
+            if tid == task_id {
+                flag.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -234,9 +261,14 @@ impl AgentController {
         s.privacy_shield = enabled;
         s.revision = rev;
         if enabled {
+            self.privacy_shield_epoch.fetch_add(1, Ordering::AcqRel);
             if s.active {
-                // P0-01: latch irreversible task privacy flag directly at source before any toggle-off
-                self.task_privacy_touched.store(true, Ordering::Release);
+                // P0-01: latch THIS active task's dedicated Arc<AtomicBool> directly at source
+                if let Some((tid, ref flag)) = *self.current_task_privacy_latch.lock().unwrap() {
+                    if Some(tid) == s.task_id {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
                 s.pause_reason = Some("privacy".to_string());
                 s.status_message = "已开启一键隐私遮蔽，暂停画面采集与执行".to_string();
             } else {
@@ -491,7 +523,9 @@ impl AgentController {
         let tid = self.next_task_id.fetch_add(1, Ordering::AcqRel);
         self.user_typing.store(false, Ordering::Release);
         self.last_finished_task_id.store(0, Ordering::Release);
-        self.task_privacy_touched.store(false, Ordering::Release);
+        // P0-01: allocate a brand-new per-task Arc<AtomicBool> — never mutates any previous task's latch!
+        *self.current_task_privacy_latch.lock().unwrap() =
+            Some((tid, Arc::new(AtomicBool::new(false))));
         let mut s = self.state.lock().unwrap();
         s.active = true;
         s.task_id = Some(tid);
@@ -782,13 +816,23 @@ mod tests {
         assert!(ctrl.append_memory_hint_if_same_task(tid1, "过期提示").is_none());
         assert!(!ctrl.snapshot().status_message.contains("过期提示"));
 
-        // P0-01: quick ON->OFF privacy shield toggle latches irreversible task_privacy_touched
-        assert!(!ctrl.is_task_privacy_touched());
+        // P0-01: quick ON->OFF privacy shield toggle latches Task 2's dedicated Arc<AtomicBool>,
+        // and starting Task 3 MUST NOT clear Task 2's latch!
+        let latch2 = ctrl.task_privacy_latch(tid2);
+        assert!(!latch2.load(Ordering::Acquire));
         ctrl.set_privacy_shield(true);
         ctrl.set_privacy_shield(false);
         assert!(
-            ctrl.is_task_privacy_touched(),
-            "quick ON->OFF toggle must keep task_privacy_touched latched"
+            latch2.load(Ordering::Acquire),
+            "quick ON->OFF toggle must keep task 2 latch set"
+        );
+        let _ = ctrl.finish_task(tid2, "completed", "任务二结束");
+        let (t3, _) = ctrl.submit_or_steer("任务三".to_string(), &cfg).unwrap();
+        let latch3 = ctrl.task_privacy_latch(t3.task_id.unwrap());
+        assert!(!latch3.load(Ordering::Acquire), "new task 3 starts with clean latch");
+        assert!(
+            latch2.load(Ordering::Acquire),
+            "starting task 3 must NEVER clear task 2's dedicated privacy latch"
         );
     }
 }

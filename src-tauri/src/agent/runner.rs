@@ -473,57 +473,108 @@ pub async fn run_task(
 ) {
     let state = app.state::<AppState>();
     let agent = state.agent.clone();
+    // P0-01: capture THIS task's dedicated irreversible Arc<AtomicBool> latch once at start
+    // so starting a later task can NEVER reset or race with this task's final privacy check!
+    let task_privacy_latch = agent.task_privacy_latch(task_id);
 
     // M4.3 + P1-01: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
-    // Runs synchronously with zero WebSocket / screen overhead, even when auto_learning is OFF,
-    // is interruptible on Stop / Steer / Privacy, and reports verified disk persistence results!
+    // Runs synchronously with zero WebSocket / screen overhead, handles mid-flight Steer/Interrupt/Stop,
+    // and ALWAYS settles `agent` before exiting so no orphaned active task is ever left behind!
     if is_pure_nl_memory_command(&goal) {
         let priv_flag = agent.privacy_shield_flag();
-        let expected_rev = agent.current_revision();
-        let nl_fut = run_interruptible_future(
-            &agent,
-            task_id,
-            expected_rev,
-            handle_natural_language_memory(
-                &app,
-                &agent,
-                task_id,
-                expected_rev,
-                &cfg,
-                &goal,
-                &priv_flag,
-            ),
-        );
-        tokio::pin!(nl_fut);
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(RunnerCommand::Stop)
-                        | Some(RunnerCommand::Interrupt)
-                        | Some(RunnerCommand::Steer(_))
-                        | None => break None,
-                        _ => {}
+        let mut current_goal = goal.clone();
+
+        loop {
+            let expected_rev = agent.current_revision();
+            enum NlWaitOutcome {
+                Done(Option<Result<String, String>>),
+                Steered(String),
+                Cancelled,
+            }
+            let wait_res = {
+                let nl_fut = run_interruptible_future(
+                    &agent,
+                    task_id,
+                    expected_rev,
+                    handle_natural_language_memory(
+                        &app,
+                        &agent,
+                        task_id,
+                        expected_rev,
+                        &cfg,
+                        &current_goal,
+                        &priv_flag,
+                    ),
+                );
+                tokio::pin!(nl_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(RunnerCommand::Steer(new_text)) => {
+                                    break NlWaitOutcome::Steered(new_text);
+                                }
+                                Some(RunnerCommand::Stop)
+                                | Some(RunnerCommand::Interrupt)
+                                | None => break NlWaitOutcome::Cancelled,
+                                _ => {}
+                            }
+                        }
+                        res = &mut nl_fut => break NlWaitOutcome::Done(res),
                     }
                 }
-                res = &mut nl_fut => break res,
-            }
-        };
+            };
 
-        if agent.is_active_task(task_id) && agent.current_revision() == expected_rev {
-            match outcome {
-                Some(Ok(msg)) => {
-                    let rt = agent.finish_task(task_id, "completed", &msg);
-                    broadcast_runtime_state_ext(&app, &rt);
+            match wait_res {
+                NlWaitOutcome::Steered(new_text) => {
+                    if is_pure_nl_memory_command(&new_text) && agent.is_active_task(task_id) {
+                        current_goal = new_text;
+                        continue;
+                    }
+                    if agent.is_active_task(task_id) {
+                        let rt = agent.finish_task(
+                            task_id,
+                            "stopped",
+                            "已取消刚才的记忆请求，请重新发送桌面任务",
+                        );
+                        broadcast_runtime_state_ext(&app, &rt);
+                    }
+                    break;
                 }
-                Some(Err(err)) => {
-                    let rt = agent.fail_task(task_id, &err);
-                    broadcast_runtime_state_ext(&app, &rt);
+                NlWaitOutcome::Cancelled => {
+                    // P1-01: never leave an active task without a Runner!
+                    if agent.is_active_task(task_id) {
+                        let rt = agent.finish_task(task_id, "stopped", "已取消记忆请求");
+                        broadcast_runtime_state_ext(&app, &rt);
+                    }
+                    break;
                 }
-                None => {}
+                NlWaitOutcome::Done(outcome) => {
+                    if agent.is_active_task(task_id) && agent.current_revision() == expected_rev {
+                        match outcome {
+                            Some(Ok(msg)) => {
+                                let rt = agent.finish_task(task_id, "completed", &msg);
+                                broadcast_runtime_state_ext(&app, &rt);
+                            }
+                            Some(Err(err)) => {
+                                let rt = agent.fail_task(task_id, &err);
+                                broadcast_runtime_state_ext(&app, &rt);
+                            }
+                            None => {
+                                let rt = agent.finish_task(task_id, "stopped", "已取消记忆请求");
+                                broadcast_runtime_state_ext(&app, &rt);
+                            }
+                        }
+                    } else if agent.is_active_task(task_id) {
+                        let rt = agent.finish_task(task_id, "stopped", "记忆请求已被中断取消");
+                        broadcast_runtime_state_ext(&app, &rt);
+                    }
+                    break;
+                }
             }
         }
+
         let mut slot = state.active_runner_tx.lock().unwrap();
         if let Some((tid, _)) = slot.as_ref() {
             if *tid == task_id {
@@ -604,6 +655,9 @@ pub async fn run_task(
     let mut bypass_level1_triggered = false;
     let mut bypass_level2_rebuilt = false;
     let mut adopted_memory_ids: HashSet<String> = HashSet::new();
+    // IDs of Planner-surfaced Candidate/Demoted memories (kept separate so arbitrary actions never auto-promote them).
+    let mut candidate_memory_ids: HashSet<String> = HashSet::new();
+    let mut verified_app_memory_adopted = false;
     let mut memory_usage_map: BTreeMap<String, MemoryUsageRecord> = BTreeMap::new();
     let mut involved_apps_set: HashSet<String> = HashSet::new();
     let mut sanitized_steps: Vec<SanitizedStep> = Vec::new();
@@ -951,6 +1005,9 @@ pub async fn run_task(
                 hot_stream.stop();
                 let _ = session.close().await;
                 let rt = agent.fail_task(task_id, &format!("压缩或缓存初始画面失败: {e}"));
+                if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+                    trace.mark_privacy_touched();
+                }
                 trace.finalize("failed", 0, 0.0);
                 if let Some(gen) = my_overlay_gen {
                     hide_overlay_if_gen_ext(&app, &cfg, gen);
@@ -970,6 +1027,9 @@ pub async fn run_task(
                 hot_stream.stop();
                 let _ = session.close().await;
                 let rt = agent.fail_task(task_id, &format!("发送首帧与任务指令失败: {e}"));
+                if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+                    trace.mark_privacy_touched();
+                }
                 trace.finalize("failed", 0, 0.0);
                 if let Some(gen) = my_overlay_gen {
                     hide_overlay_if_gen_ext(&app, &cfg, gen);
@@ -999,6 +1059,9 @@ pub async fn run_task(
             hot_stream.stop();
             let _ = session.close().await;
             let rt = agent.fail_task(task_id, &format!("采集初始桌面画面失败: {e}"));
+            if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
+                trace.mark_privacy_touched();
+            }
             trace.finalize("failed", 0, 0.0);
             if let Some(gen) = my_overlay_gen {
                 hide_overlay_if_gen_ext(&app, &cfg, gen);
@@ -2693,9 +2756,10 @@ pub async fn run_task(
                                     &session_bypassed_ids,
                                     PlannerRecallMode::Planning,
                                 );
-                                // P1-06: register surfaced Candidate/Demoted refs so verified execution can promote them
+                                // P1-06: register surfaced Candidate/Demoted refs separately so arbitrary clicks don't auto-promote them
                                 let now_ref = memory::now_ms();
                                 for r in planner_mem_res.surfaced_refs {
+                                    candidate_memory_ids.insert(r.memory_id.clone());
                                     memory_usage_map.entry(r.memory_id.clone()).or_insert_with(|| MemoryUsageRecord {
                                         memory_id: r.memory_id,
                                         scope: r.scope,
@@ -3046,19 +3110,21 @@ pub async fn run_task(
                                     if session_bypassed_ids.contains(mid) {
                                         continue;
                                     }
-                                    // P1-06: require strict app match for app experiences (only preferences have empty app_key)
-                                    let app_matches = if rec.scope == "preference" {
-                                        true
-                                    } else {
-                                        !rec.app_key.is_empty()
-                                            && !step_app.is_empty()
-                                            && (rec.app_key.eq_ignore_ascii_case(&step_app)
-                                                || step_app.to_lowercase().contains(&rec.app_key.to_lowercase()))
-                                    };
+                                    // P1-06: global preferences and Planner-surfaced unverified candidates MUST NOT
+                                    // be marked adopted merely on arbitrary screen_changed clicks — otherwise a global
+                                    // preference (e.g. "default Edge") falsely suppresses first-time Excel learning!
+                                    if rec.scope == "preference" || candidate_memory_ids.contains(mid) {
+                                        continue;
+                                    }
+                                    let app_matches = !rec.app_key.is_empty()
+                                        && !step_app.is_empty()
+                                        && (rec.app_key.eq_ignore_ascii_case(&step_app)
+                                            || step_app.to_lowercase().contains(&rec.app_key.to_lowercase()));
                                     if app_matches {
                                         rec.matched_steps.push(step_num);
                                         rec.outcome = "adopted".to_string();
                                         adopted_memory_ids.insert(mid.clone());
+                                        verified_app_memory_adopted = true;
                                     }
                                 }
                             }
@@ -3373,6 +3439,7 @@ pub async fn run_task(
                                 );
                                 let now_ref = memory::now_ms();
                                 for r in rescue_mem_res.surfaced_refs {
+                                    candidate_memory_ids.insert(r.memory_id.clone());
                                     memory_usage_map.entry(r.memory_id.clone()).or_insert_with(|| MemoryUsageRecord {
                                         memory_id: r.memory_id,
                                         scope: r.scope,
@@ -3648,8 +3715,9 @@ pub async fn run_task(
     let mut involved_apps_vec: Vec<String> = involved_apps_set.into_iter().collect();
     involved_apps_vec.sort();
     let memory_usage_vec: Vec<MemoryUsageRecord> = memory_usage_map.into_values().collect();
-    // P0-01: merge runner local flag with atomic source-latched `agent.is_task_privacy_touched()`
-    if privacy_touched || agent.is_task_privacy_touched() {
+    // P0-01: merge runner local flag with THIS task's dedicated immutable `task_privacy_latch`
+    // (unaffected even if a newer Task B has already started during session.close()!)
+    if privacy_touched || task_privacy_latch.load(Ordering::Acquire) {
         privacy_touched = true;
         trace.mark_privacy_touched();
     }
@@ -3676,9 +3744,10 @@ pub async fn run_task(
     )
     .unwrap_or(false);
 
-    // M4.5: Record lightweight deterministic dirty signals for future idle Dreaming
+    // M4.5 + P1-06: smooth_adopted_repeat ONLY holds when verified app experience/workflow was adopted
+    // (NEVER triggered by an unrelated global preference!)
     let smooth_adopted_repeat = task_succeeded
-        && !adopted_memory_ids.is_empty()
+        && verified_app_memory_adopted
         && steer_count == 0
         && stagnation_events == 0
         && session_bypassed_ids.is_empty()
