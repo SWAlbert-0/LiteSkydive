@@ -261,11 +261,13 @@ fn position_answer_below_pill(app: &AppHandle, ans: &tauri::WebviewWindow) {
         (dx, dy, m)
     };
 
-    if let Some(m) = monitor {
-        let min_x = m.x + 12;
-        let max_x = (m.x + m.width - ans_w - 12).max(min_x);
-        let min_y = m.y + 12;
-        let max_y = (m.y + m.height - ans_h - 60).max(min_y);
+    if let Some(work) = capture::work_area_containing_point(x + ans_w / 2, y + ans_h / 2)
+        .or_else(|| monitor.map(|m| m.as_rect()))
+    {
+        let min_x = work.x + 12;
+        let max_x = (work.x + work.width - ans_w - 12).max(min_x);
+        let min_y = work.y + 12;
+        let max_y = (work.y + work.height - ans_h - 12).max(min_y);
         x = x.clamp(min_x, max_x);
         y = y.clamp(min_y, max_y);
     }
@@ -606,16 +608,17 @@ pub fn set_pill_bounds(app: AppHandle, width: u32, height: u32) -> Result<(), St
                     pos.x
                 };
                 let mut new_y = pos.y;
-                // P2-02: clamp BOTH X and Y against the containing monitor's usable work area
-                // (reserving taskbar height at the bottom) so expanding to 4 lines or a prompt card
-                // near the bottom edge shifts upward instead of clipping buttons off-screen.
-                if let Some(mon) = monitor_containing_point(center_x, center_y) {
+                // P2-02: clamp BOTH X and Y against the true Windows `rcWork` work area of the
+                // containing monitor (respecting bottom, top, side, and multi-row taskbars at any DPI)
+                // so expanding to 4 lines or a prompt card shifts into view instead of clipping off-screen.
+                if let Some(work) = capture::work_area_containing_point(center_x, center_y)
+                    .or_else(|| monitor_containing_point(center_x, center_y).map(|m| m.as_rect()))
+                {
                     let margin = (8.0 * scale).round() as i32;
-                    let taskbar_pad = (52.0 * scale).round() as i32;
-                    let min_x = mon.x + margin;
-                    let max_x = (mon.x + mon.width - new_phys_w - margin).max(min_x);
-                    let min_y = mon.y + margin;
-                    let max_y = (mon.y + mon.height - new_phys_h - taskbar_pad).max(min_y);
+                    let min_x = work.x + margin;
+                    let max_x = (work.x + work.width - new_phys_w - margin).max(min_x);
+                    let min_y = work.y + margin;
+                    let max_y = (work.y + work.height - new_phys_h - margin).max(min_y);
                     new_x = new_x.clamp(min_x, max_x);
                     new_y = new_y.clamp(min_y, max_y);
                 }

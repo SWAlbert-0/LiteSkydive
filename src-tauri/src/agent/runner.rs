@@ -480,116 +480,241 @@ fn pill_hwnd_of(app: &AppHandle) -> Option<isize> {
     })
 }
 
-/// Strictly detects an unambiguous pure natural-language request to change the on-screen Answer
-/// Card's font color (P1-04). Rejects any mention of selections, paragraphs, slides, documents, or
-/// external desktop apps so real formatting tasks (e.g. "把选中的文字改成红色", "把 WPS 里的字体改成绿色")
-/// are NEVER swallowed by the local fast-path!
-fn parse_pure_answer_color_command(input: &str, answer_visible: bool) -> Option<(String, String)> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 28 {
+/// Parses an EXACT color token (with zero trailing characters) into `(hex, zh_label)`.
+fn parse_exact_color_token(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(&['的', '色'][..])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        if let Some(hex) = crate::config::sanitize_answer_color(trimmed) {
+            return Some((hex.clone(), hex));
+        }
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-
-    // Reject desktop app operations, document/selection targets, or compound inquiry questions
-    let non_pure_cues = [
-        "打开", "点击", "关闭", "保存", "发送", "输入", "搜索", "看看", "解释", "翻译", "总结",
-        "告诉", "什么", "为什么", "怎么", "哪", "word", "excel", "ppt", "wps", "vscode", "记事本",
-        "文档", "表格", "标题", "网页", "浏览器", "选中", "选区", "这段", "这一段", "那段", "段落",
-        "正文", "幻灯片", "单元格", "文本框", "代码", "聊天", "邮件", "微信", "笔记", "里面",
-        "里的", "中的", "?", "？",
+    let table: &[(&[&str], &str, &str)] = &[
+        (&["墨黑", "默认黑", "默认色", "默认", "纯黑", "黑", "black", "ink", "default"], "#0f172a", "墨黑色"),
+        (&["纯白", "白", "white"], "#ffffff", "白色"),
+        (&["天蓝", "深蓝", "科技蓝", "蓝", "blue"], "#2563eb", "蓝色"),
+        (&["珊瑚红", "深红", "红", "red"], "#dc2626", "红色"),
+        (&["翡翠绿", "翠绿", "绿", "green"], "#16a34a", "绿色"),
+        (&["琥珀黄", "琥珀", "金", "黄", "yellow", "amber", "gold"], "#d97706", "琥珀黄"),
+        (&["橘", "橙", "orange"], "#ea580c", "橙色"),
+        (&["紫罗兰", "紫", "purple", "violet"], "#7c3aed", "紫色"),
+        (&["玫瑰红", "粉", "pink", "rose"], "#db2777", "粉色"),
+        (&["蓝绿", "青", "cyan", "teal"], "#0891b2", "青色"),
+        (&["灰", "gray", "grey", "slate"], "#475569", "灰色"),
     ];
-    if non_pure_cues.iter().any(|c| lower.contains(c)) {
-        return None;
-    }
-
-    let explicit_answer_box = [
-        "回答框", "显示框", "回答字体", "回答颜色", "回答的字",
-    ]
-    .iter()
-    .any(|c| lower.contains(c));
-
-    // When the Answer Card is closed, ONLY match if the user explicitly references the answer box.
-    if !answer_visible && !explicit_answer_box {
-        return None;
-    }
-
-    let mentions_font = explicit_answer_box
-        || [
-            "字体", "字色", "字颜色", "把字", "字变", "字改", "字换", "文字颜色", "font color",
-            "text color",
-        ]
-        .iter()
-        .any(|c| lower.contains(c));
-    let mentions_change = [
-        "改", "换", "变", "设", "调", "恢复", "切", "用", "set", "change", "use",
-    ]
-    .iter()
-    .any(|c| lower.contains(c));
-    if !mentions_font || !mentions_change {
-        return None;
-    }
-
-    // 1. Explicit hex code (e.g. "#2563eb" or "#fff")
-    if let Some(idx) = trimmed.find('#') {
-        let rest = &trimmed[idx..];
-        let token: String = rest
-            .chars()
-            .take_while(|c| *c == '#' || c.is_ascii_hexdigit())
-            .collect();
-        if let Some(hex) = crate::config::sanitize_answer_color(&token) {
-            return Some((hex.clone(), hex));
-        }
-    }
-
-    // 2. Standard Chinese / English color keywords
-    let color_table: &[(&[&str], &str, &str)] = &[
-        (&["墨黑", "默认黑", "默认色", "默认", "纯黑", "黑色", "黑", "black"], "#0f172a", "墨黑色"),
-        (&["纯白", "白色", "白", "white"], "#ffffff", "白色"),
-        (&["天蓝", "深蓝", "科技蓝", "蓝色", "蓝", "blue"], "#2563eb", "蓝色"),
-        (&["珊瑚红", "深红", "红色", "红", "red"], "#dc2626", "红色"),
-        (&["翡翠绿", "翠绿", "绿色", "绿", "green"], "#16a34a", "绿色"),
-        (&["琥珀黄", "琥珀", "金色", "黄色", "黄", "yellow", "amber"], "#d97706", "琥珀黄"),
-        (&["橘色", "橙色", "橙", "orange"], "#ea580c", "橙色"),
-        (&["紫罗兰", "紫色", "紫", "purple", "violet"], "#7c3aed", "紫色"),
-        (&["玫瑰红", "粉色", "粉", "pink", "rose"], "#db2777", "粉色"),
-        (&["蓝绿", "青色", "青", "cyan", "teal"], "#0891b2", "青色"),
-        (&["灰色", "灰", "gray", "grey"], "#475569", "灰色"),
-    ];
-    for (keywords, hex, label) in color_table {
-        if keywords.iter().any(|k| lower.contains(k)) {
+    for (keys, hex, label) in table {
+        if keys.iter().any(|k| lower == *k) {
             return Some(((*hex).to_string(), (*label).to_string()));
         }
     }
     None
 }
 
-/// Pure classifier for whether a goal looks like a genuine question / screen explanation /
-/// translation / summarization (as opposed to a desktop manipulation command).
+/// Strictly matches ONLY complete, bounded short phrases requesting a font-color change on
+/// LiteSkydive's Answer Card (P1-A / P1-04). Rejects any extra target objects ("第一行", "第二页",
+/// "当前", "选中的", "WPS 里的") or compound actions ("再加粗", "并保存") via exact grammar
+/// matching with zero unconsumed leftovers!
+fn parse_pure_answer_color_command(input: &str, answer_visible: bool) -> Option<(String, String)> {
+    let mut s = input
+        .trim()
+        .trim_end_matches(&['。', '！', '!', '.', '，', ',', ' '][..])
+        .trim();
+    if s.is_empty() || s.chars().count() > 24 || s.contains('?') || s.contains('？') {
+        return None;
+    }
+
+    // Strip optional short polite prefixes (at most 2 passes)
+    let polite_prefixes = ["请帮我", "麻烦帮我", "请把", "帮我把", "麻烦把", "帮我", "麻烦", "请", "把", "将"];
+    for _ in 0..2 {
+        let mut stripped = false;
+        for p in polite_prefixes {
+            if let Some(rest) = s.strip_prefix(p) {
+                s = rest.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let explicit_subjects = [
+        "回答框的字体颜色",
+        "回答框字体颜色",
+        "回答框文字颜色",
+        "回答框的字体",
+        "回答框字体",
+        "回答框字色",
+        "回答框颜色",
+        "回答框的字",
+        "显示框字体颜色",
+        "显示框的字体",
+        "显示框字体",
+        "回答字体的颜色",
+        "回答字体颜色",
+        "回答的字体颜色",
+        "回答的字体",
+        "回答字体",
+        "回答颜色",
+        "回答的字",
+    ];
+    let generic_subjects = [
+        "字体的颜色",
+        "字体颜色",
+        "文字颜色",
+        "字颜色",
+        "字体",
+        "字色",
+        "字",
+        "颜色",
+    ];
+    let verbs = [
+        "切换成", "切换为", "修改为", "修改成", "更改为", "更改成", "恢复为", "恢复成",
+        "改成", "改为", "改回", "换成", "换为", "换回", "变成", "变为", "设为", "设成",
+        "调成", "调为", "修改", "更改", "调整", "恢复", "改", "换", "变", "用",
+    ];
+    let preps = ["为", "成", "到"];
+
+    fn match_subject<'a>(
+        text: &'a str,
+        explicit_subjects: &[&str],
+        generic_subjects: &[&str],
+        answer_visible: bool,
+    ) -> Option<(&'a str, bool)> {
+        for subj in explicit_subjects {
+            if let Some(rest) = text.strip_prefix(subj) {
+                return Some((rest.trim(), true));
+            }
+        }
+        if answer_visible {
+            for subj in generic_subjects {
+                if let Some(rest) = text.strip_prefix(subj) {
+                    return Some((rest.trim(), false));
+                }
+            }
+        }
+        None
+    }
+
+    fn strip_trailing_subject<'a>(
+        text: &'a str,
+        explicit_subjects: &[&str],
+        generic_subjects: &[&str],
+    ) -> (&'a str, bool) {
+        for subj in explicit_subjects {
+            if let Some(head) = text.strip_suffix(subj) {
+                return (head.trim(), true);
+            }
+        }
+        for subj in generic_subjects {
+            if let Some(head) = text.strip_suffix(subj) {
+                return (head.trim(), false);
+            }
+        }
+        (text, false)
+    }
+
+    // Pattern 1: <subject> + <verb> + <color> [optional trailing subject]
+    // e.g. "字体改成白色", "回答框字体改回默认", "字色改成 #10B981"
+    if let Some((after_subj, _is_explicit)) =
+        match_subject(s, &explicit_subjects, &generic_subjects, answer_visible)
+    {
+        for v in verbs {
+            if let Some(after_verb) = after_subj.strip_prefix(v) {
+                let tail = after_verb.trim();
+                if let Some(c) = parse_exact_color_token(tail) {
+                    return Some(c);
+                }
+                let (color_part, _) =
+                    strip_trailing_subject(tail, &explicit_subjects, &generic_subjects);
+                if let Some(c) = parse_exact_color_token(color_part) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    // Pattern 2: <verb> + <subject> + <prep> + <color>
+    // e.g. "修改回答字体的颜色为绿色", "调整字体颜色成红色"
+    for v in verbs {
+        if let Some(after_verb) = s.strip_prefix(v) {
+            let after_verb = after_verb.trim();
+            if let Some((after_subj, _is_explicit)) =
+                match_subject(after_verb, &explicit_subjects, &generic_subjects, answer_visible)
+            {
+                for p in preps {
+                    if let Some(color_str) = after_subj.strip_prefix(p) {
+                        if let Some(c) = parse_exact_color_token(color_str) {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+            // Pattern 3: <verb> + <color> + <subject>
+            // e.g. "换成蓝色字体", "改回默认颜色", "用白色回答字体"
+            let (color_part, explicit_tail) =
+                strip_trailing_subject(after_verb, &explicit_subjects, &generic_subjects);
+            if color_part != after_verb && (answer_visible || explicit_tail) {
+                if let Some(c) = parse_exact_color_token(color_part) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Detects explicit desktop manipulation intent (P0-B) so action goals like
+/// "帮我打开计算器好吗？" or "打开浏览器搜索什么是 Rust" are NEVER misclassified as pure inquiries.
+fn looks_like_desktop_action_goal(goal: &str) -> bool {
+    let lower = goal.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let action_cues = [
+        "打开", "启动", "点击", "点一下", "关闭", "关掉", "退出", "保存", "新建", "创建",
+        "删除", "发送", "发给", "搜索", "搜一下", "查找", "输入", "写入", "写一篇", "写一封",
+        "下载", "上传", "复制", "粘贴", "拖拽", "拖动", "滚动", "切换", "最小化", "最大化",
+        "登录", "安装", "运行", "执行", "算一下", "计算", "加粗", "居中", "导出", "打印",
+        "整理文件", "重命名", "移动到", "放到",
+        "open ", "launch ", "click ", "close ", "save ", "delete ", "send ", "search ",
+        "type ", "run ", "install ", "download ",
+    ];
+    action_cues.iter().any(|c| lower.contains(c))
+}
+
+/// Pure classifier for whether a goal looks like a genuine read-only question / screen explanation /
+/// translation / summarization (P0-B). Desktop manipulation verbs ALWAYS disqualify it, and a bare
+/// trailing `?` alone never grants Verifier exemption.
 fn looks_like_inquiry_goal(goal: &str) -> bool {
     let trimmed = goal.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || looks_like_desktop_action_goal(trimmed) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if trimmed.ends_with('?') || trimmed.ends_with('？') {
-        return true;
-    }
     let inquiry_cues = [
         "什么", "为什么", "怎么回事", "解释", "翻译", "总结", "概括", "含义", "意思", "是谁",
         "多少", "哪里错了", "报错", "错误原因", "介绍一下", "讲一下", "说明一下", "分析一下",
-        "你是谁", "什么模型", "用的模型", "看一下", "看看这个", "帮我看",
-        "what is", "what does", "why ", "explain", "translate", "summarize",
+        "你是谁", "什么模型", "用的模型", "看看这个", "帮我看", "怎么样", "如何",
+        "what is", "what does", "what model", "why ", "explain", "translate", "summarize",
     ];
     inquiry_cues.iter().any(|c| lower.contains(c))
 }
 
-/// Pure, decoupled policy deciding Answer Card display vs Completion Verification bypass (P0-01):
-/// - Multi-step desktop tasks (`executed_physical_steps > 0`) NEVER open the Answer Card and
-///   NEVER bypass Completion Verification regardless of `keep_content` or `display_mode`.
-/// - Once Completion Verification has rejected at least once (`verify_reject_count > 0`),
-///   display parameters can NEVER bypass Verifier or `MAX_VERIFY_REJECTS` human confirmation.
-/// - Zero-step fast-path requires genuine inquiry intent OR trusted answer-card color-change intent.
+/// Pure, decoupled policy deciding Answer Card display vs Completion Verification bypass (P0-01, P0-B):
+/// - Multi-step desktop tasks (`executed_physical_steps > 0`), previously rejected tasks
+///   (`verify_reject_count > 0`), and tasks with mid-flight steering (`has_steer_history`)
+///   NEVER bypass Completion Verification.
+/// - Zero-step fast-path requires genuine read-only inquiry intent OR exact answer-card recolor intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FinishDisplayPolicy {
     open_answer_card: bool,
@@ -597,17 +722,23 @@ struct FinishDisplayPolicy {
     preserve_existing_content: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_finish_policy(
     status: &str,
     executed_physical_steps: u32,
     verify_reject_count: u32,
+    has_steer_history: bool,
     display_mode: Option<&str>,
     font_color: Option<&str>,
     keep_content: bool,
     goal: &str,
     answer_visible: bool,
 ) -> FinishDisplayPolicy {
-    if status != "completed" || executed_physical_steps > 0 || verify_reject_count > 0 {
+    if status != "completed"
+        || executed_physical_steps > 0
+        || verify_reject_count > 0
+        || has_steer_history
+    {
         return FinishDisplayPolicy {
             open_answer_card: false,
             skip_verify: false,
@@ -616,18 +747,16 @@ fn classify_finish_policy(
     }
 
     let trusted_inquiry = looks_like_inquiry_goal(goal);
+    // P0-B: reuse ONLY the strict exact-template parser (or explicit answer-box mention with zero
+    // desktop action verbs) — no loose case-sensitive substring bypass!
+    let lower_goal = goal.to_ascii_lowercase();
+    let explicit_answer_box = (lower_goal.contains("回答框")
+        || lower_goal.contains("显示框")
+        || lower_goal.contains("回答字体")
+        || lower_goal.contains("回答颜色"))
+        && !looks_like_desktop_action_goal(goal);
     let trusted_recolor = font_color.is_some()
-        && (parse_pure_answer_color_command(goal, answer_visible).is_some()
-            || goal.contains("回答框")
-            || goal.contains("回答字体")
-            || goal.contains("回答颜色")
-            || (answer_visible
-                && (goal.contains("字体") || goal.contains("颜色") || goal.contains("字色"))
-                && !goal.contains("选中")
-                && !goal.contains("word")
-                && !goal.contains("wps")
-                && !goal.contains("幻灯片")
-                && !goal.contains("段落")));
+        && (parse_pure_answer_color_command(goal, answer_visible).is_some() || explicit_answer_box);
 
     let model_requested_toast = display_mode == Some("toast");
     let open_answer_card = (!model_requested_toast && trusted_inquiry) || trusted_recolor;
@@ -638,6 +767,28 @@ fn classify_finish_policy(
         open_answer_card,
         skip_verify: open_answer_card,
         preserve_existing_content,
+    }
+}
+
+/// Settles a fast-path color task cleanly so a Revision change during disk save can NEVER
+/// leave an orphan `active=true` task without a Runner (P0-A).
+fn settle_fast_color_task(
+    agent: &AgentController,
+    task_id: u64,
+    start_rev: u64,
+    msg: &str,
+) -> Option<crate::agent::RuntimeState> {
+    if !agent.is_active_task(task_id) {
+        return None;
+    }
+    if agent.current_revision() == start_rev {
+        Some(agent.finish_task(task_id, "completed", msg))
+    } else {
+        Some(agent.finish_task(
+            task_id,
+            "stopped",
+            &format!("{msg}（期间收到打断，已结束快捷改色）"),
+        ))
     }
 }
 
@@ -674,7 +825,7 @@ fn is_nl_memory_query(input: &str) -> bool {
 pub async fn run_task(
     app: AppHandle,
     task_id: u64,
-    goal: String,
+    mut goal: String,
     cfg: AppConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<RunnerCommand>,
 ) {
@@ -685,36 +836,86 @@ pub async fn run_task(
     let task_privacy_latch = agent.task_privacy_latch(task_id);
 
     // Zero-latency local fast path when the Answer Card is already open (or user explicitly
-    // references the answer box) and asks purely to change its font color (P1-04, P2-03).
-    // Strictly verifies task ownership, revision, and pending Stop/Steer BEFORE any side effect!
-    let answer_open_at_start = is_answer_card_visible_ext(&app);
-    if let Some((hex, label)) = parse_pure_answer_color_command(&goal, answer_open_at_start) {
-        let start_rev = agent.current_revision();
-        let cancelled_early = matches!(
-            cmd_rx.try_recv(),
-            Ok(RunnerCommand::Stop) | Ok(RunnerCommand::Interrupt) | Ok(RunnerCommand::Steer(_))
-        );
-        if !cancelled_early
-            && agent.is_active_task(task_id)
-            && agent.current_revision() == start_rev
-        {
-            let msg = if is_answer_card_visible_ext(&app) {
-                match show_answer_card_ext(&app, &goal, "", Some(&hex), true) {
-                    Ok(()) => format!("已将回答框字体颜色改为{label}"),
-                    Err(e) => format!("回答框本次已改为{label}，但配置保存失败：{e}"),
+    // references the answer box) and asks purely to change its font color (P0-A, P1-A, P2-03).
+    // - Never discards a queued `Steer` (either handles consecutive color steer or falls through
+    //   into the normal Runner loop with `goal = new_text`).
+    // - Always settles `agent` before exiting so no orphan `active=true` task can ever remain!
+    loop {
+        let answer_open_now = is_answer_card_visible_ext(&app);
+        let Some((hex, label)) = parse_pure_answer_color_command(&goal, answer_open_now) else {
+            break;
+        };
+
+        // Drain any already-queued command BEFORE performing side effects so a Steer is never lost.
+        let mut steered_goal: Option<String> = None;
+        let mut aborted = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                RunnerCommand::Steer(new_text) => steered_goal = Some(new_text),
+                RunnerCommand::Stop | RunnerCommand::Interrupt => {
+                    aborted = true;
+                    break;
                 }
-            } else {
-                match persist_answer_font_color_ext(&app, &hex) {
-                    Ok(_) => format!("已将默认回答字体颜色改为{label}"),
-                    Err(e) => format!("保存回答字体颜色失败：{e}"),
-                }
-            };
-            if agent.is_active_task(task_id) && agent.current_revision() == start_rev {
-                let rt = agent.finish_task(task_id, "completed", &msg);
+                _ => {}
+            }
+        }
+        if aborted {
+            if agent.is_active_task(task_id) {
+                let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
                 broadcast_runtime_state_ext(&app, &rt);
             }
-        } else if agent.is_active_task(task_id) {
-            let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
+            let mut slot = state.active_runner_tx.lock().unwrap();
+            if let Some((tid, _)) = slot.as_ref() {
+                if *tid == task_id {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+        if let Some(new_text) = steered_goal {
+            goal = new_text;
+            continue;
+        }
+
+        let start_rev = agent.current_revision();
+        if !agent.is_active_task(task_id) {
+            let mut slot = state.active_runner_tx.lock().unwrap();
+            if let Some((tid, _)) = slot.as_ref() {
+                if *tid == task_id {
+                    *slot = None;
+                }
+            }
+            return;
+        }
+
+        let msg = if is_answer_card_visible_ext(&app) {
+            match show_answer_card_ext(&app, &goal, "", Some(&hex), true) {
+                Ok(()) => format!("已将回答框字体颜色改为{label}"),
+                Err(e) => format!("回答框本次已改为{label}，但配置保存失败：{e}"),
+            }
+        } else {
+            match persist_answer_font_color_ext(&app, &hex) {
+                Ok(_) => format!("已将默认回答字体颜色改为{label}"),
+                Err(e) => format!("保存回答字体颜色失败：{e}"),
+            }
+        };
+
+        // Check if a Steer arrived while disk save was running; if so, continue with it instead of dropping it!
+        let mut post_steer: Option<String> = None;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let RunnerCommand::Steer(new_text) = cmd {
+                post_steer = Some(new_text);
+            }
+        }
+        if let Some(new_text) = post_steer {
+            if agent.is_active_task(task_id) {
+                goal = new_text;
+                continue;
+            }
+        }
+
+        // P0-A: ALWAYS settle `agent` if this task is still active before clearing the runner slot!
+        if let Some(rt) = settle_fast_color_task(&agent, task_id, start_rev, &msg) {
             broadcast_runtime_state_ext(&app, &rt);
         }
         let mut slot = state.active_runner_tx.lock().unwrap();
@@ -2737,6 +2938,7 @@ pub async fn run_task(
                                     &status,
                                     executed_physical_steps,
                                     verify_reject_count,
+                                    !steer_history.trim().is_empty(),
                                     display_mode.as_deref(),
                                     font_color.as_deref(),
                                     keep_content,
@@ -4920,7 +5122,11 @@ mod tests {
         // When card is closed, generic "把字体改成白色" must NOT fire (could be Word/PPT!)
         assert!(parse_pure_answer_color_command("把字体改成白色", false).is_none());
 
-        // P1-04: real desktop formatting / selection / compound inquiry MUST NOT hit local fast-path
+        // P1-04 / P1-A: real desktop formatting / selection / positional / compound actions MUST NOT hit fast-path
+        assert!(parse_pure_answer_color_command("把第一行字体改成红色", true).is_none());
+        assert!(parse_pure_answer_color_command("把第二页字体改成蓝色", true).is_none());
+        assert!(parse_pure_answer_color_command("把当前字体改成绿色", true).is_none());
+        assert!(parse_pure_answer_color_command("把字体改成红色再加粗", true).is_none());
         assert!(parse_pure_answer_color_command("把选中的文字改成红色", true).is_none());
         assert!(parse_pure_answer_color_command("把这一段字体改成蓝色", true).is_none());
         assert!(parse_pure_answer_color_command("把幻灯片文字设为白色", true).is_none());
@@ -4937,6 +5143,7 @@ mod tests {
             "completed",
             3,
             0,
+            false,
             Some("card"),
             None,
             true,
@@ -4951,6 +5158,7 @@ mod tests {
             "completed",
             0,
             2,
+            false,
             Some("card"),
             None,
             true,
@@ -4960,25 +5168,50 @@ mod tests {
         assert!(!p_rejected.skip_verify);
         assert!(!p_rejected.open_answer_card);
 
-        // P0-01 case 3: zero-step desktop manipulation command with display_mode="card" cannot skip Verifier
-        let p_fake_zero = classify_finish_policy(
+        // P0-B cases: zero-step desktop action commands (even with ? or "什么"/"翻译"/"报错") MUST NOT skip Verifier
+        for action_goal in [
+            "打开记事本并保存文件",
+            "帮我打开计算器好吗？",
+            "帮我看一下并关闭这个报错窗口",
+            "打开浏览器搜索什么是 Rust",
+            "把这段文字翻译后保存到记事本",
+        ] {
+            let p = classify_finish_policy(
+                "completed",
+                0,
+                0,
+                false,
+                Some("card"),
+                None,
+                false,
+                action_goal,
+                false,
+            );
+            assert!(!p.skip_verify, "goal `{action_goal}` must NOT skip Verifier");
+            assert!(!p.open_answer_card, "goal `{action_goal}` must NOT open card");
+        }
+
+        // P0-B case: initial inquiry steered mid-flight into another command MUST NOT keep Verifier exemption
+        let p_steered = classify_finish_policy(
             "completed",
             0,
             0,
+            true,
             Some("card"),
             None,
             false,
-            "打开记事本并保存文件",
+            "屏幕上这个报错是什么意思？",
             false,
         );
-        assert!(!p_fake_zero.skip_verify);
-        assert!(!p_fake_zero.open_answer_card);
+        assert!(!p_steered.skip_verify);
+        assert!(!p_steered.open_answer_card);
 
         // Genuine zero-step inquiry DOES open Answer Card & skip desktop-diff Verifier
         let p_inquiry = classify_finish_policy(
             "completed",
             0,
             0,
+            false,
             Some("card"),
             None,
             false,
@@ -4988,6 +5221,33 @@ mod tests {
         assert!(p_inquiry.open_answer_card);
         assert!(p_inquiry.skip_verify);
         assert!(!p_inquiry.preserve_existing_content);
+    }
+
+    #[test]
+    fn fast_color_revision_change_never_leaves_orphan_active_task() {
+        // P0-A: if Revision bumps during disk save, settle_fast_color_task MUST still finish
+        // the active task so no orphan `active=true` state without a Runner can ever remain!
+        let agent = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == cfg.controller_provider) {
+            p.api_key = "sk-test-dummy".to_string();
+        }
+        let (rt_start, is_new) = agent
+            .submit_or_steer("把字体改成白色".to_string(), &cfg)
+            .unwrap();
+        assert!(is_new);
+        let tid = rt_start.task_id.unwrap();
+        let start_rev = rt_start.revision;
+
+        // Simulate mid-save typing pause / takeover bumping Revision
+        let _ = agent.bump_revision_on_typing(tid, true);
+        assert_ne!(agent.current_revision(), start_rev);
+        assert!(agent.is_active_task(tid));
+
+        let settled = settle_fast_color_task(&agent, tid, start_rev, "已将回答框字体颜色改为白色")
+            .expect("must settle active task even after Revision bump");
+        assert!(!settled.active);
+        assert!(!agent.is_active_task(tid));
     }
 
     #[test]

@@ -340,7 +340,15 @@ pub async fn execute_primitive(
                     };
                     cb(preview, false);
                 }
-                let trail = input::drag_mouse_smooth(&monitor_clone, fx, fy, tx, ty, is_cancelled)?;
+                let trail = input::drag_mouse_smooth(
+                    &monitor_clone,
+                    fx,
+                    fy,
+                    tx,
+                    ty,
+                    &is_cancelled,
+                    || verify_points_safe(&[(fx, fy), (tx, ty)]),
+                )?;
                 Ok((format!("dragged ({fx},{fy}) -> ({tx},{ty})"), Some(trail), true, None))
             }
             Action::Scroll {

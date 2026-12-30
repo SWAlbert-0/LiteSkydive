@@ -107,6 +107,43 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
     monitors
 }
 
+/// Returns the true Windows desktop work area (`MONITORINFO.rcWork`, excluding bottom/top/side/
+/// double-height taskbars) for the monitor nearest to physical screen coordinate `(x, y)` (P2-02).
+#[cfg(windows)]
+pub fn work_area_containing_point(x: i32, y: i32) -> Option<WindowRect> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let r = info.rcWork;
+            return Some(WindowRect {
+                x: r.left,
+                y: r.top,
+                width: (r.right - r.left).max(1),
+                height: (r.bottom - r.top).max(1),
+            });
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn work_area_containing_point(_x: i32, _y: i32) -> Option<WindowRect> {
+    resolve_monitor("primary").ok().map(|m| m.as_rect())
+}
+
 #[cfg(not(windows))]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     vec![MonitorInfo {
