@@ -674,6 +674,110 @@ fn parse_pure_answer_color_command(input: &str, answer_visible: bool) -> Option<
     None
 }
 
+const CHAINED_ACTION_CONNECTORS: &[&str] = &[
+    "并", "然后", "之后", "翻译后", "接着", "顺便", "and then", "then ", "after that",
+];
+
+const DIRECT_DESKTOP_ACTION_VERBS: &[&str] = &[
+    "打开", "启动", "点击", "点一下", "关闭", "关掉", "退出", "保存", "新建", "创建",
+    "删除", "清空", "卸载", "勾选", "取消勾选", "替换", "发送", "发给", "搜索", "搜一下",
+    "查找", "输入", "写入", "写一篇", "写一封", "下载", "上传", "复制", "粘贴", "拖拽",
+    "拖动", "滚动", "切换", "最小化", "最大化", "登录", "安装", "重装", "运行", "执行",
+    "算一下", "计算", "加粗", "居中", "导出", "打印", "整理文件", "重命名", "移动到", "放到",
+    "open ", "launch ", "click ", "close ", "save ", "delete ", "send ", "search ",
+    "type ", "run ", "install ", "download ", "uninstall ", "check ", "replace ",
+];
+
+fn has_chained_action_connector(lower: &str) -> bool {
+    CHAINED_ACTION_CONNECTORS.iter().any(|c| lower.contains(c))
+}
+
+/// Detects explicit imperative prefixes combined with a desktop verb (e.g. `"帮我打开"`,
+/// `"请关闭"`, `"把..."`), which ALWAYS indicate an execution request even inside a question.
+fn has_prefixed_imperative_action(lower: &str) -> bool {
+    let s = lower.trim();
+    if s.starts_with("把") || s.starts_with("将") {
+        return true;
+    }
+    const IMPERATIVE_PREFIXES: &[&str] = &[
+        "帮我", "请", "麻烦", "给我", "替我", "去", "立刻", "马上", "现在", "先",
+    ];
+    for pref in IMPERATIVE_PREFIXES {
+        for verb in DIRECT_DESKTOP_ACTION_VERBS {
+            let pat = format!("{pref}{verb}");
+            if s.contains(&pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detects direct imperative execution commands (either prefixed like `"帮我打开..."` / `"把..."`,
+/// or bare leading desktop verb like `"打开浏览器..."`).
+fn has_direct_imperative_action(lower: &str) -> bool {
+    let s = lower.trim();
+    has_prefixed_imperative_action(s) || DIRECT_DESKTOP_ACTION_VERBS.iter().any(|v| s.starts_with(v))
+}
+
+/// Detects explicit hypothetical / procedural / how-to / answer-only questions (e.g.
+/// `"如果让你启动游戏，流程是什么"`, `"回答一下，如果让你启动一款游戏，流程是什么"`,
+/// `"使用回答框回答刚刚的问题"`, `"如何关闭 Windows 自动更新？"`, `"启动游戏一般是什么步骤？"`),
+/// while strictly rejecting any chained action or imperative desktop execution command.
+fn looks_like_hypothetical_or_howto_inquiry(lower: &str) -> bool {
+    if has_chained_action_connector(lower) || has_prefixed_imperative_action(lower) {
+        return false;
+    }
+    // Conceptual procedural questions (even if topic starts with a gerund like "启动游戏一般是什么步骤？")
+    let procedural_question_cues = [
+        "流程是什么",
+        "步骤是什么",
+        "是什么流程",
+        "是什么步骤",
+        "一般流程",
+        "一般步骤",
+        "原理是什么",
+    ];
+    if procedural_question_cues.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    if has_direct_imperative_action(lower) {
+        return false;
+    }
+    let explicit_answer_cues = [
+        "回答一下",
+        "回答刚才",
+        "回答刚刚",
+        "回答上面",
+        "回答这个问题",
+        "回答我的问题",
+        "用回答框回答",
+        "使用回答框回答",
+        "在回答框里回答",
+        "在回答框中回答",
+    ];
+    if explicit_answer_cues.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    let howto_question_cues = ["怎么操作", "如何操作", "怎么实现", "如何实现"];
+    if howto_question_cues.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
+    let hypothetical_or_howto_prefix = [
+        "如果让你", "假如让你", "假设让你", "如果要你", "怎么", "如何", "请问怎么", "请问如何",
+        "how to ", "how do ", "what is the process", "if you were to ",
+    ];
+    let question_tail = ["什么", "怎么", "如何", "流程", "步骤", "方法", "原理", "?", "？"];
+    if hypothetical_or_howto_prefix
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!("，{p}")) || lower.contains(&format!(",{p}")))
+        && question_tail.iter().any(|q| lower.contains(q))
+    {
+        return true;
+    }
+    false
+}
+
 /// Detects explicit desktop manipulation intent OR multi-step chained-action clauses (P0-B, P1-02)
 /// so action goals like "帮我打开计算器好吗？", "帮我看看并勾选这个选项", or "把这段文字翻译后替换原文"
 /// are NEVER misclassified as read-only inquiries eligible to skip Completion Verification.
@@ -682,30 +786,29 @@ fn looks_like_desktop_action_goal(goal: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
-    let action_or_chain_cues = [
-        // Explicit desktop actions
-        "打开", "启动", "点击", "点一下", "关闭", "关掉", "退出", "保存", "新建", "创建",
-        "删除", "清空", "卸载", "勾选", "取消勾选", "替换", "发送", "发给", "搜索", "搜一下",
-        "查找", "输入", "写入", "写一篇", "写一封", "下载", "上传", "复制", "粘贴", "拖拽",
-        "拖动", "滚动", "切换", "最小化", "最大化", "登录", "安装", "重装", "运行", "执行",
-        "算一下", "计算", "加粗", "居中", "导出", "打印", "整理文件", "重命名", "移动到", "放到",
-        "open ", "launch ", "click ", "close ", "save ", "delete ", "send ", "search ",
-        "type ", "run ", "install ", "download ", "uninstall ", "check ", "replace ",
-        // Compound / sequential action connectors (P1-02: conservatively require Verifier)
-        "并", "然后", "之后", "翻译后", "接着", "顺便", "and then", "then ", "after that",
-    ];
-    action_or_chain_cues.iter().any(|c| lower.contains(c))
+    has_chained_action_connector(&lower)
+        || DIRECT_DESKTOP_ACTION_VERBS.iter().any(|c| lower.contains(c))
 }
 
 /// Pure classifier for whether a goal looks like a genuine read-only question / screen explanation /
-/// translation / summarization (P0-B). Desktop manipulation verbs ALWAYS disqualify it, and a bare
-/// trailing `?` alone never grants Verifier exemption.
+/// hypothetical procedural question / translation / summarization (P0-B). Direct imperative desktop
+/// actions and chained-action clauses ALWAYS disqualify it, and a bare trailing `?` alone never
+/// grants Verifier exemption.
 fn looks_like_inquiry_goal(goal: &str) -> bool {
     let trimmed = goal.trim();
-    if trimmed.is_empty() || looks_like_desktop_action_goal(trimmed) {
+    if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if has_chained_action_connector(&lower) {
+        return false;
+    }
+    if looks_like_hypothetical_or_howto_inquiry(&lower) {
+        return true;
+    }
+    if looks_like_desktop_action_goal(trimmed) {
+        return false;
+    }
     let inquiry_cues = [
         "什么", "为什么", "怎么回事", "解释", "翻译", "总结", "概括", "含义", "意思", "是谁",
         "多少", "哪里错了", "报错", "错误原因", "介绍一下", "讲一下", "说明一下", "分析一下",
@@ -3395,7 +3498,27 @@ pub async fn run_task(
                                         if !tool_results.is_empty() {
                                             let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                         }
-                                        let rt = agent.finish_task(task_id, final_outcome, &final_summary);
+                                        // If a zero-step verified Q&A returned display_mode="card" after verification,
+                                        // still display it on the Answer Card (never applying untrusted font_color here).
+                                        let show_verified_card = executed_physical_steps == 0
+                                            && verified
+                                            && display_mode.as_deref() == Some("card")
+                                            && !looks_like_unparsed_recolor_attempt(&goal);
+                                        if show_verified_card {
+                                            let _ = show_answer_card_ext(
+                                                &app,
+                                                &goal,
+                                                &final_summary,
+                                                None,
+                                                false,
+                                            );
+                                        }
+                                        let pill_status = if show_verified_card {
+                                            "已在屏幕显示回答".to_string()
+                                        } else {
+                                            final_summary.clone()
+                                        };
+                                        let rt = agent.finish_task(task_id, final_outcome, &pill_status);
                                         final_summary_text = final_summary.clone();
                                         broadcast_runtime_state_ext(&app, &rt);
                                         break 'main_loop;
@@ -5403,6 +5526,9 @@ mod tests {
             "帮我看看并清空回收站",
             "帮我看看并卸载这个软件",
             "把这段文字翻译后替换原文",
+            "帮我启动桌面上的游戏",
+            "如果看到弹窗就帮我关闭它",
+            "请帮我启动游戏然后回答一下流程是什么",
         ] {
             let p = classify_finish_policy(
                 "completed",
@@ -5417,6 +5543,30 @@ mod tests {
             );
             assert!(!p.skip_verify, "goal `{action_goal}` must NOT skip Verifier");
             assert!(!p.open_answer_card, "goal `{action_goal}` must NOT open card");
+        }
+
+        // Genuine hypothetical / procedural / explicit-answer questions DO open Answer Card!
+        for inquiry_goal in [
+            "屏幕上这个报错是什么意思？",
+            "如果让你启动游戏，流程是什么",
+            "回答一下，如果让你启动一款游戏，流程是什么",
+            "使用回答框回答刚刚的问题",
+            "如何关闭 Windows 自动更新？",
+            "启动游戏一般是什么步骤？",
+        ] {
+            let p = classify_finish_policy(
+                "completed",
+                0,
+                0,
+                false,
+                Some("card"),
+                None,
+                false,
+                inquiry_goal,
+                false,
+            );
+            assert!(p.open_answer_card, "goal `{inquiry_goal}` should open Answer Card");
+            assert!(p.skip_verify, "goal `{inquiry_goal}` should skip desktop-diff Verifier");
         }
 
         // P0-B case: initial inquiry steered mid-flight into another command MUST NOT keep Verifier exemption
