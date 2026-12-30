@@ -1548,6 +1548,25 @@ pub async fn run_task(
                             final_outcome = "stopped";
                             break 'main_loop;
                         }
+                        if choice == "restart_admin" {
+                            match privilege::restart_as_admin() {
+                                Ok(()) => {
+                                    let rt = agent.emergency_stop("正在以管理员身份重启 LiteSkydive");
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                    app.exit(0);
+                                    external_failure_cause = ExternalFailureCause::UipiBlocked;
+                                    final_outcome = "stopped";
+                                    break 'main_loop;
+                                }
+                                Err(e) => {
+                                    let rt = agent.fail_task(task_id, &format!("请求管理员重启失败: {e}"));
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                    external_failure_cause = ExternalFailureCause::UipiBlocked;
+                                    final_outcome = "failed";
+                                    break 'main_loop;
+                                }
+                            }
+                        }
 
                         // P1-01: if WS disconnected while paused, handle approval/grant then rebuild cleanly once
                         if disconnected_while_paused {
@@ -3346,7 +3365,8 @@ pub async fn run_task(
                             hot_stream.mark_action_burst();
                             update_terminal_buffer(&call.action, &mut terminal_input_buf, &mut last_terminal_hwnd);
 
-                            if outcome.receipt.code == "blocked_uipi" {
+                            let is_uipi_blocked = outcome.receipt.code == "blocked_uipi";
+                            if is_uipi_blocked {
                                 external_failure_cause = ExternalFailureCause::UipiBlocked;
                             }
 
@@ -3454,6 +3474,58 @@ pub async fn run_task(
                                 call_id: call.call_id,
                                 receipt_json: serde_json::to_string(&outcome.receipt).unwrap_or_default(),
                             });
+
+                            if is_uipi_blocked {
+                                // Deliver the blocked_uipi tool receipt cleanly so function-call
+                                // history stays paired, then pause with an actionable elevation card
+                                // instead of letting the model repeatedly click into Windows UIPI.
+                                for rem in calls_iter {
+                                    unanswered_call_ids.push(rem.call_id);
+                                }
+                                if !tool_results.is_empty() {
+                                    let _ = session
+                                        .deliver_tool_outputs_only(std::mem::take(&mut tool_results))
+                                        .await;
+                                }
+                                let _ = session.interrupt().await;
+                                awaiting_model = false;
+                                let card_id = uuid::Uuid::new_v4().to_string();
+                                set_active_prompt!(card_id.clone(), PendingInteraction::ManualPause);
+                                let card = UserPromptCard {
+                                    id: card_id,
+                                    kind: "manual".to_string(),
+                                    title: "目标窗口为管理员权限，普通权限无法点击".to_string(),
+                                    detail: format!(
+                                        "{}。你可以先手动点击后点「已手动操作，继续」，或点击「以管理员重启」后重新执行。",
+                                        outcome.receipt.detail
+                                    ),
+                                    risk_level: "medium".to_string(),
+                                    options: vec![
+                                        UserPromptOption {
+                                            id: "stop".to_string(),
+                                            label: "停止任务".to_string(),
+                                            style: "secondary".to_string(),
+                                        },
+                                        UserPromptOption {
+                                            id: "restart_admin".to_string(),
+                                            label: "以管理员重启".to_string(),
+                                            style: "secondary".to_string(),
+                                        },
+                                        UserPromptOption {
+                                            id: "continue".to_string(),
+                                            label: "已手动操作，继续".to_string(),
+                                            style: "primary".to_string(),
+                                        },
+                                    ],
+                                };
+                                update_subtitle(&app, &cfg, "目标窗口处于管理员权限，等待手动操作或提权重启…");
+                                if let Some(rt) = agent.pause_with_prompt(task_id, "manual", card) {
+                                    show_pill_ext(&app, false);
+                                    broadcast_runtime_state_ext(&app, &rt);
+                                }
+                                aborted_batch = true;
+                                break;
+                            }
 
                             last_roi_b64 = outcome.roi_image_b64;
                             last_post_action_jpg = outcome.frame_after_jpeg;

@@ -69,16 +69,59 @@ pub async fn execute_primitive(
         return blocked_outcome("stale_revision", "动作提案已因用户接管、纠偏或急停而过期作废", started);
     }
 
-    // 2. Privacy shield & blacklist fence
+    // Resolve target window(s) for coordinate-based mouse actions so privacy & UIPI checks
+    // inspect the ACTUAL window under the cursor (even when that window is not foreground!).
+    // Exclude LiteSkydive's own process windows (e.g. if pill hasn't teleported away yet).
+    let my_pid = std::process::id();
+    let mut point_targets: Vec<privilege::ForegroundWindowInfo> = Vec::new();
+    match action {
+        Action::Click { x, y, .. }
+        | Action::Scroll { x, y, .. }
+        | Action::Move {
+            x,
+            y,
+            relative: false,
+        } => {
+            let (px, py) = input::normalized_to_physical(monitor, *x, *y);
+            if let Some(win) = privilege::window_info_at_point(px, py) {
+                if win.pid != my_pid {
+                    point_targets.push(win);
+                }
+            }
+        }
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => {
+            let (fx, fy) = input::normalized_to_physical(monitor, *from_x, *from_y);
+            if let Some(win) = privilege::window_info_at_point(fx, fy) {
+                if win.pid != my_pid {
+                    point_targets.push(win);
+                }
+            }
+            let (tx, ty) = input::normalized_to_physical(monitor, *to_x, *to_y);
+            if let Some(win) = privilege::window_info_at_point(tx, ty) {
+                if win.pid != my_pid {
+                    point_targets.push(win);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 2. Privacy shield & blacklist fence (foreground + target window under cursor)
     if agent.snapshot().privacy_shield {
         return blocked_outcome("blocked_privacy_shield", "一键隐私遮蔽已开启，禁止执行", started);
     }
     if !allow_privacy_once {
-        if let Some(fg) = privilege::foreground_window_info() {
-            if let Some(matched) = match_privacy_blacklist(&fg, &cfg.privacy_blacklist) {
+        let fg_opt = privilege::foreground_window_info();
+        for win in fg_opt.iter().chain(point_targets.iter()) {
+            if let Some(matched) = match_privacy_blacklist(win, &cfg.privacy_blacklist) {
                 let mut out = blocked_outcome(
                     "blocked_privacy",
-                    &format!("前台窗口命中隐私黑名单「{matched}」({})", fg.title),
+                    &format!("目标窗口命中隐私黑名单「{matched}」({})", win.title),
                     started,
                 );
                 out.privacy_hit = Some(matched);
@@ -87,7 +130,7 @@ pub async fn execute_primitive(
         }
     }
 
-    // 3. UIPI check for physical input actions (when not elevated and target window is elevated)
+    // 3. UIPI check for physical input actions (when LiteSkydive is standard user & target is elevated)
     let needs_physical_input = matches!(
         action,
         Action::Click { .. }
@@ -98,17 +141,27 @@ pub async fn execute_primitive(
             | Action::PressKey { .. }
     );
     if needs_physical_input && !privilege::is_process_elevated() {
-        if let Some(fg) = privilege::foreground_window_info() {
-            if fg.is_elevated {
-                return blocked_outcome(
-                    "blocked_uipi",
-                    &format!(
-                        "目标窗口「{}」({}) 处于管理员提权状态，当前普通权限无法注入输入；请勿盲目重试，可提醒用户提权或手动处理",
-                        fg.title, fg.exe_name
-                    ),
-                    started,
-                );
-            }
+        let uipi_hit = if !point_targets.is_empty() {
+            point_targets.iter().find(|w| w.is_elevated).cloned()
+        } else {
+            privilege::foreground_window_info().filter(|w| w.is_elevated)
+        };
+        if let Some(target) = uipi_hit {
+            let label = if !target.title.trim().is_empty() {
+                target.title.clone()
+            } else if !target.exe_name.trim().is_empty() {
+                target.exe_name.clone()
+            } else {
+                "管理员权限窗口".to_string()
+            };
+            return blocked_outcome(
+                "blocked_uipi",
+                &format!(
+                    "目标窗口「{label}」({}) 处于管理员提权状态，当前普通权限无法注入输入（Windows UIPI 限制）；请勿盲目重试，需用户手动操作或以管理员身份重启 LiteSkydive",
+                    target.exe_name
+                ),
+                started,
+            );
         }
     }
 
