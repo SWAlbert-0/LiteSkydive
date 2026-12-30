@@ -4691,8 +4691,15 @@ pub async fn run_task(
         dirty_signals.push("demoted".to_string());
     }
     let learning_eligible = !privacy_touched;
+    // P1-01: only attach trace_slug to dirty_apps when trace recording is enabled on disk,
+    // so non-persisted runs never plant phantom trace IDs that block dirty-app cleanup.
+    let persisted_trace_id = if cfg.trace_recording_enabled {
+        task_slug.as_str()
+    } else {
+        ""
+    };
     memory::record_task_end_and_dirty_signals(
-        &task_slug,
+        persisted_trace_id,
         &involved_apps_vec,
         &dirty_signals,
         any_demoted || !session_bypassed_ids.is_empty(),

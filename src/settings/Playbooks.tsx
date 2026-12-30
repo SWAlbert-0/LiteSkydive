@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -147,6 +147,7 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
   const [organizing, setOrganizing] = useState(false);
   const [organizeProgress, setOrganizeProgress] = useState("");
   const [organizeError, setOrganizeError] = useState<{ seq: number; message: string } | null>(null);
+  const lastAppliedSeqRef = useRef(0);
 
   // Header "..." menu & clear confirmation
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
@@ -220,6 +221,12 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
 
     const applyProgressEvent = (payload: OrganizeProgressEvent | null | undefined, fromSnapshot: boolean) => {
       if (cancelled || !payload) return;
+      // P2-02: monotonically reject older snapshots/events so an in-flight snapshot arriving
+      // after a newer terminal `done` event can NEVER regress UI back to "整理中"
+      if (payload.seq < lastAppliedSeqRef.current) return;
+      if (fromSnapshot && payload.seq === lastAppliedSeqRef.current) return;
+      lastAppliedSeqRef.current = payload.seq;
+
       if (payload.stage === "done") {
         setOrganizing(false);
         setOrganizeProgress("");
@@ -293,12 +300,18 @@ export function Playbooks({ autoLearning, onToggleAutoLearning }: PlaybooksProps
         setStatus(res.message);
         setOrganizeError(null);
       } else {
-        setOrganizeError((prev) => ({ seq: prev?.seq ?? 0, message: res.message }));
+        setOrganizeError((prev) => ({
+          seq: Math.max(prev?.seq ?? 0, lastAppliedSeqRef.current),
+          message: res.message,
+        }));
         setStatus("");
       }
       await refreshAll(true);
     } catch (error) {
-      setOrganizeError({ seq: 0, message: `整理失败：${String(error)}（已有记忆已保留，可重试）` });
+      setOrganizeError((prev) => ({
+        seq: Math.max(prev?.seq ?? 0, lastAppliedSeqRef.current),
+        message: `整理失败：${String(error)}（已有记忆已保留，可重试）`,
+      }));
       setStatus("");
     } finally {
       setOrganizing(false);

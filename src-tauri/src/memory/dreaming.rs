@@ -1,7 +1,7 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -129,29 +129,100 @@ fn emit_organize_progress(
     }
 }
 
-/// Pure eligibility rule deciding whether a dirty app marker can safely be cleared after
-/// Dreaming (P1-02, P2-01):
-/// 1. Must NOT be in `unincluded_apps` (excluded by the 4-trace / 6000-char prompt budget).
-/// 2. Must NOT have received newer dirty updates since snapshot.
-/// 3. ALL `marker.trace_ids` must already be present in `consumed_trace_ids` (protects apps
-///    whose traces fell outside the 24-dir / 6-trace candidate collection scan!).
-fn should_clear_dirty_app(
+/// Availability classification for an unconsumed `trace_id` recorded in `DirtyAppMarker` (P1-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTraceAvailability {
+    /// Trace exists on disk, is readable, finished, learning-eligible, and not forgotten -> keep dirty.
+    Available,
+    /// Trace never existed on disk (`NotFound`: recording disabled or pruned by rolling retention),
+    /// or its metadata is permanently ineligible / forgotten -> prune from marker WITHOUT fabricating
+    /// into `consumed_trace_ids`.
+    PermanentlyUnavailable,
+    /// Non-`NotFound` IO error (temporary lock / permission / transient FS failure) -> keep dirty.
+    TransientIoError,
+}
+
+fn inspect_pending_trace_availability(
+    traces_dir: &Path,
+    st: &MemoryState,
     app_key: &str,
-    marker: &DirtyAppMarker,
+    tid: &str,
+) -> PendingTraceAvailability {
+    if tid.is_empty() || tid.contains('/') || tid.contains('\\') || tid.contains("..") {
+        return PendingTraceAvailability::PermanentlyUnavailable;
+    }
+    let meta_path = traces_dir.join(tid).join("meta.json");
+    let raw = match std::fs::read_to_string(&meta_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return PendingTraceAvailability::PermanentlyUnavailable;
+        }
+        Err(_) => return PendingTraceAvailability::TransientIoError,
+    };
+    let Ok(meta) = serde_json::from_str::<crate::telemetry::TraceMeta>(&raw) else {
+        return PendingTraceAvailability::PermanentlyUnavailable;
+    };
+    let Some(finished_at) = meta.finished_at else {
+        return PendingTraceAvailability::PermanentlyUnavailable;
+    };
+    if !meta.learning_eligible || meta.privacy_touched || meta.final_status == "running" {
+        return PendingTraceAvailability::PermanentlyUnavailable;
+    }
+    if st.is_trace_forgotten(None, finished_at) || st.is_trace_forgotten(Some(app_key), finished_at)
+    {
+        return PendingTraceAvailability::PermanentlyUnavailable;
+    }
+    PendingTraceAvailability::Available
+}
+
+/// Reconciles a focused `DirtyAppMarker` after a completed Dreaming pass (including `noOp`)
+/// (P1-01, P1-02, P2-01):
+/// 1. Prunes permanently unavailable trace IDs (never persisted, pruned by retention, privacy/forgotten)
+///    from `marker.trace_ids` WITHOUT fabricating them into `st.consumed_trace_ids`.
+/// 2. Keeps the dirty marker if:
+///    - the app had eligible traces truncated by prompt caps (`unincluded_apps`), OR
+///    - newer dirty updates arrived since snapshot (`marker.updated_at > snap_ts`), OR
+///    - any remaining unconsumed `trace_id` is still `Available` on disk or hit `TransientIoError`.
+/// 3. Otherwise removes the dirty marker so subsequent idle polls don't repeat useless paid Dreaming.
+fn reconcile_dirty_app_after_dreaming(
+    traces_dir: &Path,
+    st: &mut MemoryState,
+    app_key: &str,
     snap_ts: i64,
     unincluded_apps: &HashSet<String>,
-    consumed_trace_ids: &[String],
-) -> bool {
-    if unincluded_apps.contains(&app_key.to_ascii_lowercase()) {
-        return false;
+) {
+    let Some(marker_snapshot) = st.dirty_apps.get(app_key).cloned() else {
+        return;
+    };
+
+    let mut kept_trace_ids = Vec::with_capacity(marker_snapshot.trace_ids.len());
+    let mut has_pending_available_or_io_err = false;
+
+    for tid in &marker_snapshot.trace_ids {
+        if st.consumed_trace_ids.iter().any(|c| c == tid) {
+            kept_trace_ids.push(tid.clone());
+            continue;
+        }
+        match inspect_pending_trace_availability(traces_dir, st, app_key, tid) {
+            PendingTraceAvailability::Available | PendingTraceAvailability::TransientIoError => {
+                has_pending_available_or_io_err = true;
+                kept_trace_ids.push(tid.clone());
+            }
+            PendingTraceAvailability::PermanentlyUnavailable => {
+                // Prune dead trace ID without fabricating it into `consumed_trace_ids`
+            }
+        }
     }
-    if marker.updated_at > snap_ts {
-        return false;
+
+    let can_clear = !unincluded_apps.contains(&app_key.to_ascii_lowercase())
+        && marker_snapshot.updated_at <= snap_ts
+        && !has_pending_available_or_io_err;
+
+    if can_clear {
+        st.dirty_apps.remove(app_key);
+    } else if let Some(m) = st.dirty_apps.get_mut(app_key) {
+        m.trace_ids = kept_trace_ids;
     }
-    marker
-        .trace_ids
-        .iter()
-        .all(|tid| consumed_trace_ids.iter().any(|c| c == tid))
 }
 
 /// Exact trace evidence set actually included in the Dreaming prompt (P1-02):
@@ -752,9 +823,10 @@ async fn run_dreaming_pass_inner(
         });
     }
 
-    // P1-02, P1-07 & P2-01: mark actually included traces as consumed FIRST, then ONLY clear
-    // dirty apps whose snapshot timestamp is unchanged AND whose recorded trace_ids are ALL
-    // consumed (never dropping apps whose traces fell outside the 24-dir / 6-trace candidate scan!).
+    // P1-01, P1-02, P1-07 & P2-01: mark actually included traces as consumed FIRST, then reconcile
+    // each focused dirty app against real on-disk trace availability (keeping valid out-of-window
+    // traces & transient IO errors, while clearing consumed or permanently-unavailable/pruned traces
+    // so idle Dreaming never loops on phantom IDs!).
     {
         let _g = io_lock().lock().unwrap();
         if let Ok(mut st) = load_memory_state_in(&dir) {
@@ -762,24 +834,16 @@ async fn run_dreaming_pass_inner(
             for tid in &compacted.included_trace_ids {
                 st.mark_trace_consumed(tid);
             }
+            let traces_dir = dir.join("traces");
             for k in &focused_apps {
                 if let Some(snap_ts) = dirty_ts_snapshot.get(k) {
-                    let can_clear = st
-                        .dirty_apps
-                        .get(k)
-                        .map(|m| {
-                            should_clear_dirty_app(
-                                k,
-                                m,
-                                *snap_ts,
-                                &compacted.unincluded_apps,
-                                &st.consumed_trace_ids,
-                            )
-                        })
-                        .unwrap_or(false);
-                    if can_clear {
-                        st.dirty_apps.remove(k);
-                    }
+                    reconcile_dirty_app_after_dreaming(
+                        &traces_dir,
+                        &mut st,
+                        k,
+                        *snap_ts,
+                        &compacted.unincluded_apps,
+                    );
                 }
             }
             let _ = save_memory_state_in(&dir, &st);
@@ -985,37 +1049,6 @@ mod tests {
         assert!(huge_compact.text.chars().count() <= DREAM_TRACES_CHAR_BUDGET);
         assert_eq!(huge_compact.included_trace_ids, vec!["t-huge"]);
 
-        // P2-01: dirty app B whose trace fell outside the candidate scan (not in unincluded_apps,
-        // AND not yet in consumed_trace_ids) MUST NOT be prematurely cleared!
-        let marker_a = DirtyAppMarker {
-            trace_ids: vec!["t-0".to_string(), "t-1".to_string()],
-            distinct_signals: vec!["steer".to_string()],
-            has_conflict_or_demoted: true,
-            updated_at: 1000,
-        };
-        let marker_b = DirtyAppMarker {
-            trace_ids: vec!["t-7-outside-scan".to_string()],
-            distinct_signals: vec!["explore".to_string()],
-            has_conflict_or_demoted: true,
-            updated_at: 1000,
-        };
-        let empty_unincluded = HashSet::new();
-        let consumed = vec!["t-0".to_string(), "t-1".to_string()];
-        assert!(should_clear_dirty_app(
-            "AppA",
-            &marker_a,
-            1000,
-            &empty_unincluded,
-            &consumed
-        ));
-        assert!(!should_clear_dirty_app(
-            "AppB",
-            &marker_b,
-            1000,
-            &empty_unincluded,
-            &consumed
-        ));
-
         // Single-flight guard blocks concurrent re-entry and releases on drop
         {
             let g1 = DreamInFlightGuard::try_acquire(None);
@@ -1023,5 +1056,131 @@ mod tests {
             assert!(DreamInFlightGuard::try_acquire(None).is_none());
         }
         assert!(DreamInFlightGuard::try_acquire(None).is_some());
+    }
+
+    #[test]
+    fn reconcile_dirty_app_handles_available_pruned_missing_consumed_and_io_error_traces() {
+        // P1-01 regression suite covering all 5 trace availability cases on a real temp directory
+        let traces_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_dream_reconcile_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&traces_dir).unwrap();
+
+        let write_valid_trace = |tid: &str, app: &str| {
+            let td = traces_dir.join(tid);
+            std::fs::create_dir_all(&td).unwrap();
+            let meta = serde_json::json!({
+                "taskId": tid,
+                "goal": "测试任务",
+                "controllerProvider": "bailian",
+                "controllerModel": "qwen",
+                "controllerProtocol": "ws",
+                "plannerModel": null,
+                "screenWidth": 1920,
+                "screenHeight": 1080,
+                "startedAt": 1000,
+                "finishedAt": 2000,
+                "finalStatus": "completed",
+                "totalSteps": 3,
+                "totalDurationMs": 1000,
+                "totalTokens": 100,
+                "estimatedCostCny": 0.01,
+                "learningEligible": true,
+                "privacyTouched": false,
+                "involvedApps": [app],
+                "memoryUsage": []
+            });
+            std::fs::write(td.join("meta.json"), meta.to_string()).unwrap();
+        };
+
+        // Valid trace on disk outside the candidate scan window
+        write_valid_trace("t-valid-outside-scan", "AppOutOfWindow");
+
+        // Simulated transient IO error: create `meta.json` as a directory so read_to_string fails
+        // with non-NotFound IO error (PermissionDenied / IsADirectory)
+        std::fs::create_dir_all(traces_dir.join("t-io-err").join("meta.json")).unwrap();
+
+        let mut st = MemoryState {
+            consumed_trace_ids: vec!["t-consumed".to_string()],
+            ..Default::default()
+        };
+
+        // Case 1: trace recording disabled -> empty trace_ids with dirty signal (after noOp)
+        st.dirty_apps.insert(
+            "AppNoRecording".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec![],
+                distinct_signals: vec!["steer".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 1000,
+            },
+        );
+        // Case 2: trace pruned by max_stored_traces rolling retention (NotFound on disk)
+        st.dirty_apps.insert(
+            "AppPruned".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec!["t-pruned-gone".to_string()],
+                distinct_signals: vec!["explore".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 1000,
+            },
+        );
+        // Case 3: valid unconsumed trace still exists on disk outside scan window
+        st.dirty_apps.insert(
+            "AppOutOfWindow".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec!["t-valid-outside-scan".to_string()],
+                distinct_signals: vec!["explore".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 1000,
+            },
+        );
+        // Case 4: all recorded trace_ids already consumed
+        st.dirty_apps.insert(
+            "AppConsumed".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec!["t-consumed".to_string()],
+                distinct_signals: vec!["steer".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 1000,
+            },
+        );
+        // Case 5: transient non-NotFound IO error must conservatively KEEP dirty marker
+        st.dirty_apps.insert(
+            "AppIoErr".to_string(),
+            DirtyAppMarker {
+                trace_ids: vec!["t-io-err".to_string()],
+                distinct_signals: vec!["steer".to_string()],
+                has_conflict_or_demoted: true,
+                updated_at: 1000,
+            },
+        );
+
+        let empty_unincluded = HashSet::new();
+        for app in [
+            "AppNoRecording",
+            "AppPruned",
+            "AppOutOfWindow",
+            "AppConsumed",
+            "AppIoErr",
+        ] {
+            reconcile_dirty_app_after_dreaming(&traces_dir, &mut st, app, 1000, &empty_unincluded);
+        }
+
+        // Recording-off, pruned, and consumed apps are cleanly cleared (no infinite paid Dreaming loop!)
+        assert!(!st.dirty_apps.contains_key("AppNoRecording"));
+        assert!(!st.dirty_apps.contains_key("AppPruned"));
+        assert!(!st.dirty_apps.contains_key("AppConsumed"));
+        // Pruned trace MUST NOT be fabricated into consumed_trace_ids
+        assert!(!st.consumed_trace_ids.iter().any(|c| c == "t-pruned-gone"));
+        // Valid out-of-window trace and transient IO error MUST keep dirty markers intact
+        assert!(st.dirty_apps.contains_key("AppOutOfWindow"));
+        assert!(!st
+            .consumed_trace_ids
+            .iter()
+            .any(|c| c == "t-valid-outside-scan"));
+        assert!(st.dirty_apps.contains_key("AppIoErr"));
+
+        let _ = std::fs::remove_dir_all(&traces_dir);
     }
 }
