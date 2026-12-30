@@ -230,7 +230,7 @@ pub fn build_session_init_payload(system_prompt: &str) -> Value {
         "payload": {
             "fc_duplex": true,
             "generate_audio": false,
-            "max_slice_nums": 2,
+            "max_slice_nums": 4,
             "system": {
                 "segments": [
                     { "kind": "text", "text": full_prompt }
@@ -1925,15 +1925,14 @@ impl ModelSession for MiniCpmDuplexSession {
             return Err("MiniCPM-o WebSocket 会话已关闭".to_string());
         }
         let visual = roi_image_b64.unwrap_or(visual_frame_b64);
-        // Avoid spamming redundant standalone_event noise after normal tool_result turns;
-        // only attach standalone_event when Runner supplies an explicit note (e.g. Planner advice,
-        // ROI crop info, or malformed parameter hint).
         let trimmed = next_turn_note.trim();
+        // Always include a concise standalone_event alongside tool_result so MiniCPM-o wakes
+        // immediately on unit 0 instead of idling in `no_action` until TurnFinished.
         let user_text = if trimmed.is_empty()
             || trimmed.starts_with("上一步执行完毕")
             || trimmed.starts_with("以上是上一步")
         {
-            String::new()
+            "上一步已执行，请直接根据当前最新桌面画面调用下一步工具。".to_string()
         } else {
             format!("[USER_STEER] {trimmed}")
         };
@@ -2011,7 +2010,7 @@ mod tests {
         assert_eq!(init["type"], "session.init");
         assert_eq!(init["payload"]["fc_duplex"], true);
         assert_eq!(init["payload"]["generate_audio"], false);
-        assert_eq!(init["payload"]["max_slice_nums"], 2);
+        assert_eq!(init["payload"]["max_slice_nums"], 4);
         assert!(init["payload"].get("tools").is_none());
         let tools = init["payload"]["system"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 11);
