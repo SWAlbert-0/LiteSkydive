@@ -673,23 +673,27 @@ fn parse_pure_answer_color_command(input: &str, answer_visible: bool) -> Option<
     None
 }
 
-/// Detects explicit desktop manipulation intent (P0-B) so action goals like
-/// "帮我打开计算器好吗？" or "打开浏览器搜索什么是 Rust" are NEVER misclassified as pure inquiries.
+/// Detects explicit desktop manipulation intent OR multi-step chained-action clauses (P0-B, P1-02)
+/// so action goals like "帮我打开计算器好吗？", "帮我看看并勾选这个选项", or "把这段文字翻译后替换原文"
+/// are NEVER misclassified as read-only inquiries eligible to skip Completion Verification.
 fn looks_like_desktop_action_goal(goal: &str) -> bool {
     let lower = goal.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    let action_cues = [
+    let action_or_chain_cues = [
+        // Explicit desktop actions
         "打开", "启动", "点击", "点一下", "关闭", "关掉", "退出", "保存", "新建", "创建",
-        "删除", "发送", "发给", "搜索", "搜一下", "查找", "输入", "写入", "写一篇", "写一封",
-        "下载", "上传", "复制", "粘贴", "拖拽", "拖动", "滚动", "切换", "最小化", "最大化",
-        "登录", "安装", "运行", "执行", "算一下", "计算", "加粗", "居中", "导出", "打印",
-        "整理文件", "重命名", "移动到", "放到",
+        "删除", "清空", "卸载", "勾选", "取消勾选", "替换", "发送", "发给", "搜索", "搜一下",
+        "查找", "输入", "写入", "写一篇", "写一封", "下载", "上传", "复制", "粘贴", "拖拽",
+        "拖动", "滚动", "切换", "最小化", "最大化", "登录", "安装", "重装", "运行", "执行",
+        "算一下", "计算", "加粗", "居中", "导出", "打印", "整理文件", "重命名", "移动到", "放到",
         "open ", "launch ", "click ", "close ", "save ", "delete ", "send ", "search ",
-        "type ", "run ", "install ", "download ",
+        "type ", "run ", "install ", "download ", "uninstall ", "check ", "replace ",
+        // Compound / sequential action connectors (P1-02: conservatively require Verifier)
+        "并", "然后", "之后", "翻译后", "接着", "顺便", "and then", "then ", "after that",
     ];
-    action_cues.iter().any(|c| lower.contains(c))
+    action_or_chain_cues.iter().any(|c| lower.contains(c))
 }
 
 /// Pure classifier for whether a goal looks like a genuine read-only question / screen explanation /
@@ -747,16 +751,9 @@ fn classify_finish_policy(
     }
 
     let trusted_inquiry = looks_like_inquiry_goal(goal);
-    // P0-B: reuse ONLY the strict exact-template parser (or explicit answer-box mention with zero
-    // desktop action verbs) — no loose case-sensitive substring bypass!
-    let lower_goal = goal.to_ascii_lowercase();
-    let explicit_answer_box = (lower_goal.contains("回答框")
-        || lower_goal.contains("显示框")
-        || lower_goal.contains("回答字体")
-        || lower_goal.contains("回答颜色"))
-        && !looks_like_desktop_action_goal(goal);
-    let trusted_recolor = font_color.is_some()
-        && (parse_pure_answer_color_command(goal, answer_visible).is_some() || explicit_answer_box);
+    // P1-02: bind recolor Verifier exemption strictly to the exact-template parser — zero substring fallback!
+    let trusted_recolor =
+        font_color.is_some() && parse_pure_answer_color_command(goal, answer_visible).is_some();
 
     let model_requested_toast = display_mode == Some("toast");
     let open_answer_card = (!model_requested_toast && trusted_inquiry) || trusted_recolor;
@@ -767,6 +764,54 @@ fn classify_finish_policy(
         open_answer_card,
         skip_verify: open_answer_card,
         preserve_existing_content,
+    }
+}
+
+/// Decision produced by draining all currently queued commands during the fast color path (P1-01):
+/// distinguishes unrecoverable `Stop` from recoverable typing-pause `Interrupt` so an `Interrupt`
+/// queued alongside a `Steer` (in either order) NEVER drops the user's steer!
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FastColorCmdDecision {
+    Proceed,
+    Stopped,
+    Interrupted,
+    Steered(String),
+}
+
+fn drain_fast_color_commands(
+    cmd_rx: &mut mpsc::UnboundedReceiver<RunnerCommand>,
+) -> FastColorCmdDecision {
+    let mut stopped = false;
+    let mut interrupted = false;
+    let mut latest_steer: Option<String> = None;
+
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            RunnerCommand::Stop => {
+                stopped = true;
+            }
+            RunnerCommand::Steer(new_text) => {
+                latest_steer = Some(new_text);
+                interrupted = false;
+            }
+            RunnerCommand::Interrupt => {
+                interrupted = true;
+            }
+            RunnerCommand::Resume => {
+                interrupted = false;
+            }
+            _ => {}
+        }
+    }
+
+    if stopped {
+        FastColorCmdDecision::Stopped
+    } else if let Some(text) = latest_steer {
+        FastColorCmdDecision::Steered(text)
+    } else if interrupted {
+        FastColorCmdDecision::Interrupted
+    } else {
+        FastColorCmdDecision::Proceed
     }
 }
 
@@ -846,35 +891,40 @@ pub async fn run_task(
             break;
         };
 
-        // Drain any already-queued command BEFORE performing side effects so a Steer is never lost.
-        let mut steered_goal: Option<String> = None;
-        let mut aborted = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                RunnerCommand::Steer(new_text) => steered_goal = Some(new_text),
-                RunnerCommand::Stop | RunnerCommand::Interrupt => {
-                    aborted = true;
-                    break;
+        // P1-01: drain the entire queued batch distinguishing Stop vs recoverable Interrupt so
+        // `Interrupt -> Steer` and `Steer -> Interrupt` NEVER drop a queued Steer!
+        match drain_fast_color_commands(&mut cmd_rx) {
+            FastColorCmdDecision::Stopped => {
+                if agent.is_active_task(task_id) {
+                    let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
+                    broadcast_runtime_state_ext(&app, &rt);
                 }
-                _ => {}
-            }
-        }
-        if aborted {
-            if agent.is_active_task(task_id) {
-                let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
-                broadcast_runtime_state_ext(&app, &rt);
-            }
-            let mut slot = state.active_runner_tx.lock().unwrap();
-            if let Some((tid, _)) = slot.as_ref() {
-                if *tid == task_id {
-                    *slot = None;
+                let mut slot = state.active_runner_tx.lock().unwrap();
+                if let Some((tid, _)) = slot.as_ref() {
+                    if *tid == task_id {
+                        *slot = None;
+                    }
                 }
+                return;
             }
-            return;
-        }
-        if let Some(new_text) = steered_goal {
-            goal = new_text;
-            continue;
+            FastColorCmdDecision::Steered(new_text) => {
+                goal = new_text;
+                continue;
+            }
+            FastColorCmdDecision::Interrupted => {
+                if agent.is_active_task(task_id) {
+                    let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
+                    broadcast_runtime_state_ext(&app, &rt);
+                }
+                let mut slot = state.active_runner_tx.lock().unwrap();
+                if let Some((tid, _)) = slot.as_ref() {
+                    if *tid == task_id {
+                        *slot = None;
+                    }
+                }
+                return;
+            }
+            FastColorCmdDecision::Proceed => {}
         }
 
         let start_rev = agent.current_revision();
@@ -900,29 +950,33 @@ pub async fn run_task(
             }
         };
 
-        // Check if a Steer arrived while disk save was running; if so, continue with it instead of dropping it!
-        let mut post_steer: Option<String> = None;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if let RunnerCommand::Steer(new_text) = cmd {
-                post_steer = Some(new_text);
+        // P0-A + P1-01: Hold `active_runner_tx` across final command drain, task settlement, and
+        // slot cleanup so no concurrent `submit_task` Steer can slip in between drain and settle!
+        let mut next_steered_goal: Option<String> = None;
+        let settled_rt = {
+            let mut slot = state.active_runner_tx.lock().unwrap();
+            match drain_fast_color_commands(&mut cmd_rx) {
+                FastColorCmdDecision::Steered(new_text) if agent.is_active_task(task_id) => {
+                    next_steered_goal = Some(new_text);
+                    None
+                }
+                _ => {
+                    let rt = settle_fast_color_task(&agent, task_id, start_rev, &msg);
+                    if let Some((tid, _)) = slot.as_ref() {
+                        if *tid == task_id {
+                            *slot = None;
+                        }
+                    }
+                    rt
+                }
             }
+        };
+        if let Some(new_text) = next_steered_goal {
+            goal = new_text;
+            continue;
         }
-        if let Some(new_text) = post_steer {
-            if agent.is_active_task(task_id) {
-                goal = new_text;
-                continue;
-            }
-        }
-
-        // P0-A: ALWAYS settle `agent` if this task is still active before clearing the runner slot!
-        if let Some(rt) = settle_fast_color_task(&agent, task_id, start_rev, &msg) {
+        if let Some(rt) = settled_rt {
             broadcast_runtime_state_ext(&app, &rt);
-        }
-        let mut slot = state.active_runner_tx.lock().unwrap();
-        if let Some((tid, _)) = slot.as_ref() {
-            if *tid == task_id {
-                *slot = None;
-            }
         }
         return;
     }
@@ -5168,13 +5222,17 @@ mod tests {
         assert!(!p_rejected.skip_verify);
         assert!(!p_rejected.open_answer_card);
 
-        // P0-B cases: zero-step desktop action commands (even with ? or "什么"/"翻译"/"报错") MUST NOT skip Verifier
+        // P0-B + P1-02 cases: zero-step desktop action / chained-action commands MUST NOT skip Verifier
         for action_goal in [
             "打开记事本并保存文件",
             "帮我打开计算器好吗？",
             "帮我看一下并关闭这个报错窗口",
             "打开浏览器搜索什么是 Rust",
             "把这段文字翻译后保存到记事本",
+            "帮我看看并勾选这个选项",
+            "帮我看看并清空回收站",
+            "帮我看看并卸载这个软件",
+            "把这段文字翻译后替换原文",
         ] {
             let p = classify_finish_policy(
                 "completed",
@@ -5248,6 +5306,33 @@ mod tests {
             .expect("must settle active task even after Revision bump");
         assert!(!settled.active);
         assert!(!agent.is_active_task(tid));
+    }
+
+    #[test]
+    fn fast_color_command_drain_preserves_steer_across_interrupt_orderings() {
+        // P1-01: `Interrupt -> Steer` MUST preserve Steer (never break early on Interrupt)
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        tx1.send(RunnerCommand::Interrupt).unwrap();
+        tx1.send(RunnerCommand::Steer("打开计算器".to_string())).unwrap();
+        assert_eq!(
+            drain_fast_color_commands(&mut rx1),
+            FastColorCmdDecision::Steered("打开计算器".to_string())
+        );
+
+        // `Steer -> Interrupt` MUST also preserve Steer
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        tx2.send(RunnerCommand::Steer("换成蓝色字体".to_string())).unwrap();
+        tx2.send(RunnerCommand::Interrupt).unwrap();
+        assert_eq!(
+            drain_fast_color_commands(&mut rx2),
+            FastColorCmdDecision::Steered("换成蓝色字体".to_string())
+        );
+
+        // Unrecoverable `Stop` always wins over Steer / Interrupt
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        tx3.send(RunnerCommand::Steer("打开记事本".to_string())).unwrap();
+        tx3.send(RunnerCommand::Stop).unwrap();
+        assert_eq!(drain_fast_color_commands(&mut rx3), FastColorCmdDecision::Stopped);
     }
 
     #[test]

@@ -407,6 +407,10 @@ where
     }
     // P0-C: Re-verify target windows right before MouseDown (after 130ms move to origin)
     before_mouse_down()?;
+    // P0-01: Re-check cancellation AFTER safety callback right before MouseDown injection!
+    if is_cancelled() {
+        return Err("动作已取消".to_string());
+    }
 
     // 2. Press left button
     let down = INPUT {
@@ -976,6 +980,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "PRIVACY_HIT:1password");
+    }
+
+    #[test]
+    fn drag_mouse_smooth_aborts_if_cancelled_during_safety_callback() {
+        // P0-01: if emergency stop / takeover occurs while `before_mouse_down` is querying
+        // windows and the callback returns `Ok(())`, drag MUST still abort before LEFTDOWN.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let m = crate::platform::capture::resolve_monitor("primary").unwrap_or(MonitorInfo {
+            index: 0,
+            name: "PRIMARY".to_string(),
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let (cx, cy) = get_cursor_pos();
+        let cancelled = AtomicBool::new(false);
+        let err = drag_mouse_smooth(
+            &m,
+            cx,
+            cy,
+            cx + 40,
+            cy + 40,
+            || cancelled.load(Ordering::Acquire),
+            || {
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "动作已取消");
     }
 
     #[test]
