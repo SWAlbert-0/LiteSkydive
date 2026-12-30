@@ -717,6 +717,38 @@ pub fn notify_theme_changed(app: AppHandle, dark: bool) {
     let _ = app.emit_to("pill", "theme-changed", theme);
 }
 
+/// Atomically performs `submit_or_steer` plus channel registration or `Steer` delivery under a
+/// single `active_runner_tx` lock (P1-01) so a fast-path Runner settling its task under the same
+/// lock can NEVER race with and drop an accepted `Steer`.
+fn submit_or_steer_atomic(
+    agent: &AgentController,
+    runner_slot: &Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
+    trimmed: String,
+    cfg: &AppConfig,
+) -> Result<(RuntimeState, Option<(u64, mpsc::UnboundedReceiver<RunnerCommand>)>), String> {
+    let mut slot = runner_slot.lock().unwrap();
+    let (rt, is_new) = agent.submit_or_steer(trimmed.clone(), cfg)?;
+    let new_runner = if is_new {
+        if let Some(tid) = rt.task_id {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
+            if let Some((_, old_tx)) = slot.take() {
+                let _ = old_tx.send(RunnerCommand::Stop);
+            }
+            *slot = Some((tid, cmd_tx));
+            Some((tid, cmd_rx))
+        } else {
+            None
+        }
+    } else {
+        // Send Steer directly via the held lock (never call `send_runner_cmd` which would re-lock).
+        if let Some((_, tx)) = slot.as_ref() {
+            let _ = tx.send(RunnerCommand::Steer(trimmed));
+        }
+        None
+    };
+    Ok((rt, new_runner))
+}
+
 #[tauri::command]
 pub fn submit_task(
     app: AppHandle,
@@ -725,28 +757,16 @@ pub fn submit_task(
 ) -> Result<RuntimeState, String> {
     let cfg = state.config.lock().unwrap().clone();
     let trimmed = task.trim().to_string();
-    let (rt, is_new) = state.agent.submit_or_steer(trimmed.clone(), &cfg)?;
+    let (rt, new_runner) =
+        submit_or_steer_atomic(&state.agent, &state.active_runner_tx, trimmed.clone(), &cfg)?;
     state.hooks.reset_mouse_anchor();
     broadcast_runtime_state(&app, &state, &rt);
 
-    if is_new {
-        if let Some(tid) = rt.task_id {
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
-            {
-                let mut slot = state.active_runner_tx.lock().unwrap();
-                if let Some((_, old_tx)) = slot.take() {
-                    let _ = old_tx.send(RunnerCommand::Stop);
-                }
-                *slot = Some((tid, cmd_tx));
-            }
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                runner::run_task(app_clone, tid, trimmed, cfg, cmd_rx).await;
-            });
-        }
-    } else {
-        // Mid-task steering into the active runner
-        send_runner_cmd(&state, RunnerCommand::Steer(trimmed));
+    if let Some((tid, cmd_rx)) = new_runner {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            runner::run_task(app_clone, tid, trimmed, cfg, cmd_rx).await;
+        });
     }
 
     Ok(rt)
@@ -1537,4 +1557,93 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiteSkydive");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_submit_and_fast_settle_never_drop_steer_or_task() {
+        // P1-01 concurrency proof: racing `submit_or_steer_atomic` against fast-path settlement
+        // under the shared `active_runner_tx` mutex must ALWAYS either deliver `Steer` to the
+        // existing runner OR spawn a fresh runner task — zero dropped submissions across 50 races.
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == cfg.controller_provider)
+        {
+            p.api_key = "sk-test-dummy".to_string();
+        }
+
+        for _ in 0..50 {
+            let agent = Arc::new(AgentController::new(false, false));
+            let slot: Arc<Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>> =
+                Arc::new(Mutex::new(None));
+
+            let (rt1, runner1) = submit_or_steer_atomic(
+                &agent,
+                &slot,
+                "把字体改成白色".to_string(),
+                &cfg,
+            )
+            .unwrap();
+            let (tid1, mut rx1) = runner1.expect("first submit must spawn runner 1");
+            assert_eq!(rt1.task_id, Some(tid1));
+
+            let barrier = Arc::new(Barrier::new(2));
+            let a_agent = agent.clone();
+            let a_slot = slot.clone();
+            let a_bar = barrier.clone();
+            let runner_thread = std::thread::spawn(move || -> bool {
+                a_bar.wait();
+                let mut guard = a_slot.lock().unwrap();
+                let mut got_steer = false;
+                while let Ok(cmd) = rx1.try_recv() {
+                    if let RunnerCommand::Steer(ref text) = cmd {
+                        if text == "打开计算器" {
+                            got_steer = true;
+                        }
+                    }
+                }
+                if !got_steer {
+                    if a_agent.is_active_task(tid1) {
+                        let _ = a_agent.finish_task(tid1, "completed", "done");
+                    }
+                    if let Some((tid, _)) = guard.as_ref() {
+                        if *tid == tid1 {
+                            *guard = None;
+                        }
+                    }
+                }
+                got_steer
+            });
+
+            let b_agent = agent.clone();
+            let b_slot = slot.clone();
+            let b_cfg = cfg.clone();
+            let b_bar = barrier.clone();
+            let submit_thread = std::thread::spawn(move || -> bool {
+                b_bar.wait();
+                let (_rt, maybe_new) = submit_or_steer_atomic(
+                    &b_agent,
+                    &b_slot,
+                    "打开计算器".to_string(),
+                    &b_cfg,
+                )
+                .unwrap();
+                maybe_new.is_some()
+            });
+
+            let handled_as_steer = runner_thread.join().unwrap();
+            let spawned_as_new_task = submit_thread.join().unwrap();
+            // Exactly one of the two valid outcomes must occur — NEVER dropped, NEVER duplicated!
+            assert_ne!(
+                handled_as_steer, spawned_as_new_task,
+                "expected exact handoff (steer={handled_as_steer}, new_task={spawned_as_new_task})"
+            );
+        }
+    }
 }
