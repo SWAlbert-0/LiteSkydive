@@ -28,10 +28,18 @@ const FIXED_CANVAS_MAX_DIM: u32 = 960;
 /// thinking span, or `budget_reached` across multiple 1s duplex units.
 const MAX_CONTINUATION_UNITS: u8 = 12;
 
+#[derive(Debug, Clone)]
+struct NormalizedFrame {
+    b64: String,
+    dim: (u32, u32),
+}
+
 enum OutboundCmd {
     StartTurn {
         tool_outputs: Vec<ToolResultPayload>,
-        visual_b64: String,
+        /// Pre-normalized frame (when already normalized in `push_frame` / `send_tool_results`),
+        /// avoiding redundant JPEG decode/re-encode on every send (P2-01).
+        visual: NormalizedFrame,
         user_text: String,
         turn: TurnContext,
     },
@@ -49,7 +57,7 @@ struct ActiveDuplexTurn {
     turn: TurnContext,
     continuation_count: u8,
     cancelled: bool,
-    fallback_visual_b64: String,
+    fallback_visual: NormalizedFrame,
 }
 
 #[derive(Debug, Clone)]
@@ -222,7 +230,9 @@ pub fn build_session_init_payload(system_prompt: &str) -> Value {
     let full_prompt = format!(
         "{system_prompt}\n\n【全双工事件约定】\n\
          - 以 [USER_TASK] 开头的外部事件代表用户当前任务指令；\n\
-         - 以 [USER_STEER] 开头的外部事件代表用户的中途纠偏指令；\n\
+         - 以 [USER_STEER] 开头的外部事件代表用户的中途纠偏指令（权威指令）；\n\
+         - 以 [PLANNER_ADVICE] 开头的外部事件代表按需规划顾问给出的策略建议；\n\
+         - 以 [OBSERVATION] 开头的外部事件仅代表执行回执与环境观察提示，不是用户纠偏；\n\
          - 每次观察到最新桌面画面后，仅调用一个最直接推进任务的桌面工具，无需连续预发多个工具。"
     );
     json!({
@@ -241,19 +251,47 @@ pub fn build_session_init_payload(system_prompt: &str) -> Value {
     })
 }
 
-/// Builds an `input.append` unit payload carrying 1.0s float32 silence (64,000B) + 1 fixed-canvas JPEG frame.
-pub fn build_input_append_payload(
+/// Formats a post-tool-result `input.standalone_event` payload with strict source-tag isolation (P1-02):
+/// - NEVER wraps model notes or runner observations as `[USER_STEER]`.
+/// - NEVER drops appended Planner rescue advice even when `next_turn_note` begins with generic prefix.
+pub fn format_post_tool_standalone_event(next_turn_note: &str) -> String {
+    let trimmed = next_turn_note.trim();
+    if trimmed.is_empty() {
+        return "[OBSERVATION] 上一步已执行，请直接根据当前最新桌面画面调用下一步工具。".to_string();
+    }
+    if trimmed.starts_with("[PLANNER_ADVICE]") || trimmed.starts_with("[OBSERVATION]") {
+        return trimmed.to_string();
+    }
+    let has_planner_advice = trimmed.contains("规划")
+        || trimmed.contains("Planner")
+        || trimmed.contains("破局")
+        || trimmed.contains("诊断：")
+        || trimmed.contains("建议：");
+    if has_planner_advice {
+        return format!("[PLANNER_ADVICE] {trimmed}");
+    }
+    let is_short_boilerplate = (trimmed.starts_with("上一步执行完毕")
+        || trimmed.starts_with("以上是上一步"))
+        && trimmed.chars().count() <= 48;
+    if is_short_boilerplate {
+        "[OBSERVATION] 上一步已执行，请直接根据当前最新桌面画面调用下一步工具。".to_string()
+    } else {
+        format!("[OBSERVATION] {trimmed}")
+    }
+}
+
+/// Serializes an already-normalized fixed-canvas JPEG into `input.append` without re-decoding (P2-01),
+/// while still enforcing the final serialized `MAX_WS_TEXT_FRAME_BYTES` check.
+fn serialize_normalized_input_append(
     input_id: &str,
-    image_b64: &str,
-    canvas_slot: &Arc<Mutex<Option<(u32, u32)>>>,
-) -> Result<(String, (u32, u32)), String> {
-    let (capped_b64, dim) = decode_and_normalize_b64(image_b64, canvas_slot)?;
+    frame: &NormalizedFrame,
+) -> Result<String, String> {
     let msg = json!({
         "type": "input.append",
         "input": {
             "input_id": input_id,
             "audio_base64": silence_float32_1s_b64(),
-            "video_frames": [capped_b64]
+            "video_frames": [frame.b64]
         }
     })
     .to_string();
@@ -264,6 +302,21 @@ pub fn build_input_append_payload(
             MAX_WS_TEXT_FRAME_BYTES
         ));
     }
+    Ok(msg)
+}
+
+/// Builds an `input.append` unit payload carrying 1.0s float32 silence (64,000B) + 1 fixed-canvas JPEG frame.
+pub fn build_input_append_payload(
+    input_id: &str,
+    image_b64: &str,
+    canvas_slot: &Arc<Mutex<Option<(u32, u32)>>>,
+) -> Result<(String, (u32, u32)), String> {
+    let (capped_b64, dim) = decode_and_normalize_b64(image_b64, canvas_slot)?;
+    let frame = NormalizedFrame {
+        b64: capped_b64,
+        dim,
+    };
+    let msg = serialize_normalized_input_append(input_id, &frame)?;
     Ok((msg, dim))
 }
 
@@ -418,6 +471,26 @@ impl MiniCpmUnitParser {
         self.unit_settled
     }
 
+    /// Strict unit-identity check for `response.unit.committed` (P1-01):
+    /// rejects duplicate commits and delayed commits belonging to an older `unit_index`.
+    pub fn can_settle_committed(&self, ev_unit_index: Option<u64>) -> bool {
+        if self.unit_settled {
+            return false;
+        }
+        if let (Some(ev_idx), Some(cur_idx)) = (ev_unit_index, self.current_unit_index) {
+            if ev_idx != cur_idx {
+                tracing::warn!(
+                    target: "minicpm_wire",
+                    "IGNORE_STALE_COMMITTED ev_idx={} cur_idx={}",
+                    ev_idx,
+                    cur_idx
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn bind_unit_turn(&mut self, turn: Option<TurnContext>, unit_index: Option<u64>) {
         let next_tid = turn.map(|t| t.turn_id);
         if next_tid != self.accum_turn_id {
@@ -464,9 +537,17 @@ impl MiniCpmUnitParser {
             }
         }
 
+        let metrics_unit_idx = metrics_val.get("unit_index").and_then(|x| x.as_u64());
+        let matches_active_unsettled = !self.unit_settled
+            && match (metrics_unit_idx, self.current_unit_index) {
+                (Some(m_idx), Some(c_idx)) => m_idx == c_idx,
+                _ => true,
+            };
+
         if delta_in > 0 || delta_out > 0 {
-            if self.unit_settled {
-                // Unit was already committed -> report incremental usage directly via SessionEvent::Usage
+            if !matches_active_unsettled {
+                // Unit was already committed (or metrics belongs to an earlier unit) ->
+                // emit incremental Usage directly without touching the active unit's state.
                 return Some(TokenUsage {
                     input_tokens: delta_in,
                     output_tokens: delta_out,
@@ -580,13 +661,19 @@ impl MiniCpmUnitParser {
                 }
 
                 // Step 4: Extract tool name & args.
-                let Some((_, name, args_json)) = extract_tool_call_done(val) else {
-                    tracing::warn!(
-                        target: "minicpm_wire",
-                        "CALL_DONE_UNPARSEABLE cid={}",
-                        cid
-                    );
-                    return out;
+                // P1-03 Scenario C: if server emitted a non-error done with a valid call_id but
+                // payload cannot be locally parsed, still route through MalformedAction so the
+                // server receives a paired error receipt rather than leaving an unanswered call_id!
+                let (name, args_json) = match extract_tool_call_done(val) {
+                    Some((_, name, args_json)) => (name, args_json),
+                    None => {
+                        tracing::warn!(
+                            target: "minicpm_wire",
+                            "CALL_DONE_UNPARSEABLE cid={} -> routing as malformed for paired receipt",
+                            cid
+                        );
+                        ("<unparseable>".to_string(), "{}".to_string())
+                    }
                 };
 
                 let origin_turn = match recorded_origin {
@@ -663,10 +750,12 @@ impl MiniCpmUnitParser {
         let spoken_end = self.spoken_end_reason.take().unwrap_or_default();
         let non_spoken_end = self.non_spoken_end_reason.take().unwrap_or_default();
         let raw_calls = std::mem::take(&mut self.completed_calls);
+        // P1-03 Scenario B: preserve skip_outputs across ALL exit branches so hitting
+        // MAX_CONTINUATION_UNITS never drops paired receipts for completed pre-generated calls.
+        let mut skip_outputs: Vec<ToolResultPayload> = Vec::new();
 
         if !raw_calls.is_empty() {
             let mut current_calls: Vec<CompletedRawCall> = Vec::new();
-            let mut skip_outputs: Vec<ToolResultPayload> = Vec::new();
             let mut stale_rev_calls: Vec<CompletedRawCall> = Vec::new();
             let mut unknown_calls: Vec<CompletedRawCall> = Vec::new();
 
@@ -705,6 +794,14 @@ impl MiniCpmUnitParser {
 
             // Priority 1: Real Revision mismatch or unknown identity -> emit stale batch + resync
             if !stale_rev_calls.is_empty() || !unknown_calls.is_empty() {
+                // P1-03 Scenario A: settle any current_calls mixed in the same contaminated unit
+                // with explicit cancellation receipts so ZERO completed call_ids are leaked.
+                for cur_c in current_calls {
+                    skip_outputs.push(ToolResultPayload {
+                        call_id: cur_c.call_id,
+                        receipt_json: "{\"ok\":false,\"code\":\"cancelled_mixed_stale_unit\",\"detail\":\"同单元包含跨 Revision 遗留调用，本动作未执行并已取消，等待会话同步重建\"}".to_string(),
+                    });
+                }
                 let usage = take_usage(&mut self.accum_input_tokens, &mut self.accum_output_tokens);
                 let mut combined = stale_rev_calls;
                 combined.extend(unknown_calls);
@@ -775,11 +872,15 @@ impl MiniCpmUnitParser {
         }
 
         if turn_cancelled {
+            let mut events = Vec::new();
             if let Some(u) = take_usage(&mut self.accum_input_tokens, &mut self.accum_output_tokens)
             {
+                events.push(SessionEvent::Usage(u));
+            }
+            if !events.is_empty() || !skip_outputs.is_empty() {
                 return UnitCompletionAction::EmitEvents {
-                    events: vec![SessionEvent::Usage(u)],
-                    skip_outputs: Vec::new(),
+                    events,
+                    skip_outputs,
                 };
             }
             return UnitCompletionAction::IgnoreCancelled;
@@ -800,10 +901,7 @@ impl MiniCpmUnitParser {
                         self.think_in_progress,
                         non_spoken_end
                     );
-                    return UnitCompletionAction::NeedContinuation {
-                        turn,
-                        skip_outputs: Vec::new(),
-                    };
+                    return UnitCompletionAction::NeedContinuation { turn, skip_outputs };
                 }
                 if has_open_tool_call {
                     let _ = take_usage(&mut self.accum_input_tokens, &mut self.accum_output_tokens);
@@ -812,7 +910,7 @@ impl MiniCpmUnitParser {
                             "MiniCPM-o 工具调用跨单元续跑超限，触发会话同步重建 (status=incomplete)"
                                 .to_string(),
                         )],
-                        skip_outputs: Vec::new(),
+                        skip_outputs,
                     };
                 }
             }
@@ -834,22 +932,20 @@ impl MiniCpmUnitParser {
                     non_spoken_end,
                     spoken_end
                 );
-                return UnitCompletionAction::NeedContinuation {
-                    turn,
-                    skip_outputs: Vec::new(),
-                };
+                return UnitCompletionAction::NeedContinuation { turn, skip_outputs };
             }
         }
 
-        // Case 4: Confirmed turn finished with text only -> let Runner nudge next step.
+        // Case 4: Confirmed turn finished with text only -> let Runner nudge next step (preserving skip_outputs!).
         tracing::info!(
             target: "minicpm_wire",
-            "UNIT_DECISION idx={:?} turn={:?} decision=TurnFinished(ns={},sp={},spoken_len={})",
+            "UNIT_DECISION idx={:?} turn={:?} decision=TurnFinished(ns={},sp={},spoken_len={},skip_pregen={})",
             self.current_unit_index,
             unit_turn,
             non_spoken_end,
             spoken_end,
-            spoken_note.len()
+            spoken_note.len(),
+            skip_outputs.len()
         );
         let usage = take_usage(&mut self.accum_input_tokens, &mut self.accum_output_tokens);
         UnitCompletionAction::EmitEvents {
@@ -858,7 +954,7 @@ impl MiniCpmUnitParser {
                 turn: unit_turn,
                 usage,
             }],
-            skip_outputs: Vec::new(),
+            skip_outputs,
         }
     }
 }
@@ -918,7 +1014,7 @@ fn build_tool_events(
 /// - Server `tool_call.done.error` suppression, duplicate `call_id` dedup, and per-frame privacy checks.
 pub struct MiniCpmDuplexSession {
     cmd_tx: mpsc::UnboundedSender<OutboundCmd>,
-    latest_cached_frame: Arc<Mutex<Option<String>>>,
+    latest_cached_frame: Arc<Mutex<Option<NormalizedFrame>>>,
     session_canvas: Arc<Mutex<Option<(u32, u32)>>>,
     privacy_shield_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_turn: Arc<Mutex<Option<ActiveDuplexTurn>>>,
@@ -1081,7 +1177,7 @@ impl MiniCpmDuplexSession {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel::<SessionEvent>();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundCmd>();
-        let latest_cached_frame: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let latest_cached_frame: Arc<Mutex<Option<NormalizedFrame>>> = Arc::new(Mutex::new(None));
         let session_canvas: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
         let privacy_shield_slot: Arc<Mutex<Option<Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(privacy_flag));
@@ -1101,7 +1197,6 @@ impl MiniCpmDuplexSession {
         let w_err_tx = event_tx.clone();
         let w_priv_slot = privacy_shield_slot.clone();
         let w_latest_frame = latest_cached_frame.clone();
-        let w_canvas = session_canvas.clone();
         let w_active_turn = active_turn.clone();
         let w_completed_ids = completed_call_ids.clone();
         let w_sent_units = sent_units.clone();
@@ -1190,7 +1285,7 @@ impl MiniCpmDuplexSession {
                 if pending_turn.is_some() && !w_unit_in_flight.load(Ordering::Acquire) {
                     if let Some(OutboundCmd::StartTurn {
                         tool_outputs,
-                        visual_b64,
+                        visual,
                         user_text,
                         turn,
                     }) = pending_turn.take()
@@ -1265,8 +1360,9 @@ impl MiniCpmDuplexSession {
                         }
 
                         let uid = format!("u{}", w_unit_seq.fetch_add(1, Ordering::Relaxed));
-                        match build_input_append_payload(&uid, &visual_b64, &w_canvas) {
-                            Ok((append_msg, dim)) => {
+                        let dim = visual.dim;
+                        match serialize_normalized_input_append(&uid, &visual) {
+                            Ok(append_msg) => {
                                 if is_privacy_shielded() {
                                     continue;
                                 }
@@ -1275,7 +1371,7 @@ impl MiniCpmDuplexSession {
                                         turn,
                                         continuation_count: 0,
                                         cancelled: false,
-                                        fallback_visual_b64: visual_b64,
+                                        fallback_visual: visual,
                                     });
                                 }
                                 if let Ok(mut map) = w_sent_units.lock() {
@@ -1387,7 +1483,7 @@ impl MiniCpmDuplexSession {
                                 let ev = json!({
                                     "type": "input.standalone_event",
                                     "event_id": eid,
-                                    "content": "[USER_STEER] 预生成的旧工具已跳过，请直接根据当前最新桌面画面调用下一个工具继续完成任务。"
+                                    "content": "[OBSERVATION] 预生成的旧工具已跳过，请直接根据当前最新桌面画面调用下一个工具继续完成任务。"
                                 });
                                 match send_ws_frame(
                                     &mut ws_sink,
@@ -1420,7 +1516,7 @@ impl MiniCpmDuplexSession {
                         }
                     }
 
-                    let cont_frame: Option<String> = {
+                    let cont_frame: Option<NormalizedFrame> = {
                         let mut at_guard = w_active_turn.lock().ok();
                         match at_guard.as_mut().and_then(|g| g.as_mut()) {
                             Some(cur) if cur.turn == cont_turn && !cur.cancelled => {
@@ -1429,17 +1525,18 @@ impl MiniCpmDuplexSession {
                                     .lock()
                                     .ok()
                                     .and_then(|f| f.clone())
-                                    .filter(|s| !s.is_empty());
-                                Some(fresh.unwrap_or_else(|| cur.fallback_visual_b64.clone()))
+                                    .filter(|f| !f.b64.is_empty());
+                                Some(fresh.unwrap_or_else(|| cur.fallback_visual.clone()))
                             }
                             _ => None,
                         }
                     };
 
-                    if let Some(frame_b64) = cont_frame {
+                    if let Some(frame) = cont_frame {
                         let uid = format!("u{}", w_unit_seq.fetch_add(1, Ordering::Relaxed));
-                        match build_input_append_payload(&uid, &frame_b64, &w_canvas) {
-                            Ok((append_msg, dim)) => {
+                        let dim = frame.dim;
+                        match serialize_normalized_input_append(&uid, &frame) {
+                            Ok(append_msg) => {
                                 if is_privacy_shielded() {
                                     continue;
                                 }
@@ -1719,12 +1816,32 @@ impl MiniCpmDuplexSession {
                                     .ok()
                                     .and_then(|mut map| map.remove(input_id))
                                     .map(|su| su.turn);
+                                let tool_ev_summary: Vec<String> = val
+                                    .get("tool_events")
+                                    .and_then(|arr| arr.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .map(|te| {
+                                                let kind = te
+                                                    .get("type")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or("?");
+                                                let cid = te
+                                                    .get("tool_call_id")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or("?");
+                                                format!("{kind}:{cid}")
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
                                 tracing::info!(
                                     target: "minicpm_wire",
-                                    "UNIT_START uid={} idx={:?} bound={:?} standalone={:?}",
+                                    "UNIT_START uid={} idx={:?} bound={:?} tool_events={:?} standalone={:?}",
                                     input_id,
                                     unit_idx,
                                     bound,
+                                    tool_ev_summary,
                                     val.get("standalone_events")
                                 );
                                 parser.bind_unit_turn(bound, unit_idx);
@@ -1743,8 +1860,10 @@ impl MiniCpmDuplexSession {
                                 }
                             }
                             "response.unit.committed" => {
-                                // Official unit completion boundary: settle ONCE here.
-                                if !parser.is_unit_settled() {
+                                // P1-01: Official unit completion boundary — validate `unit_index`
+                                // and settle AT MOST ONCE for the active unit.
+                                let ev_unit_idx = val.get("unit_index").and_then(|x| x.as_u64());
+                                if parser.can_settle_committed(ev_unit_idx) {
                                     let evs = settle_and_dispatch(&mut parser);
                                     for ev in evs {
                                         if event_tx.send(ev).is_err() {
@@ -1754,16 +1873,10 @@ impl MiniCpmDuplexSession {
                                 }
                             }
                             "response.unit.metrics" => {
-                                // Stat-only update (falls back to settling only if server omitted committed).
-                                let post_commit_usage = parser.record_unit_metrics(&val);
-                                if !parser.is_unit_settled() {
-                                    let evs = settle_and_dispatch(&mut parser);
-                                    for ev in evs {
-                                        if event_tx.send(ev).is_err() {
-                                            return;
-                                        }
-                                    }
-                                } else if let Some(u) = post_commit_usage {
+                                // P1-01: Stat-only update — NEVER settles a unit or releases
+                                // `unit_in_flight`, so delayed metrics from U10 can NEVER
+                                // prematurely settle U11!
+                                if let Some(u) = parser.record_unit_metrics(&val) {
                                     if event_tx.send(SessionEvent::Usage(u)).is_err() {
                                         return;
                                     }
@@ -1848,12 +1961,12 @@ impl MiniCpmDuplexSession {
         ))
     }
 
-    fn latest_frame_or_err(&self) -> Result<String, String> {
+    fn latest_frame_or_err(&self) -> Result<NormalizedFrame, String> {
         self.latest_cached_frame
             .lock()
             .unwrap()
             .clone()
-            .filter(|s| !s.is_empty())
+            .filter(|f| !f.b64.is_empty())
             .ok_or_else(|| "尚未采集到可用屏幕画面".to_string())
     }
 }
@@ -1868,8 +1981,8 @@ impl ModelSession for MiniCpmDuplexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err("MiniCPM-o WebSocket 会话已关闭".to_string());
         }
-        let (capped, _) = decode_and_normalize_b64(&frame_jpeg_b64, &self.session_canvas)?;
-        *self.latest_cached_frame.lock().unwrap() = Some(capped);
+        let (b64, dim) = decode_and_normalize_b64(&frame_jpeg_b64, &self.session_canvas)?;
+        *self.latest_cached_frame.lock().unwrap() = Some(NormalizedFrame { b64, dim });
         Ok(())
     }
 
@@ -1893,7 +2006,7 @@ impl ModelSession for MiniCpmDuplexSession {
             return Err("MiniCPM-o WebSocket 会话已关闭".to_string());
         }
         if trigger_response {
-            let frame_b64 = self.latest_frame_or_err()?;
+            let visual = self.latest_frame_or_err()?;
             let tagged = if text.starts_with('[') {
                 text
             } else if turn.turn_id <= 1 {
@@ -1904,7 +2017,7 @@ impl ModelSession for MiniCpmDuplexSession {
             self.cmd_tx
                 .send(OutboundCmd::StartTurn {
                     tool_outputs: Vec::new(),
-                    visual_b64: frame_b64,
+                    visual,
                     user_text: tagged,
                     turn,
                 })
@@ -1924,22 +2037,16 @@ impl ModelSession for MiniCpmDuplexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err("MiniCPM-o WebSocket 会话已关闭".to_string());
         }
-        let visual = roi_image_b64.unwrap_or(visual_frame_b64);
-        let trimmed = next_turn_note.trim();
-        // Always include a concise standalone_event alongside tool_result so MiniCPM-o wakes
-        // immediately on unit 0 instead of idling in `no_action` until TurnFinished.
-        let user_text = if trimmed.is_empty()
-            || trimmed.starts_with("上一步执行完毕")
-            || trimmed.starts_with("以上是上一步")
-        {
-            "上一步已执行，请直接根据当前最新桌面画面调用下一步工具。".to_string()
-        } else {
-            format!("[USER_STEER] {trimmed}")
-        };
+        let raw_visual = roi_image_b64.unwrap_or(visual_frame_b64);
+        let (b64, dim) = decode_and_normalize_b64(&raw_visual, &self.session_canvas)?;
+        let visual = NormalizedFrame { b64, dim };
+        // P1-02: strictly isolate source tags — never wrap model notes as [USER_STEER] and never
+        // drop appended Planner advice!
+        let user_text = format_post_tool_standalone_event(&next_turn_note);
         self.cmd_tx
             .send(OutboundCmd::StartTurn {
                 tool_outputs: results,
-                visual_b64: visual,
+                visual,
                 user_text,
                 turn,
             })
@@ -2375,6 +2482,166 @@ mod tests {
                 ));
             }
             other => panic!("expected Usage event on cancel after KV shrink, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p1_01_stale_committed_and_delayed_metrics_never_prematurely_settle_new_unit() {
+        let mut parser = MiniCpmUnitParser::with_initial_kv(1000);
+        let turn = TurnContext {
+            revision: 1,
+            turn_id: 1,
+        };
+
+        // U10 starts and commits once
+        parser.bind_unit_turn(Some(turn), Some(10));
+        assert!(parser.can_settle_committed(Some(10)));
+        let _ = parser.finish_unit(false, 0);
+        // Duplicate U10 committed MUST be ignored
+        assert!(!parser.can_settle_committed(Some(10)));
+
+        // U11 starts (unsettled)
+        parser.bind_unit_turn(Some(turn), Some(11));
+        assert!(!parser.is_unit_settled());
+        // Delayed U10 committed MUST NOT settle U11!
+        assert!(!parser.can_settle_committed(Some(10)));
+        assert!(!parser.is_unit_settled());
+
+        // Delayed U10 metrics arrives while U11 is active -> returns Usage only, U11 stays unsettled!
+        let u = parser.record_unit_metrics(&json!({
+            "unit_index": 10,
+            "kv_cache_length": 1200,
+            "vision_tokens": 64
+        }));
+        assert!(u.is_some());
+        assert!(!parser.is_unit_settled());
+        // U11 committed succeeds cleanly
+        assert!(parser.can_settle_committed(Some(11)));
+    }
+
+    #[test]
+    fn p1_02_source_tags_never_promote_model_note_to_user_steer_and_preserve_planner_advice() {
+        // Model's own spoken_note forwarded by runner MUST be [OBSERVATION], NEVER [USER_STEER]
+        let note_from_model = format_post_tool_standalone_event(
+            "你上一步的想法是：准备点击数字 6。以上是执行回执与最新画面。",
+        );
+        assert!(note_from_model.starts_with("[OBSERVATION]"));
+        assert!(!note_from_model.contains("[USER_STEER]"));
+
+        // Planner rescue advice appended AFTER generic "以上是上一步..." prefix MUST NOT be dropped!
+        let with_planner = format_post_tool_standalone_event(
+            "以上是上一步执行结果与最新画面。\n【规划顾问破局建议】诊断：连点空白处。建议：改用 type_text 输入 128*36 并回车。",
+        );
+        assert!(with_planner.starts_with("[PLANNER_ADVICE]"));
+        assert!(with_planner.contains("128*36"));
+
+        // Pure short boilerplate still produces concise [OBSERVATION] wake prompt
+        let short = format_post_tool_standalone_event("以上是上一步执行结果与最新画面，请继续。");
+        assert!(short.starts_with("[OBSERVATION]"));
+        assert!(!short.contains("[USER_STEER]"));
+    }
+
+    #[test]
+    fn p1_03_mixed_stale_unit_max_cont_skip_outputs_and_unparseable_done_never_drop_receipts() {
+        let completed = Arc::new(Mutex::new(HashSet::new()));
+
+        // Scenario A: mixed cross-Revision (rev 1) + current-Revision (rev 2) in same unit
+        let mut p1 = MiniCpmUnitParser::with_initial_kv(1000);
+        let t_old = TurnContext { revision: 1, turn_id: 1 };
+        let t_new = TurnContext { revision: 2, turn_id: 2 };
+        p1.bind_unit_turn(Some(t_old), Some(0));
+        let _ = p1.handle_mid_unit_event(
+            &json!({"type":"response.tool_call.begin","tool_call_id":"tc_old_rev"}),
+            false,
+            &completed,
+        );
+        let _ = p1.finish_unit(true, 0);
+
+        p1.bind_unit_turn(Some(t_new), Some(1));
+        let _ = p1.handle_mid_unit_event(
+            &json!({
+                "type":"response.tool_call.done",
+                "tool_call_id":"tc_old_rev",
+                "call":{"name":"click","arguments":{"x":100,"y":100}}
+            }),
+            false,
+            &completed,
+        );
+        let _ = p1.handle_mid_unit_event(
+            &json!({"type":"response.tool_call.begin","tool_call_id":"tc_cur_rev"}),
+            false,
+            &completed,
+        );
+        let _ = p1.handle_mid_unit_event(
+            &json!({
+                "type":"response.tool_call.done",
+                "tool_call_id":"tc_cur_rev",
+                "call":{"name":"wait","arguments":{"ms":500}}
+            }),
+            false,
+            &completed,
+        );
+        match p1.finish_unit(false, 0) {
+            UnitCompletionAction::EmitEvents { events, skip_outputs } => {
+                assert!(matches!(
+                    &events[0],
+                    SessionEvent::ToolCallsBatch { turn: Some(t), .. } if *t == t_old
+                ));
+                assert!(skip_outputs.iter().any(|o| o.call_id == "tc_cur_rev"));
+            }
+            other => panic!("expected EmitEvents with tc_cur_rev cancelled receipt, got {other:?}"),
+        }
+
+        // Scenario B: pre-generated call completes right at MAX_CONTINUATION_UNITS -> skip_outputs preserved!
+        let mut p2 = MiniCpmUnitParser::with_initial_kv(1000);
+        let t3 = TurnContext { revision: 3, turn_id: 3 };
+        let t4 = TurnContext { revision: 3, turn_id: 4 };
+        p2.bind_unit_turn(Some(t3), Some(0));
+        let _ = p2.handle_mid_unit_event(
+            &json!({"type":"response.tool_call.begin","tool_call_id":"tc_pregen_12"}),
+            false,
+            &completed,
+        );
+        let _ = p2.finish_unit(false, 0);
+
+        p2.bind_unit_turn(Some(t4), Some(12));
+        let _ = p2.handle_mid_unit_event(
+            &json!({
+                "type":"response.tool_call.done",
+                "tool_call_id":"tc_pregen_12",
+                "call":{"name":"wait","arguments":{"ms":500}}
+            }),
+            false,
+            &completed,
+        );
+        match p2.finish_unit(false, MAX_CONTINUATION_UNITS) {
+            UnitCompletionAction::EmitEvents { skip_outputs, .. } => {
+                assert_eq!(skip_outputs.len(), 1);
+                assert_eq!(skip_outputs[0].call_id, "tc_pregen_12");
+            }
+            other => panic!("expected skip_outputs preserved at MAX_CONTINUATION_UNITS, got {other:?}"),
+        }
+
+        // Scenario C: non-error done with valid call_id but unparseable structure -> emits MalformedAction!
+        let mut p3 = MiniCpmUnitParser::with_initial_kv(1000);
+        p3.bind_unit_turn(Some(t4), Some(13));
+        let _ = p3.handle_mid_unit_event(
+            &json!({
+                "type":"response.tool_call.done",
+                "tool_call_id":"tc_bad_shape",
+                "full_text":"totally broken non-xml"
+            }),
+            false,
+            &completed,
+        );
+        match p3.finish_unit(false, 0) {
+            UnitCompletionAction::EmitEvents { events, .. } => {
+                assert!(matches!(
+                    &events[0],
+                    SessionEvent::MalformedAction { call_id, .. } if call_id == "tc_bad_shape"
+                ));
+            }
+            other => panic!("expected MalformedAction for unparseable non-error done, got {other:?}"),
         }
     }
 
