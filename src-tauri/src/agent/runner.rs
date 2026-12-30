@@ -39,7 +39,9 @@ use crate::memory::recall::{
 };
 use crate::model::planner::{self, PlannerContext};
 use crate::model::session::{open_controller_session, ModelSession, ToolResultPayload};
-use crate::model::tools::build_controller_system_prompt_with_memory;
+use crate::model::tools::{
+    build_controller_system_prompt_full, format_runtime_model_identity,
+};
 use crate::model::{Action, SessionEvent, TokenUsage, ToolReceipt, TurnContext};
 use crate::platform::capture::{self, MonitorInfo};
 use crate::platform::hook;
@@ -496,13 +498,13 @@ fn parse_pure_answer_color_command(input: &str) -> Option<(String, String)> {
     }
 
     let mentions_font = [
-        "字体", "文字颜色", "字色", "字颜色", "回答框", "显示框", "回答颜色", "font color",
-        "text color",
+        "字体", "文字", "字色", "字颜色", "把字", "字变", "字改", "字换", "回答框", "显示框",
+        "回答颜色", "font color", "text color",
     ]
     .iter()
     .any(|c| lower.contains(c));
     let mentions_change = [
-        "改", "换", "变", "设", "调", "恢复", "切", "set", "change", "use",
+        "改", "换", "变", "设", "调", "恢复", "切", "用", "set", "change", "use",
     ]
     .iter()
     .any(|c| lower.contains(c));
@@ -857,10 +859,12 @@ pub async fn run_task(
         );
     }
 
-    let sys_prompt = build_controller_system_prompt_with_memory(
+    let model_identity_block = format_runtime_model_identity(&cfg);
+    let sys_prompt = build_controller_system_prompt_full(
         &goal,
         &steer_history,
         &initial_memory_bundle.prompt_block,
+        &model_identity_block,
     );
     let connected = match open_controller_session(
         &cfg,
@@ -2613,12 +2617,19 @@ pub async fn run_task(
                                         let _ = session.deliver_tool_outputs_only(std::mem::take(&mut tool_results)).await;
                                     }
                                     if open_answer_card {
+                                        // If the card is already visible and the user only asked to
+                                        // recolor it (e.g. an exotic color handled by the model),
+                                        // preserve the displayed answer even if the model forgot keep_content=true.
+                                        let effective_keep = keep_content
+                                            || (is_answer_card_visible_ext(&app)
+                                                && font_color.is_some()
+                                                && !looks_like_inquiry_goal(&goal));
                                         show_answer_card_ext(
                                             &app,
                                             &goal,
                                             &summary,
                                             font_color.as_deref(),
-                                            keep_content,
+                                            effective_keep,
                                         );
                                     }
                                     let pill_status = if open_answer_card && !keep_content {
@@ -4415,10 +4426,12 @@ async fn rebuild_clean_session(
     }
 
     let recalled = load_and_recall_tier1(goal, bypassed_ids);
-    let fresh_prompt = build_controller_system_prompt_with_memory(
+    let model_identity_block = format_runtime_model_identity(cfg);
+    let fresh_prompt = build_controller_system_prompt_full(
         goal,
         progress_notes,
         &recalled.prompt_block,
+        &model_identity_block,
     );
     let new_conn = open_controller_session(cfg, fresh_prompt, Some(agent.privacy_shield_flag()))
         .await
@@ -4672,6 +4685,14 @@ mod tests {
         assert_eq!(
             parse_pure_answer_color_command("把字色改成 #10B981").map(|(h, _)| h),
             Some("#10b981".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("把字改成红色").map(|(h, _)| h),
+            Some("#dc2626".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("修改回答字体的颜色为绿色").map(|(h, _)| h),
+            Some("#16a34a".to_string())
         );
         // Compound inquiry or desktop app formatting MUST NOT hit the local fast-path
         assert!(parse_pure_answer_color_command("用红色字体解释一下这个报错是什么").is_none());

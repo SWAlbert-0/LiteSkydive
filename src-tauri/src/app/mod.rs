@@ -173,6 +173,13 @@ pub fn show_answer_card_ext(
             let _ = ans.show();
         }
     }
+    tracing::info!(
+        keep_content = keep_content,
+        font_color = %payload.font_color,
+        bg_mode = %payload.bg_mode,
+        content_chars = payload.content.chars().count(),
+        "显示或更新屏幕回答框"
+    );
     let _ = app.emit_to("answer", "answer-card", &payload);
 }
 
@@ -436,10 +443,15 @@ pub fn save_config(
     let _ = align_overlay_to_monitor(&app, &new_config.capture_monitor);
 
     // Sync live Answer Card font color / background mode immediately if open
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let updated_card = {
         let mut card = state.answer_card.lock().unwrap();
         card.font_color = new_config.answer_font_color.clone();
         card.bg_mode = new_config.answer_bg_mode.clone();
+        card.updated_at = now_ms;
         card.clone()
     };
     *state.config.lock().unwrap() = new_config.clone();
@@ -587,8 +599,12 @@ pub fn hide_answer_card(app: AppHandle, state: State<'_, AppState>) {
         card.clone()
     };
     if let Some(ans) = app.get_webview_window("answer") {
+        if let Some(hwnd) = hwnd_of(&ans) {
+            window::hide_window_native(hwnd);
+        }
         let _ = ans.hide();
     }
+    tracing::info!("已关闭屏幕回答框");
     let _ = app.emit_to("answer", "answer-card", &payload);
 }
 

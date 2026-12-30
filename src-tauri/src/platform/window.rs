@@ -93,6 +93,22 @@ pub fn show_window_topmost_no_activate(hwnd_raw: isize) {
 #[cfg(not(windows))]
 pub fn show_window_topmost_no_activate(_hwnd_raw: isize) {}
 
+/// Hides a window directly via Win32 `ShowWindow(SW_HIDE)` so windows shown via
+/// `show_window_topmost_no_activate` always hide reliably regardless of framework cache.
+#[cfg(windows)]
+pub fn hide_window_native(hwnd_raw: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_window_native(_hwnd_raw: isize) {}
+
 /// Raises the floating Pill window above the Overlay in z-order without stealing focus.
 #[cfg(windows)]
 pub fn raise_pill_topmost(hwnd_raw: isize) {

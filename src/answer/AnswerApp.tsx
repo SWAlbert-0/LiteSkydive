@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, Copy, Eye, GripHorizontal, Sparkles, X } from "lucide-react";
 import type { AnswerCardPayload } from "../types";
 
@@ -173,19 +174,21 @@ function MarkdownAnswer({
   );
 }
 
+// Keep resize hit-zones strictly within the outer 5px transparent gutter so they NEVER
+// overlap the inner card header buttons (especially the top-right close button).
 const RESIZE_EDGES: Array<{
   dir: string;
   cursor: string;
   style: React.CSSProperties;
 }> = [
-  { dir: "n", cursor: "ns-resize", style: { top: 0, left: 10, right: 10, height: 6 } },
-  { dir: "s", cursor: "ns-resize", style: { bottom: 0, left: 10, right: 10, height: 6 } },
-  { dir: "w", cursor: "ew-resize", style: { left: 0, top: 10, bottom: 10, width: 6 } },
-  { dir: "e", cursor: "ew-resize", style: { right: 0, top: 10, bottom: 10, width: 6 } },
-  { dir: "nw", cursor: "nwse-resize", style: { top: 0, left: 0, width: 10, height: 10 } },
-  { dir: "ne", cursor: "nesw-resize", style: { top: 0, right: 0, width: 10, height: 10 } },
-  { dir: "sw", cursor: "nesw-resize", style: { bottom: 0, left: 0, width: 10, height: 10 } },
-  { dir: "se", cursor: "nwse-resize", style: { bottom: 0, right: 0, width: 12, height: 12 } },
+  { dir: "n", cursor: "ns-resize", style: { top: 0, left: 8, right: 8, height: 5 } },
+  { dir: "s", cursor: "ns-resize", style: { bottom: 0, left: 8, right: 8, height: 5 } },
+  { dir: "w", cursor: "ew-resize", style: { left: 0, top: 8, bottom: 8, width: 5 } },
+  { dir: "e", cursor: "ew-resize", style: { right: 0, top: 8, bottom: 8, width: 5 } },
+  { dir: "nw", cursor: "nwse-resize", style: { top: 0, left: 0, width: 8, height: 8 } },
+  { dir: "ne", cursor: "nesw-resize", style: { top: 0, right: 0, width: 8, height: 8 } },
+  { dir: "sw", cursor: "nesw-resize", style: { bottom: 0, left: 0, width: 8, height: 8 } },
+  { dir: "se", cursor: "nwse-resize", style: { bottom: 0, right: 0, width: 10, height: 10 } },
 ];
 
 export default function AnswerApp() {
@@ -222,7 +225,9 @@ export default function AnswerApp() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        invoke("hide_answer_card").catch(console.error);
+        invoke("hide_answer_card").catch(() => {
+          getCurrentWindow().hide().catch(() => {});
+        });
       }
     };
     window.addEventListener("storage", onStorage);
@@ -249,8 +254,20 @@ export default function AnswerApp() {
     ? "0 0 8px rgba(255, 255, 255, 0.52)"
     : "none";
 
+  function handleClose(e?: React.MouseEvent) {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    setCard((prev) => ({ ...prev, visible: false }));
+    invoke("hide_answer_card").catch(() => {
+      getCurrentWindow().hide().catch(() => {});
+    });
+  }
+
   function handleDrag(e: React.MouseEvent) {
     if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
     invoke("start_answer_drag").catch(console.error);
   }
 
@@ -263,14 +280,16 @@ export default function AnswerApp() {
     };
   }
 
-  function toggleBgMode() {
+  function toggleBgMode(e: React.MouseEvent) {
+    e.stopPropagation();
     const next = isTransparent ? "glass" : "transparent";
     invoke<AnswerCardPayload>("set_answer_bg_mode", { mode: next })
       .then(setCard)
       .catch(console.error);
   }
 
-  async function handleCopy() {
+  async function handleCopy(e: React.MouseEvent) {
+    e.stopPropagation();
     if (!card.content) return;
     try {
       await navigator.clipboard.writeText(card.content);
@@ -279,6 +298,10 @@ export default function AnswerApp() {
     } catch {
       // Fallback ignored silently
     }
+  }
+
+  if (!card.visible) {
+    return null;
   }
 
   const glassStyle: React.CSSProperties = dark
@@ -382,7 +405,7 @@ export default function AnswerApp() {
         <div
           onMouseDown={handleDrag}
           style={{
-            height: 28,
+            height: 30,
             padding: "4px 8px 0 10px",
             display: "flex",
             alignItems: "center",
@@ -413,6 +436,8 @@ export default function AnswerApp() {
           <div
             onMouseDown={(e) => e.stopPropagation()}
             style={{
+              position: "relative",
+              zIndex: 30,
               display: "flex",
               alignItems: "center",
               gap: 4,
@@ -421,6 +446,7 @@ export default function AnswerApp() {
           >
             <button
               type="button"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={toggleBgMode}
               title={
                 isTransparent
@@ -435,6 +461,7 @@ export default function AnswerApp() {
 
             <button
               type="button"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={handleCopy}
               title={copied ? "已复制回答" : "复制回答"}
               aria-label="复制回答"
@@ -445,7 +472,8 @@ export default function AnswerApp() {
 
             <button
               type="button"
-              onClick={() => invoke("hide_answer_card").catch(console.error)}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={handleClose}
               title="关闭回答框 (Esc)"
               aria-label="关闭回答框"
               style={iconBtnStyle}
@@ -467,6 +495,7 @@ export default function AnswerApp() {
             fontSize: 13.5,
             fontWeight: isTransparent ? 520 : 460,
             textShadow,
+            transition: "color 180ms ease, text-shadow 180ms ease",
             userSelect: "text",
           }}
         >
@@ -508,7 +537,7 @@ export default function AnswerApp() {
         </div>
       </div>
 
-      {/* 8 invisible edge & corner hit-zones for buttery-smooth native Win32 resizing */}
+      {/* 8 invisible edge & corner hit-zones strictly in the outer 5px gutter */}
       {RESIZE_EDGES.map((edge) => (
         <div
           key={edge.dir}
