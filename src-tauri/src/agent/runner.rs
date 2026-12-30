@@ -837,6 +837,47 @@ fn settle_fast_color_task(
     }
 }
 
+/// Outcome of atomic fast-color settlement under `active_runner_tx` (P1-01).
+#[derive(Debug)]
+enum FastColorExit {
+    ContinueSteer(String),
+    Settled(Option<crate::agent::RuntimeState>),
+}
+
+/// Atomically drains pending commands, settles the fast-color task, and clears `active_runner_tx`
+/// under the SAME `active_runner_tx` mutex used by `app::submit_or_steer_atomic` (P1-01).
+/// Used uniformly by `Stopped`, `Interrupted`, and post-save final exit paths so NO early exit
+/// can ever race with and discard a newly submitted `Steer`.
+fn try_settle_fast_color_atomic(
+    agent: &AgentController,
+    runner_slot: &Mutex<Option<(u64, mpsc::UnboundedSender<RunnerCommand>)>>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<RunnerCommand>,
+    task_id: u64,
+    start_rev: Option<u64>,
+    msg: &str,
+    allow_steer_rescue: bool,
+) -> FastColorExit {
+    let mut slot = runner_slot.lock().unwrap();
+    if allow_steer_rescue {
+        if let FastColorCmdDecision::Steered(new_text) = drain_fast_color_commands(cmd_rx) {
+            if agent.is_active_task(task_id) {
+                return FastColorExit::ContinueSteer(new_text);
+            }
+        }
+    }
+    let rt = match start_rev {
+        Some(rev) => settle_fast_color_task(agent, task_id, rev, msg),
+        None if agent.is_active_task(task_id) => Some(agent.finish_task(task_id, "stopped", msg)),
+        None => None,
+    };
+    if let Some((tid, _)) = slot.as_ref() {
+        if *tid == task_id {
+            *slot = None;
+        }
+    }
+    FastColorExit::Settled(rt)
+}
+
 /// Authorizes `"restart_admin"` prompt choice strictly for `PendingInteraction::UipiBlocked` (P1-01).
 fn is_authorized_admin_restart_choice(interaction: &PendingInteraction, choice: &str) -> bool {
     choice == "restart_admin" && matches!(interaction, PendingInteraction::UipiBlocked)
@@ -893,17 +934,19 @@ pub async fn run_task(
 
         // P1-01: drain the entire queued batch distinguishing Stop vs recoverable Interrupt so
         // `Interrupt -> Steer` and `Steer -> Interrupt` NEVER drop a queued Steer!
+        // Every exit path uses `try_settle_fast_color_atomic` under the shared `active_runner_tx` lock.
         match drain_fast_color_commands(&mut cmd_rx) {
             FastColorCmdDecision::Stopped => {
-                if agent.is_active_task(task_id) {
-                    let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
+                if let FastColorExit::Settled(Some(rt)) = try_settle_fast_color_atomic(
+                    &agent,
+                    &state.active_runner_tx,
+                    &mut cmd_rx,
+                    task_id,
+                    None,
+                    "已取消字体颜色修改",
+                    false,
+                ) {
                     broadcast_runtime_state_ext(&app, &rt);
-                }
-                let mut slot = state.active_runner_tx.lock().unwrap();
-                if let Some((tid, _)) = slot.as_ref() {
-                    if *tid == task_id {
-                        *slot = None;
-                    }
                 }
                 return;
             }
@@ -912,17 +955,26 @@ pub async fn run_task(
                 continue;
             }
             FastColorCmdDecision::Interrupted => {
-                if agent.is_active_task(task_id) {
-                    let rt = agent.finish_task(task_id, "stopped", "已取消字体颜色修改");
-                    broadcast_runtime_state_ext(&app, &rt);
-                }
-                let mut slot = state.active_runner_tx.lock().unwrap();
-                if let Some((tid, _)) = slot.as_ref() {
-                    if *tid == task_id {
-                        *slot = None;
+                match try_settle_fast_color_atomic(
+                    &agent,
+                    &state.active_runner_tx,
+                    &mut cmd_rx,
+                    task_id,
+                    None,
+                    "已取消字体颜色修改",
+                    true,
+                ) {
+                    FastColorExit::ContinueSteer(new_text) => {
+                        goal = new_text;
+                        continue;
+                    }
+                    FastColorExit::Settled(rt) => {
+                        if let Some(rt) = rt {
+                            broadcast_runtime_state_ext(&app, &rt);
+                        }
+                        return;
                     }
                 }
-                return;
             }
             FastColorCmdDecision::Proceed => {}
         }
@@ -952,33 +1004,26 @@ pub async fn run_task(
 
         // P0-A + P1-01: Hold `active_runner_tx` across final command drain, task settlement, and
         // slot cleanup so no concurrent `submit_task` Steer can slip in between drain and settle!
-        let mut next_steered_goal: Option<String> = None;
-        let settled_rt = {
-            let mut slot = state.active_runner_tx.lock().unwrap();
-            match drain_fast_color_commands(&mut cmd_rx) {
-                FastColorCmdDecision::Steered(new_text) if agent.is_active_task(task_id) => {
-                    next_steered_goal = Some(new_text);
-                    None
-                }
-                _ => {
-                    let rt = settle_fast_color_task(&agent, task_id, start_rev, &msg);
-                    if let Some((tid, _)) = slot.as_ref() {
-                        if *tid == task_id {
-                            *slot = None;
-                        }
-                    }
-                    rt
-                }
+        match try_settle_fast_color_atomic(
+            &agent,
+            &state.active_runner_tx,
+            &mut cmd_rx,
+            task_id,
+            Some(start_rev),
+            &msg,
+            true,
+        ) {
+            FastColorExit::ContinueSteer(new_text) => {
+                goal = new_text;
+                continue;
             }
-        };
-        if let Some(new_text) = next_steered_goal {
-            goal = new_text;
-            continue;
+            FastColorExit::Settled(rt) => {
+                if let Some(rt) = rt {
+                    broadcast_runtime_state_ext(&app, &rt);
+                }
+                return;
+            }
         }
-        if let Some(rt) = settled_rt {
-            broadcast_runtime_state_ext(&app, &rt);
-        }
-        return;
     }
 
     // M4.3 + P1-01: Pure natural-language memory management fast-path ("记住...", "忘掉...", "你记得我...吗")
@@ -5333,6 +5378,71 @@ mod tests {
         tx3.send(RunnerCommand::Steer("打开记事本".to_string())).unwrap();
         tx3.send(RunnerCommand::Stop).unwrap();
         assert_eq!(drain_fast_color_commands(&mut rx3), FastColorCmdDecision::Stopped);
+    }
+
+    #[test]
+    fn fast_color_interrupted_atomic_settle_rescues_late_steer() {
+        // P1-01: directly exercises the production `try_settle_fast_color_atomic` used by
+        // `FastColorCmdDecision::Interrupted`: if a Steer arrives after initial Interrupt drain
+        // and before acquiring `active_runner_tx`, it MUST be rescued instead of dropped!
+        let agent = AgentController::new(false, false);
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == cfg.controller_provider)
+        {
+            p.api_key = "sk-test-dummy".to_string();
+        }
+        let (rt, _) = agent
+            .submit_or_steer("把字体改成白色".to_string(), &cfg)
+            .unwrap();
+        let tid = rt.task_id.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let slot = Mutex::new(Some((tid, tx.clone())));
+
+        // 1. Initial drain sees only Interrupt -> enters Interrupted exit branch
+        tx.send(RunnerCommand::Interrupt).unwrap();
+        assert_eq!(
+            drain_fast_color_commands(&mut rx),
+            FastColorCmdDecision::Interrupted
+        );
+
+        // 2. Before Runner acquires `active_runner_tx`, submit thread sends Steer!
+        tx.send(RunnerCommand::Steer("打开计算器".to_string())).unwrap();
+
+        // 3. Interrupted branch's `try_settle_fast_color_atomic(..., allow_steer_rescue=true)`
+        // MUST rescue the Steer and keep the task & runner slot alive!
+        match try_settle_fast_color_atomic(
+            &agent,
+            &slot,
+            &mut rx,
+            tid,
+            None,
+            "已取消字体颜色修改",
+            true,
+        ) {
+            FastColorExit::ContinueSteer(text) => assert_eq!(text, "打开计算器"),
+            FastColorExit::Settled(_) => panic!("late Steer arrived before lock must be rescued"),
+        }
+        assert!(agent.is_active_task(tid));
+        assert!(slot.lock().unwrap().is_some());
+
+        // 4. When no Steer is queued, Interrupted settles task & clears slot atomically!
+        match try_settle_fast_color_atomic(
+            &agent,
+            &slot,
+            &mut rx,
+            tid,
+            None,
+            "已取消字体颜色修改",
+            true,
+        ) {
+            FastColorExit::Settled(Some(final_rt)) => assert!(!final_rt.active),
+            other => panic!("expected atomic settlement when queue empty, got {other:?}"),
+        }
+        assert!(!agent.is_active_task(tid));
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
