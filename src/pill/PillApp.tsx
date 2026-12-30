@@ -332,6 +332,7 @@ export default function PillApp() {
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
+            alignSelf: "center",
             gap: 4,
             paddingLeft: 4,
             paddingRight: 2,

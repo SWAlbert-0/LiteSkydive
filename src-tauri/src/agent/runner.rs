@@ -518,14 +518,15 @@ fn parse_exact_color_token(raw: &str) -> Option<(String, String)> {
 }
 
 /// Strictly matches ONLY complete, bounded short phrases requesting a font-color change on
-/// LiteSkydive's Answer Card (P1-A / P1-04). Rejects any extra target objects ("第一行", "第二页",
-/// "当前", "选中的", "WPS 里的") or compound actions ("再加粗", "并保存") via exact grammar
-/// matching with zero unconsumed leftovers!
+/// LiteSkydive's Answer Card (P1-A / P1-04). Strips ONLY outer boundary quotes/brackets/paste
+/// punctuation (never deleting inner characters or relaxing grammar), rejecting any extra target
+/// objects ("第一行", "第二页", "当前", "选中的", "WPS 里的") or compound actions ("再加粗", "并保存").
 fn parse_pure_answer_color_command(input: &str, answer_visible: bool) -> Option<(String, String)> {
-    let mut s = input
-        .trim()
-        .trim_end_matches(&['。', '！', '!', '.', '，', ',', ' '][..])
-        .trim();
+    const BOUNDARY_PUNCT: &[char] = &[
+        '「', '」', '『', '』', '“', '”', '‘', '’', '"', '\'', '《', '》', '【', '】', '（', '）',
+        '(', ')', '[', ']', '`', '。', '！', '!', '.', '，', ',', '：', ':', '；', ';', ' ',
+    ];
+    let mut s = input.trim().trim_matches(BOUNDARY_PUNCT).trim();
     if s.is_empty() || s.chars().count() > 24 || s.contains('?') || s.contains('？') {
         return None;
     }
@@ -764,6 +765,19 @@ fn classify_finish_policy(
         open_answer_card,
         skip_verify: open_answer_card,
         preserve_existing_content,
+    }
+}
+
+/// Guards against false "color changed" completions when a model returns `font_color` in
+/// `finish` but engineering did not apply it (e.g., unrecognized/untrusted color phrasing).
+fn guard_unapplied_font_color_summary(
+    applied_color: bool,
+    proposed_font_color: Option<&str>,
+) -> Option<String> {
+    if !applied_color && proposed_font_color.is_some() {
+        Some("未能确认改色指令，未修改回答框字体颜色；请输入如「把回答框字体改成绿色」".to_string())
+    } else {
+        None
     }
 }
 
@@ -1035,6 +1049,14 @@ pub async fn run_task(
 
         loop {
             let expected_rev = agent.current_revision();
+            let wait_label = if is_nl_memory_query(&current_goal) {
+                "正在查找记忆…"
+            } else {
+                "正在梳理记忆…"
+            };
+            if let Some(rt) = agent.set_planner_wait(task_id, Some(wait_label.to_string())) {
+                broadcast_runtime_state_ext(&app, &rt);
+            }
             enum NlWaitOutcome {
                 Done(Option<Result<String, String>>),
                 Steered(String),
@@ -3121,6 +3143,11 @@ pub async fn run_task(
                                     }
                                     let pill_status = if let Some(w) = persist_warn {
                                         format!("已更新显示（但颜色配置保存失败：{w}）")
+                                    } else if let Some(unapplied_msg) = guard_unapplied_font_color_summary(
+                                        finish_policy.open_answer_card,
+                                        font_color.as_deref(),
+                                    ) {
+                                        unapplied_msg
                                     } else if finish_policy.open_answer_card
                                         && !finish_policy.preserve_existing_content
                                     {
@@ -3291,7 +3318,14 @@ pub async fn run_task(
                                     last_verify_reject_reason.as_deref(),
                                 ) {
                                     VerifyDecision::Accept { verified } => {
-                                        let final_summary = if verified {
+                                        let final_summary = if let Some(unapplied_msg) =
+                                            guard_unapplied_font_color_summary(
+                                                false,
+                                                font_color.as_deref(),
+                                            )
+                                        {
+                                            unapplied_msg
+                                        } else if verified {
                                             summary.clone()
                                         } else {
                                             format!("{summary}（复核服务暂不可用，按主控结果结束，请核对）")
@@ -5218,6 +5252,27 @@ mod tests {
             parse_pure_answer_color_command("修改回答字体的颜色为绿色", false).map(|(h, _)| h),
             Some("#16a34a".to_string())
         );
+        // Outer boundary quote/bracket typo tolerance (without relaxing inner grammar!)
+        assert_eq!(
+            parse_pure_answer_color_command("「把字色改成 #10B981", true).map(|(h, _)| h),
+            Some("#10b981".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("「把字色改成 #10B981」", true).map(|(h, _)| h),
+            Some("#10b981".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("“把字体改成白色”", true).map(|(h, _)| h),
+            Some("#ffffff".to_string())
+        );
+        assert_eq!(
+            parse_pure_answer_color_command("把字体改成蓝色。", true).map(|(h, _)| h),
+            Some("#2563eb".to_string())
+        );
+        // Guard against false "color changed" summary when engineering did not apply font_color
+        assert!(guard_unapplied_font_color_summary(false, Some("#10b981")).is_some());
+        assert!(guard_unapplied_font_color_summary(true, Some("#10b981")).is_none());
+        assert!(guard_unapplied_font_color_summary(false, None).is_none());
         // When card is closed, generic "把字体改成白色" must NOT fire (could be Word/PPT!)
         assert!(parse_pure_answer_color_command("把字体改成白色", false).is_none());
 
