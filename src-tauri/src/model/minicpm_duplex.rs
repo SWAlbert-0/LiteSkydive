@@ -23,8 +23,9 @@ use crate::model::{ProposedToolCall, SessionEvent, TokenUsage, TurnContext};
 /// stays comfortably below typical 256KB WebSocket text frame limits.
 const MAX_MINICPM_JPEG_BYTES: usize = 145_000;
 const MAX_WS_TEXT_FRAME_BYTES: usize = 255_000;
-/// Maximum automatic follow-up units when MiniCPM-o returns `budget_reached` mid-tool-call.
-const MAX_CONTINUATION_UNITS: u8 = 6;
+/// Maximum automatic follow-up units when MiniCPM-o returns `budget_reached` or keeps
+/// streaming an open `tool_call.begin` across multiple 1s duplex units (~150-250ms each).
+const MAX_CONTINUATION_UNITS: u8 = 12;
 
 enum OutboundCmd {
     StartTurn {
@@ -564,17 +565,32 @@ impl MiniCpmUnitParser {
             return UnitCompletionAction::IgnoreCancelled;
         }
 
-        // Case 2: Model hit per-unit token budget (`budget_reached`) mid-generation -> continue unit!
-        if end_reason == "budget_reached" {
+        let has_open_tool_call = !self.call_origins.is_empty();
+
+        // Case 2: An open `tool_call.begin` is still mid-stream, OR server hit per-unit token
+        // budget (`budget_reached`) -> MUST keep continuing in the SAME TurnContext; NEVER emit
+        // premature `TurnFinished` while a tool call is half-open on the server!
+        if has_open_tool_call || end_reason == "budget_reached" {
             if let Some(turn) = unit_turn {
                 if continuation_count < MAX_CONTINUATION_UNITS {
                     return UnitCompletionAction::NeedContinuation { turn };
                 }
+                if has_open_tool_call {
+                    let _ = take_usage(&mut self.accum_input_tokens, &mut self.accum_output_tokens);
+                    return UnitCompletionAction::EmitEvents(vec![SessionEvent::RecoverableError(
+                        "MiniCPM-o 工具调用跨单元续跑超限，触发会话同步重建 (status=incomplete)"
+                            .to_string(),
+                    )]);
+                }
             }
         }
 
-        // Case 3: First unit only listened without speaking or calling a tool -> allow 1 gentle continuation.
-        if end_reason == "listen" && spoken_note.is_empty() && continuation_count == 0 {
+        // Case 3: In full-duplex mode, unit 0 often speaks a brief acknowledgement or listens
+        // before starting `tool_call.begin` on the next unit (~150ms) -> allow up to 2 gentle
+        // continuation units in the same TurnContext before declaring a text-only `TurnFinished`.
+        if continuation_count < 2
+            && (end_reason == "listen" || end_reason.is_empty() || !spoken_note.is_empty())
+        {
             if let Some(turn) = unit_turn {
                 return UnitCompletionAction::NeedContinuation { turn };
             }
@@ -1248,6 +1264,15 @@ impl MiniCpmDuplexSession {
                                 }
                             }
                             "response.unit.metrics" => {
+                                tracing::debug!(
+                                    target: "minicpm_wire",
+                                    "UNIT_METRICS turn={:?} end_reason={:?} open_calls={} done_calls={} spoken_len={}",
+                                    parser.current_turn(),
+                                    parser.non_spoken_end_reason,
+                                    parser.call_origins.len(),
+                                    parser.completed_calls.len(),
+                                    parser.spoken_buf.len()
+                                );
                                 // P1-04: settle active_turn (matching completed turn only) and enqueue
                                 // continuation BEFORE releasing `unit_in_flight` to Writer!
                                 let action = {
@@ -1729,6 +1754,64 @@ mod tests {
                 ));
             }
             other => panic!("expected Usage event on cancel after KV shrink, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_tool_call_and_spoken_first_unit_continue_in_same_turn() {
+        let mut parser = MiniCpmUnitParser::with_initial_kv(1000);
+        let completed = Arc::new(Mutex::new(HashSet::new()));
+        let turn = TurnContext {
+            revision: 6,
+            turn_id: 1,
+        };
+
+        // Unit 0: model speaks first without starting tool_call yet -> should continue in turn_id=1
+        parser.bind_unit_turn(Some(turn));
+        let _ = parser.handle_mid_unit_event(
+            &json!({"type":"response.spoken.delta","steps":[{"kind":"text","text":"好的，我来打开计算器"}]}),
+            false,
+            &completed,
+        );
+        let _ = parser.handle_mid_unit_event(
+            &json!({"type":"response.non_spoken.end","reason":"listen"}),
+            false,
+            &completed,
+        );
+        let act0 = parser.finish_unit(&json!({"kv_cache_length": 1050, "vision_tokens": 64}), false, 0);
+        assert!(matches!(act0, UnitCompletionAction::NeedContinuation { turn: t } if t == turn));
+
+        // Unit 1: tool_call.begin opens, unit ends WITHOUT budget_reached -> MUST continue, NOT TurnFinished!
+        parser.bind_unit_turn(Some(turn));
+        let _ = parser.handle_mid_unit_event(
+            &json!({"type":"response.tool_call.begin","tool_call_id":"tc_open_1"}),
+            false,
+            &completed,
+        );
+        let act1 = parser.finish_unit(&json!({"kv_cache_length": 1100, "vision_tokens": 64}), false, 1);
+        assert!(matches!(act1, UnitCompletionAction::NeedContinuation { turn: t } if t == turn));
+
+        // Unit 2: tool_call.done completes cleanly inside the SAME turn_id=1!
+        parser.bind_unit_turn(Some(turn));
+        let _ = parser.handle_mid_unit_event(
+            &json!({
+                "type": "response.tool_call.done",
+                "tool_call_id": "tc_open_1",
+                "call": { "name": "press_key", "arguments": { "keys": ["Win"] } }
+            }),
+            false,
+            &completed,
+        );
+        let act2 = parser.finish_unit(&json!({"kv_cache_length": 1130, "vision_tokens": 64}), false, 2);
+        match act2 {
+            UnitCompletionAction::EmitEvents(evs) => {
+                assert_eq!(evs.len(), 1);
+                assert!(matches!(
+                    &evs[0],
+                    SessionEvent::ToolCallsBatch { turn: Some(t), .. } if *t == turn
+                ));
+            }
+            other => panic!("expected ToolCallsBatch in turn_id=1, got {other:?}"),
         }
     }
 
